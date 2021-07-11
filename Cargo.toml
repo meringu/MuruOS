@@ -1,0 +1,19 @@
+[package]
+name = "muruos"
+version = "0.1.0"
+edition = "2018"
+
+[dependencies]
+async-trait = "0.1.50"
+bootloader = { version = "0.9.8", features = ["map_physical_memory"] }
+conquer-once = { version = "0.2.0", default-features = false }
+crossbeam-queue = { version = "0.2.1", default-features = false, features = ["alloc"] }
+lazy_static = { version = "1.0", features = ["spin_no_std"] }
+linked_list_allocator = "0.9.0"
+pc-keyboard = "0.5.1"
+pic8259 = "0.10.1"
+spin = "0.5.2"
+volatile = "0.2.6"
+x86_64 = "0.14.3"
+futures-util = { version = "0.3.4", default-features = false, features = ["alloc"] }
+hashbrown = "0.11"
