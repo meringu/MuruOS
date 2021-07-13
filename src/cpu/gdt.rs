@@ -6,14 +6,14 @@ use x86_64::VirtAddr;
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
 lazy_static! {
-    static ref GDT: GlobalDescriptorTable = {
+    static ref GDT: (GlobalDescriptorTable, [SegmentSelector; 5]) = {
         let mut gdt = GlobalDescriptorTable::new();
         let code_selector = gdt.add_entry(Descriptor::kernel_code_segment());
         let data_selector = gdt.add_entry(Descriptor::kernel_data_segment());
+        let tss_selector = gdt.add_entry(Descriptor::tss_segment(&TSS));
         let user_code_selector = gdt.add_entry(Descriptor::user_code_segment());
         let user_data_selector = gdt.add_entry(Descriptor::user_data_segment());
-        let tss_selector = gdt.add_entry(Descriptor::tss_segment(&TSS));
-        gdt
+        (gdt, [code_selector, data_selector, tss_selector, user_code_selector, user_data_selector])
     };
 
     static ref TSS: TaskStateSegment = {
@@ -35,5 +35,10 @@ pub fn init() {
     use x86_64::instructions::segmentation::load_ds;
     use x86_64::instructions::tables::load_tss;
 
-    GDT.load();
+    GDT.0.load();
+    unsafe {
+        set_cs(GDT.1[0]);
+        load_ds(GDT.1[1]);
+        load_tss(GDT.1[2]);
+    }
 }
