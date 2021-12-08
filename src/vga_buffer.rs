@@ -115,6 +115,8 @@ impl Writer {
             match byte {
                 // printable ASCII byte or newline
                 0x20..=0x7e | b'\n' => self.write_byte(byte),
+                // backspace
+                8 => self.backspace(),
                 // not part of printable ASCII range
                 _ => self.write_byte(0xfe),
             }
@@ -128,7 +130,7 @@ impl Writer {
         if self.cursor_y < BUFFER_HEIGHT - 1 {
             self.cursor_y += 1;
             return;
-        } 
+        }
 
         for row in 1..BUFFER_HEIGHT {
             for col in 0..BUFFER_WIDTH {
@@ -137,6 +139,20 @@ impl Writer {
             }
         }
         self.clear_row(BUFFER_HEIGHT - 1);
+    }
+
+    /// Deletes the last character up to the margin
+    fn backspace(&mut self) {
+        self.cursor_x -= 1;
+
+        let row = self.cursor_y;
+        let col = self.cursor_x;
+        let blank = ScreenChar {
+            ascii_character: b' ',
+            color_code: self.color_code,
+        };
+
+        self.buffer.chars[row][col].write(blank);
     }
 
     /// Clears a row by overwriting it with blank characters.

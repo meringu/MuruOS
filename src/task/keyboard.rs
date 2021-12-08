@@ -1,10 +1,13 @@
-use conquer_once::spin::OnceCell;
-use core::{pin::Pin, task::{Poll, Context}};
-use crossbeam_queue::ArrayQueue;
-use futures_util::{task::AtomicWaker, stream::StreamExt};
-use futures_util::stream::Stream;
-use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 use crate::fs;
+use conquer_once::spin::OnceCell;
+use core::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use crossbeam_queue::ArrayQueue;
+use futures_util::stream::Stream;
+use futures_util::{stream::StreamExt, task::AtomicWaker};
+use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 
 static SCANCODE_QUEUE: OnceCell<ArrayQueue<u8>> = OnceCell::uninit();
 static WAKER: AtomicWaker = AtomicWaker::new();
@@ -25,7 +28,9 @@ pub struct ScancodeStream;
 
 impl ScancodeStream {
     pub fn new() -> Self {
-        SCANCODE_QUEUE.try_init_once(|| ArrayQueue::new(100)).expect("ScancodeStream::new should only be called once");
+        SCANCODE_QUEUE
+            .try_init_once(|| ArrayQueue::new(100))
+            .expect("ScancodeStream::new should only be called once");
         ScancodeStream
     }
 }
@@ -65,8 +70,8 @@ pub async fn print_keypresses(stream: &spin::Mutex<fs::stream::Stream>) {
                         let locked = stream.lock();
                         locked.queue.push(character as u8);
                         locked.waker.wake();
-                    },
-                    DecodedKey::RawKey(key) => {},
+                    }
+                    DecodedKey::RawKey(key) => {}
                 }
             }
         }

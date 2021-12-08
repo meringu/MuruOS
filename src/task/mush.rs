@@ -1,25 +1,30 @@
 // mush is the MuruOS shell.
 
-use alloc::vec::Vec;
-use core::{pin::Pin, task::{Poll, Context}};
-use crossbeam_queue::ArrayQueue;
-use futures_util::{stream::StreamExt};
-use futures_util::stream::Stream;
-use hashbrown::HashMap;
 use crate::fs;
+use alloc::vec::Vec;
+use core::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use futures_util::stream::Stream;
+use futures_util::stream::StreamExt;
+use hashbrown::HashMap;
 
 pub struct Mush {
     std_in: &'static spin::Mutex<fs::stream::Stream>,
     std_out: &'static spin::Mutex<fs::stream::Stream>,
-    next_cmd: ArrayQueue<u8>,
+    next_cmd: Vec<u8>,
 }
 
 impl Mush {
-    pub fn new(std_in: &'static spin::Mutex<fs::stream::Stream>, std_out: &'static spin::Mutex<fs::stream::Stream>) -> Self {
+    pub fn new(
+        std_in: &'static spin::Mutex<fs::stream::Stream>,
+        std_out: &'static spin::Mutex<fs::stream::Stream>,
+    ) -> Self {
         Self {
             std_in: std_in,
             std_out: std_out,
-            next_cmd: ArrayQueue::new(4096),
+            next_cmd: Vec::new(),
         }
     }
 }
@@ -45,7 +50,10 @@ impl Stream for Mush {
     }
 }
 
-pub async fn run(std_in: &'static spin::Mutex<fs::stream::Stream>, std_out: &'static spin::Mutex<fs::stream::Stream>) {
+pub async fn run(
+    std_in: &'static spin::Mutex<fs::stream::Stream>,
+    std_out: &'static spin::Mutex<fs::stream::Stream>,
+) {
     let mut mush = Mush::new(std_in, std_out);
 
     let mut programs = HashMap::<&str, crate::program::Program>::new();
@@ -64,10 +72,12 @@ pub async fn run(std_in: &'static spin::Mutex<fs::stream::Stream>, std_out: &'st
             '\n' => {
                 mush.std_out.lock().queue.push(b);
 
+                mush.next_cmd.reverse();
+
                 let mut prog_name = None;
                 let mut args = Vec::<Vec<u8>>::new();
                 let mut next_arg = Vec::<u8>::new();
-                while let Ok(s) = mush.next_cmd.pop() {
+                while let Some(s) = mush.next_cmd.pop() {
                     if s as char == ' ' {
                         if next_arg.len() > 0 {
                             if prog_name == None {
@@ -109,6 +119,10 @@ pub async fn run(std_in: &'static spin::Mutex<fs::stream::Stream>, std_out: &'st
                 let locked = mush.std_out.lock();
                 locked.queue.push('>' as u8);
                 locked.queue.push(' ' as u8);
+            }
+            '\x08' => {
+                mush.next_cmd.pop();
+                mush.std_out.lock().queue.push(b);
             }
             _ => {
                 mush.next_cmd.push(b);
