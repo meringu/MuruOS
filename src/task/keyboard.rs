@@ -14,7 +14,7 @@ static WAKER: AtomicWaker = AtomicWaker::new();
 
 pub fn add_scancode(scancode: u8) {
     if let Ok(queue) = SCANCODE_QUEUE.try_get() {
-        if let Err(_) = queue.push(scancode) {
+        if queue.push(scancode).is_err() {
             panic!("scancode queue full");
         } else {
             WAKER.wake();
@@ -43,24 +43,24 @@ impl Stream for ScancodeStream {
             .try_get()
             .expect("scancode queue not initialized");
 
-        if let Ok(scancode) = queue.pop() {
+        if let Some(scancode) = queue.pop() {
             return Poll::Ready(Some(scancode));
         }
 
-        WAKER.register(&cx.waker());
+        WAKER.register(cx.waker());
         match queue.pop() {
-            Ok(scancode) => {
+            Some(scancode) => {
                 WAKER.take();
                 Poll::Ready(Some(scancode))
             }
-            Err(crossbeam_queue::PopError) => Poll::Pending,
+            None => Poll::Pending,
         }
     }
 }
 
 pub async fn print_keypresses(stream: &spin::Mutex<fs::stream::Stream>) {
     let mut scancodes = ScancodeStream::new();
-    let mut keyboard = Keyboard::new(layouts::Us104Key, ScancodeSet1, HandleControl::Ignore);
+    let mut keyboard = Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore);
 
     while let Some(scancode) = scancodes.next().await {
         if let Ok(Some(key_event)) = keyboard.add_byte(scancode) {
@@ -68,10 +68,10 @@ pub async fn print_keypresses(stream: &spin::Mutex<fs::stream::Stream>) {
                 match key {
                     DecodedKey::Unicode(character) => {
                         let locked = stream.lock();
-                        locked.queue.push(character as u8);
+                        locked.queue.push(character as u8).unwrap();
                         locked.waker.wake();
                     }
-                    DecodedKey::RawKey(key) => {}
+                    DecodedKey::RawKey(_key) => {}
                 }
             }
         }

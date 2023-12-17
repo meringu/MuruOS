@@ -1,15 +1,15 @@
 use alloc::vec::Vec;
 
 pub fn run(
-    args: Vec<Vec<u8>>,
-    std_in: &spin::Mutex<crate::fs::stream::Stream>,
+    _args: Vec<Vec<u8>>,
+    _std_in: &spin::Mutex<crate::fs::stream::Stream>,
     std_out: &spin::Mutex<crate::fs::stream::Stream>,
-) -> u8 {
+) -> Result<(), u8> {
     let locked = std_out.lock();
     for c in "root".bytes() {
-        locked.queue.push(c);
+        locked.queue.push(c)?;
     }
-    locked.queue.push('\n' as u8);
+    locked.queue.push(b'\n')?;
     locked.waker.wake();
-    0
+    Ok(())
 }

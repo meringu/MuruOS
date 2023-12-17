@@ -1,6 +1,6 @@
 // use async_trait::async_trait;
 use crossbeam_queue::ArrayQueue;
-use futures_util::{task::AtomicWaker};
+use futures_util::task::AtomicWaker;
 
 pub struct Stream {
     pub queue: ArrayQueue<u8>,

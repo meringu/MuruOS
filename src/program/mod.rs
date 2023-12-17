@@ -7,4 +7,4 @@ pub type Program = fn(
     Vec<Vec<u8>>,
     &spin::Mutex<crate::fs::stream::Stream>,
     &spin::Mutex<crate::fs::stream::Stream>,
-) -> u8;
+) -> Result<(), u8>;
