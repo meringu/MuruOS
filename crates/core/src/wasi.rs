@@ -166,7 +166,10 @@ impl Proc {
 
     fn filetype(&self, fd: &Fd) -> u8 {
         match fd {
-            Fd::Stdin | Fd::Stdout | Fd::Stderr => 2,
+            // A captured stream is a pipe or file, not a terminal: programs use this for isatty().
+            Fd::Stdin => if self.stdin.is_some() { 4 } else { 2 },
+            Fd::Stdout => if self.stdout.is_some() { 4 } else { 2 },
+            Fd::Stderr => if self.stderr.is_some() { 4 } else { 2 },
             Fd::Dir { .. } => 3,
             Fd::File { .. } => 4,
         }
@@ -373,7 +376,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             if matches!(f, Fd::File { append: true, .. }) {
                 b[2] = 1;
             }
-            b[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+            // wasi-libc's isatty() wants a character device without seek/tell rights.
+            let rights = if ft == 2 { !((1u64 << 2) | (1 << 5)) } else { u64::MAX };
+            b[8..16].copy_from_slice(&rights.to_le_bytes());
             b[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
             Some(SUCCESS)
         }))

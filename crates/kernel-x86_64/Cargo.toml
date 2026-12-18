@@ -1,0 +1,28 @@
+[package]
+name = "muruos-x86_64"
+edition = "2021"
+version = "0.2.0"
+
+[[bin]]
+name = "muruos-x86_64"
+test = false
+bench = false
+
+[dependencies]
+muru-core = { path = "../core" }
+bootloader_api = "0.11"
+linked_list_allocator = "0.10"
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
+pc-keyboard = "0.8"
+spin = "0.9"
+x86_64 = "0.15"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+[profile.dev]
+panic = "abort"
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

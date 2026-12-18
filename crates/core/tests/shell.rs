@@ -82,7 +82,7 @@ fn files_and_pipes() {
         "echo apple >> f.txt",
         "echo cherry >> f.txt",
         "cat f.txt | sort | head -2",
-        "ls",
+        "ls | cat",
         "wc -l f.txt",
         "grep an f.txt",
         "pwd",
@@ -97,7 +97,7 @@ fn relative_paths_follow_cd() {
     let Some(o) = run(&["mkdir a", "cd a", "touch x y", "ls", "cd ..", "ls", "cp -r a b", "ls b", "rm -r a", "ls"]) else {
         return;
     };
-    assert_eq!(o, "x  y\na/\nx  y\nb/\n");
+    assert_eq!(o, "x\ny\na/\nx\ny\nb/\n");
 }
 
 #[test]

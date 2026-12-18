@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -750,7 +750,7 @@ fn ls(args: &[String]) -> i32 {
     if targets.is_empty() {
         targets.push(".".into());
     }
-    let (long, all, one, hum) = (f.contains('l'), f.contains('a'), f.contains('1'), f.contains('h'));
+    let (long, all, one, hum) = (f.contains('l'), f.contains('a'), f.contains('1') || !io::stdout().is_terminal(), f.contains('h'));
     let mut status = 0;
     let multi = targets.len() > 1;
     for (i, t) in targets.iter().enumerate() {

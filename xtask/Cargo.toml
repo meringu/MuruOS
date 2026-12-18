@@ -3,4 +3,6 @@ name = "xtask"
 edition.workspace = true
 version.workspace = true
 publish = false
+
 [dependencies]
+bootloader = "0.11"
