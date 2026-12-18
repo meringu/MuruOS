@@ -1,0 +1,709 @@
+//! WASI preview 1 on top of wasmi, backed by the in-memory [`Vfs`].
+
+use crate::host::Host;
+use crate::vfs::{FsError, NodeId, NodeType, Vfs};
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use wasmi::{Caller, Engine, Extern, ExternType, Linker, Module, Store, Val};
+
+const SUCCESS: i32 = 0;
+const BADF: i32 = 8;
+const EXIST: i32 = 20;
+const FAULT: i32 = 21;
+const INVAL: i32 = 28;
+const ISDIR: i32 = 31;
+const NOENT: i32 = 44;
+const NOSYS: i32 = 52;
+const NOTDIR: i32 = 54;
+const NOTEMPTY: i32 = 55;
+const SPIPE: i32 = 70;
+
+const MODULE: &str = "wasi_snapshot_preview1";
+
+fn errno(e: FsError) -> i32 {
+    match e {
+        FsError::NotFound => NOENT,
+        FsError::Exists => EXIST,
+        FsError::NotDir => NOTDIR,
+        FsError::IsDir => ISDIR,
+        FsError::NotEmpty => NOTEMPTY,
+        FsError::Invalid => INVAL,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Fd {
+    Stdin,
+    Stdout,
+    Stderr,
+    File { node: NodeId, off: u64, append: bool },
+    /// A directory. `preopen` carries the name WASI libc sees for it.
+    Dir { node: NodeId, preopen: Option<String> },
+}
+
+/// Everything a running program can touch.
+pub struct Proc {
+    pub fs: Vfs,
+    pub host: Box<dyn Host>,
+    pub fds: Vec<Option<Fd>>,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    /// When set, stdin is read from here instead of the console.
+    pub stdin: Option<(Vec<u8>, usize)>,
+    /// When set, stdout is captured here instead of going to the console.
+    pub stdout: Option<Vec<u8>>,
+    pub stderr: Option<Vec<u8>>,
+    /// Console input that a program has not consumed yet (the rest of a line).
+    pub tty_pending: Vec<u8>,
+}
+
+impl Proc {
+    pub fn new(fs: Vfs, host: Box<dyn Host>, args: Vec<String>, env: Vec<String>) -> Self {
+        Proc {
+            fs,
+            host,
+            fds: alloc::vec![
+                Some(Fd::Stdin),
+                Some(Fd::Stdout),
+                Some(Fd::Stderr),
+                Some(Fd::Dir { node: crate::vfs::ROOT, preopen: Some("/".to_string()) }),
+            ],
+            args,
+            env,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            tty_pending: Vec::new(),
+        }
+    }
+
+    fn fd(&mut self, fd: i32) -> Option<&mut Fd> {
+        self.fds.get_mut(usize::try_from(fd).ok()?)?.as_mut()
+    }
+
+    fn alloc_fd(&mut self, f: Fd) -> i32 {
+        if let Some(i) = self.fds.iter().skip(5).position(|s| s.is_none()) {
+            self.fds[i + 5] = Some(f);
+            return (i + 5) as i32;
+        }
+        self.fds.push(Some(f));
+        (self.fds.len() - 1) as i32
+    }
+
+    fn write_fd(&mut self, fd: i32, data: &[u8]) -> Result<usize, i32> {
+        match self.fd(fd).ok_or(BADF)?.clone() {
+            Fd::Stdout => {
+                match &mut self.stdout {
+                    Some(b) => b.extend_from_slice(data),
+                    None => self.host.console_write(data),
+                }
+                Ok(data.len())
+            }
+            Fd::Stderr => {
+                match &mut self.stderr {
+                    Some(b) => b.extend_from_slice(data),
+                    None => self.host.console_write(data),
+                }
+                Ok(data.len())
+            }
+            Fd::File { node, off, append } => {
+                let at = if append { self.fs.size(node) } else { off };
+                let n = self.fs.write(node, at, data).map_err(errno)?;
+                if let Some(Fd::File { off, .. }) = self.fd(fd) {
+                    *off = at + n as u64;
+                }
+                Ok(n)
+            }
+            Fd::Stdin => Err(BADF),
+            Fd::Dir { .. } => Err(ISDIR),
+        }
+    }
+
+    fn read_fd(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+        match self.fd(fd).ok_or(BADF)?.clone() {
+            Fd::Stdin => match &mut self.stdin {
+                Some((data, pos)) => {
+                    let n = buf.len().min(data.len() - *pos);
+                    buf[..n].copy_from_slice(&data[*pos..*pos + n]);
+                    *pos += n;
+                    Ok(n)
+                }
+                None => {
+                    if self.tty_pending.is_empty() {
+                        match crate::tty::read_line(&mut *self.host, None) {
+                            Some(line) => {
+                                self.tty_pending = line.into_bytes();
+                                self.tty_pending.push(b'\n');
+                            }
+                            None => return Ok(0),
+                        }
+                    }
+                    let n = buf.len().min(self.tty_pending.len());
+                    buf[..n].copy_from_slice(&self.tty_pending[..n]);
+                    self.tty_pending.drain(..n);
+                    Ok(n)
+                }
+            },
+            Fd::File { node, off, .. } => {
+                let n = self.fs.read(node, off, buf).map_err(errno)?;
+                if let Some(Fd::File { off, .. }) = self.fd(fd) {
+                    *off += n as u64;
+                }
+                Ok(n)
+            }
+            Fd::Stdout | Fd::Stderr => Err(BADF),
+            Fd::Dir { .. } => Err(ISDIR),
+        }
+    }
+
+    fn dir_node(&mut self, fd: i32) -> Result<NodeId, i32> {
+        match self.fd(fd).ok_or(BADF)? {
+            Fd::Dir { node, .. } => Ok(*node),
+            _ => Err(NOTDIR),
+        }
+    }
+
+    fn filetype(&self, fd: &Fd) -> u8 {
+        match fd {
+            Fd::Stdin | Fd::Stdout | Fd::Stderr => 2,
+            Fd::Dir { .. } => 3,
+            Fd::File { .. } => 4,
+        }
+    }
+}
+
+// --- guest memory helpers -------------------------------------------------
+
+struct Mem<'a>(&'a mut [u8]);
+
+impl Mem<'_> {
+    fn get(&self, ptr: i32, len: i32) -> Option<&[u8]> {
+        let (p, l) = (ptr as u32 as usize, len as u32 as usize);
+        self.0.get(p..p.checked_add(l)?)
+    }
+    fn get_mut(&mut self, ptr: i32, len: i32) -> Option<&mut [u8]> {
+        let (p, l) = (ptr as u32 as usize, len as u32 as usize);
+        self.0.get_mut(p..p.checked_add(l)?)
+    }
+    fn u32(&self, ptr: i32) -> Option<u32> {
+        Some(u32::from_le_bytes(self.get(ptr, 4)?.try_into().ok()?))
+    }
+    fn put_u32(&mut self, ptr: i32, v: u32) -> Option<()> {
+        self.get_mut(ptr, 4)?.copy_from_slice(&v.to_le_bytes());
+        Some(())
+    }
+    fn put_u64(&mut self, ptr: i32, v: u64) -> Option<()> {
+        self.get_mut(ptr, 8)?.copy_from_slice(&v.to_le_bytes());
+        Some(())
+    }
+    fn str(&self, ptr: i32, len: i32) -> Option<String> {
+        core::str::from_utf8(self.get(ptr, len)?).ok().map(|s| s.to_string())
+    }
+}
+
+type C<'a> = Caller<'a, Proc>;
+
+/// Run `f` with the guest's linear memory and the process; maps any panic-free failure to FAULT.
+fn with<R>(c: &mut C, f: impl FnOnce(Mem, &mut Proc) -> Option<R>) -> Result<R, i32> {
+    let mem = match c.get_export("memory") {
+        Some(Extern::Memory(m)) => m,
+        _ => return Err(FAULT),
+    };
+    let (data, p) = mem.data_and_store_mut(&mut *c);
+    f(Mem(data), p).ok_or(FAULT)
+}
+
+fn ret(r: Result<i32, i32>) -> i32 {
+    match r {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+// --- the preview1 surface -------------------------------------------------
+
+fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
+    l.func_wrap(MODULE, "args_sizes_get", |mut c: C, argc: i32, size: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let total: usize = p.args.iter().map(|a| a.len() + 1).sum();
+            m.put_u32(argc, p.args.len() as u32)?;
+            m.put_u32(size, total as u32)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "args_get", |mut c: C, argv: i32, buf: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| write_strings(&mut m, &p.args, argv, buf)))
+    })?;
+    l.func_wrap(MODULE, "environ_sizes_get", |mut c: C, n: i32, size: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let total: usize = p.env.iter().map(|a| a.len() + 1).sum();
+            m.put_u32(n, p.env.len() as u32)?;
+            m.put_u32(size, total as u32)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "environ_get", |mut c: C, envp: i32, buf: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| write_strings(&mut m, &p.env, envp, buf)))
+    })?;
+    l.func_wrap(MODULE, "clock_res_get", |mut c: C, _id: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, _| {
+            m.put_u64(out, 1000)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "clock_time_get", |mut c: C, id: i32, _prec: i64, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let t = if id == 0 { p.host.realtime_ns() } else { p.host.monotonic_ns() };
+            m.put_u64(out, t)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "random_get", |mut c: C, buf: i32, len: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            p.host.random(m.get_mut(buf, len)?);
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "sched_yield", |_c: C| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "proc_exit", |_c: C, code: i32| -> Result<(), wasmi::Error> {
+        Err(wasmi::Error::i32_exit(code))
+    })?;
+
+    l.func_wrap(MODULE, "fd_write", |mut c: C, fd: i32, iovs: i32, n: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let mut data = Vec::new();
+            for i in 0..n {
+                let base = iovs.wrapping_add(i * 8);
+                let (ptr, len) = (m.u32(base)? as i32, m.u32(base + 4)? as i32);
+                data.extend_from_slice(m.get(ptr, len)?);
+            }
+            Some(match p.write_fd(fd, &data) {
+                Ok(w) => {
+                    m.put_u32(out, w as u32)?;
+                    SUCCESS
+                }
+                Err(e) => e,
+            })
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_read", |mut c: C, fd: i32, iovs: i32, n: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let mut total = 0usize;
+            for i in 0..n {
+                let base = iovs.wrapping_add(i * 8);
+                let (ptr, len) = (m.u32(base)? as i32, m.u32(base + 4)? as i32);
+                if len == 0 {
+                    continue;
+                }
+                let buf = m.get_mut(ptr, len)?;
+                match p.read_fd(fd, buf) {
+                    Ok(r) => {
+                        total += r;
+                        // Do not block again for the next iovec once we have data.
+                        if r < buf.len() || total > 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => return Some(e),
+                }
+            }
+            m.put_u32(out, total as u32)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_close", |mut c: C, fd: i32| -> i32 {
+        let p = c.data_mut();
+        match usize::try_from(fd).ok().and_then(|i| p.fds.get_mut(i)) {
+            Some(slot) if slot.is_some() => {
+                *slot = None;
+                SUCCESS
+            }
+            _ => BADF,
+        }
+    })?;
+    l.func_wrap(MODULE, "fd_seek", |mut c: C, fd: i32, off: i64, whence: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let size = match p.fd(fd) {
+                Some(Fd::File { node, .. }) => Some(*node),
+                _ => None,
+            }
+            .map(|n| p.fs.size(n));
+            Some(match p.fd(fd) {
+                Some(Fd::File { off: cur, .. }) => {
+                    let base = match whence {
+                        0 => 0i64,
+                        1 => *cur as i64,
+                        2 => size.unwrap_or(0) as i64,
+                        _ => return Some(INVAL),
+                    };
+                    match base.checked_add(off).filter(|v| *v >= 0) {
+                        Some(v) => {
+                            *cur = v as u64;
+                            m.put_u64(out, v as u64)?;
+                            SUCCESS
+                        }
+                        None => INVAL,
+                    }
+                }
+                Some(_) => SPIPE,
+                None => BADF,
+            })
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_tell", |mut c: C, fd: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            Some(match p.fd(fd) {
+                Some(Fd::File { off, .. }) => {
+                    let o = *off;
+                    m.put_u64(out, o)?;
+                    SUCCESS
+                }
+                Some(_) => SPIPE,
+                None => BADF,
+            })
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_fdstat_get", |mut c: C, fd: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let Some(f) = p.fd(fd).cloned() else { return Some(BADF) };
+            let ft = p.filetype(&f);
+            let b = m.get_mut(out, 24)?;
+            b.fill(0);
+            b[0] = ft;
+            if matches!(f, Fd::File { append: true, .. }) {
+                b[2] = 1;
+            }
+            b[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+            b[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_fdstat_set_flags", |_c: C, _fd: i32, _f: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_fdstat_set_rights", |_c: C, _fd: i32, _a: i64, _b: i64| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_sync", |_c: C, _fd: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_datasync", |_c: C, _fd: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_advise", |_c: C, _fd: i32, _o: i64, _l: i64, _a: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_allocate", |_c: C, _fd: i32, _o: i64, _l: i64| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_prestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            Some(match p.fd(fd) {
+                Some(Fd::Dir { preopen: Some(name), .. }) => {
+                    let len = name.len() as u32;
+                    let b = m.get_mut(out, 8)?;
+                    b.fill(0);
+                    b[4..8].copy_from_slice(&len.to_le_bytes());
+                    SUCCESS
+                }
+                _ => BADF,
+            })
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_prestat_dir_name", |mut c: C, fd: i32, buf: i32, len: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            Some(match p.fd(fd) {
+                Some(Fd::Dir { preopen: Some(name), .. }) => {
+                    let name = name.clone();
+                    let dst = m.get_mut(buf, len)?;
+                    let n = name.len().min(dst.len());
+                    dst[..n].copy_from_slice(&name.as_bytes()[..n]);
+                    SUCCESS
+                }
+                _ => BADF,
+            })
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_filestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let Some(f) = p.fd(fd).cloned() else { return Some(BADF) };
+            let (ft, size, ino) = match &f {
+                Fd::File { node, .. } => (4u8, p.fs.size(*node), *node),
+                Fd::Dir { node, .. } => (3, 0, *node),
+                _ => (2, 0, 0),
+            };
+            put_filestat(&mut m, out, ft, size, ino)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_filestat_set_size", |mut c: C, fd: i32, size: i64| -> i32 {
+        let p = c.data_mut();
+        match p.fd(fd).cloned() {
+            Some(Fd::File { node, .. }) => p.fs.set_len(node, size as u64).map_or_else(errno, |_| SUCCESS),
+            Some(_) => INVAL,
+            None => BADF,
+        }
+    })?;
+    l.func_wrap(MODULE, "fd_filestat_set_times", |_c: C, _fd: i32, _a: i64, _b: i64, _f: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "path_filestat_set_times", |_c: C, _fd: i32, _fl: i32, _p: i32, _l: i32, _a: i64, _b: i64, _f: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_renumber", |mut c: C, from: i32, to: i32| -> i32 {
+        let p = c.data_mut();
+        let Some(f) = p.fd(from).cloned() else { return BADF };
+        if p.fd(to).is_none() {
+            return BADF;
+        }
+        p.fds[to as usize] = Some(f);
+        p.fds[from as usize] = None;
+        SUCCESS
+    })?;
+    l.func_wrap(MODULE, "fd_readdir", |mut c: C, fd: i32, buf: i32, len: i32, cookie: i64, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let node = match p.dir_node(fd) {
+                Ok(n) => n,
+                Err(e) => return Some(e),
+            };
+            let mut entries: Vec<(String, NodeId)> = alloc::vec![
+                (".".to_string(), node),
+                ("..".to_string(), p.fs.parent(node)),
+            ];
+            match p.fs.list(node) {
+                Ok(l) => entries.extend(l),
+                Err(e) => return Some(errno(e)),
+            }
+            let dst = m.get_mut(buf, len)?;
+            let mut used = 0usize;
+            for (i, (name, id)) in entries.iter().enumerate().skip(cookie as usize) {
+                let mut rec = Vec::with_capacity(24 + name.len());
+                rec.extend_from_slice(&((i + 1) as u64).to_le_bytes());
+                rec.extend_from_slice(&(*id as u64).to_le_bytes());
+                rec.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                let ft = if p.fs.node_type(*id) == NodeType::Dir { 3u8 } else { 4 };
+                rec.extend_from_slice(&[ft, 0, 0, 0]);
+                rec.extend_from_slice(name.as_bytes());
+                let n = rec.len().min(dst.len() - used);
+                dst[used..used + n].copy_from_slice(&rec[..n]);
+                used += n;
+                if n < rec.len() {
+                    break;
+                }
+            }
+            m.put_u32(out, used as u32)?;
+            Some(SUCCESS)
+        }))
+    })?;
+
+    l.func_wrap(MODULE, "path_open", |mut c: C, dirfd: i32, _df: i32, pp: i32, pl: i32, oflags: i32, _rb: i64, _ri: i64, fdflags: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let path = m.str(pp, pl)?;
+            Some(match path_open(p, dirfd, &path, oflags, fdflags) {
+                Ok(fd) => {
+                    m.put_u32(out, fd as u32)?;
+                    SUCCESS
+                }
+                Err(e) => e,
+            })
+        }))
+    })?;
+    l.func_wrap(MODULE, "path_filestat_get", |mut c: C, dirfd: i32, _fl: i32, pp: i32, pl: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let path = m.str(pp, pl)?;
+            let base = match p.dir_node(dirfd) {
+                Ok(b) => b,
+                Err(e) => return Some(e),
+            };
+            Some(match p.fs.resolve(base, &path) {
+                Ok(id) => {
+                    let ft = if p.fs.node_type(id) == NodeType::Dir { 3 } else { 4 };
+                    put_filestat(&mut m, out, ft, p.fs.size(id), id)?;
+                    SUCCESS
+                }
+                Err(e) => errno(e),
+            })
+        }))
+    })?;
+    l.func_wrap(MODULE, "path_create_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let path = m.str(pp, pl)?;
+            Some(path_op(p, dirfd, &path, |fs, d, n| fs.create_dir(d, n).map(|_| ())))
+        }))
+    })?;
+    l.func_wrap(MODULE, "path_remove_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let path = m.str(pp, pl)?;
+            Some(path_op(p, dirfd, &path, |fs, d, n| fs.remove(d, n, true)))
+        }))
+    })?;
+    l.func_wrap(MODULE, "path_unlink_file", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let path = m.str(pp, pl)?;
+            Some(path_op(p, dirfd, &path, |fs, d, n| fs.remove(d, n, false)))
+        }))
+    })?;
+    l.func_wrap(MODULE, "path_rename", |mut c: C, fd1: i32, p1: i32, l1: i32, fd2: i32, p2: i32, l2: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let (a, b) = (m.str(p1, l1)?, m.str(p2, l2)?);
+            let (b1, b2) = match (p.dir_node(fd1), p.dir_node(fd2)) {
+                (Ok(x), Ok(y)) => (x, y),
+                (Err(e), _) | (_, Err(e)) => return Some(e),
+            };
+            let r = (|| {
+                let (d1, n1) = p.fs.resolve_parent(b1, &a)?;
+                let (d2, n2) = p.fs.resolve_parent(b2, &b)?;
+                p.fs.rename(d1, n1, d2, n2)
+            })();
+            Some(r.map_or_else(errno, |_| SUCCESS))
+        }))
+    })?;
+    l.func_wrap(MODULE, "path_readlink", |_c: C, _fd: i32, _p: i32, _l: i32, _b: i32, _bl: i32, _o: i32| -> i32 { NOSYS })?;
+    l.func_wrap(MODULE, "path_symlink", |_c: C, _a: i32, _b: i32, _fd: i32, _c2: i32, _d: i32| -> i32 { NOSYS })?;
+    l.func_wrap(MODULE, "path_link", |_c: C, _a: i32, _b: i32, _c2: i32, _d: i32, _e: i32, _f: i32, _g: i32| -> i32 { NOSYS })?;
+
+    l.func_wrap(MODULE, "poll_oneoff", |mut c: C, input: i32, output: i32, nsubs: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let mut sleep: Option<u64> = None;
+            for i in 0..nsubs {
+                let sub = m.get(input.wrapping_add(i * 48), 48)?.to_vec();
+                let userdata = &sub[0..8];
+                let tag = sub[8];
+                if tag == 0 {
+                    let timeout = u64::from_le_bytes(sub[24..32].try_into().ok()?);
+                    let abs = u16::from_le_bytes(sub[40..42].try_into().ok()?) & 1 != 0;
+                    let rel = if abs { timeout.saturating_sub(p.host.monotonic_ns()) } else { timeout };
+                    sleep = Some(sleep.map_or(rel, |s| s.min(rel)));
+                }
+                let ev = m.get_mut(output.wrapping_add(i * 32), 32)?;
+                ev.fill(0);
+                ev[0..8].copy_from_slice(userdata);
+                ev[10] = tag;
+            }
+            if let Some(ns) = sleep {
+                p.host.sleep_ns(ns);
+            }
+            m.put_u32(out, nsubs as u32)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    Ok(())
+}
+
+fn write_strings(m: &mut Mem, list: &[String], ptrs: i32, buf: i32) -> Option<i32> {
+    let mut off = 0i32;
+    for (i, s) in list.iter().enumerate() {
+        m.put_u32(ptrs + 4 * i as i32, (buf + off) as u32)?;
+        let dst = m.get_mut(buf + off, s.len() as i32 + 1)?;
+        dst[..s.len()].copy_from_slice(s.as_bytes());
+        dst[s.len()] = 0;
+        off += s.len() as i32 + 1;
+    }
+    Some(SUCCESS)
+}
+
+fn put_filestat(m: &mut Mem, out: i32, ft: u8, size: u64, ino: usize) -> Option<()> {
+    let b = m.get_mut(out, 64)?;
+    b.fill(0);
+    b[8..16].copy_from_slice(&(ino as u64).to_le_bytes());
+    b[16] = ft;
+    b[24..32].copy_from_slice(&1u64.to_le_bytes());
+    b[32..40].copy_from_slice(&size.to_le_bytes());
+    Some(())
+}
+
+fn path_op(
+    p: &mut Proc,
+    dirfd: i32,
+    path: &str,
+    f: impl FnOnce(&mut Vfs, NodeId, &str) -> Result<(), FsError>,
+) -> i32 {
+    let base = match p.dir_node(dirfd) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let r = p.fs.resolve_parent(base, path).and_then(|(d, n)| f(&mut p.fs, d, n));
+    r.map_or_else(errno, |_| SUCCESS)
+}
+
+fn path_open(p: &mut Proc, dirfd: i32, path: &str, oflags: i32, fdflags: i32) -> Result<i32, i32> {
+    const CREAT: i32 = 1;
+    const DIRECTORY: i32 = 2;
+    const EXCL: i32 = 4;
+    const TRUNC: i32 = 8;
+    let base = p.dir_node(dirfd)?;
+    let node = match p.fs.resolve(base, path) {
+        Ok(id) => {
+            if oflags & (CREAT | EXCL) == (CREAT | EXCL) {
+                return Err(EXIST);
+            }
+            id
+        }
+        Err(FsError::NotFound) if oflags & CREAT != 0 => {
+            let (d, n) = p.fs.resolve_parent(base, path).map_err(errno)?;
+            p.fs.create_file(d, n).map_err(errno)?
+        }
+        Err(e) => return Err(errno(e)),
+    };
+    let is_dir = p.fs.node_type(node) == NodeType::Dir;
+    if oflags & DIRECTORY != 0 && !is_dir {
+        return Err(NOTDIR);
+    }
+    if is_dir {
+        return Ok(p.alloc_fd(Fd::Dir { node, preopen: None }));
+    }
+    if oflags & TRUNC != 0 {
+        p.fs.set_len(node, 0).map_err(errno)?;
+    }
+    Ok(p.alloc_fd(Fd::File { node, off: 0, append: fdflags & 1 != 0 }))
+}
+
+// --- running a module -----------------------------------------------------
+
+pub enum RunError {
+    /// Not a valid module, or it failed to link or instantiate.
+    Load(String),
+    /// Trapped at run time.
+    Trap(String),
+}
+
+/// Run a WASI command to completion. Returns the process (so the caller can reclaim the filesystem
+/// and any captured output) and the exit status.
+pub fn run(engine: &Engine, wasm: &[u8], proc: Proc) -> (Proc, Result<i32, RunError>) {
+    let mut store = Store::new(engine, proc);
+    let result = run_inner(engine, wasm, &mut store);
+    (store.into_data(), result)
+}
+
+fn run_inner(engine: &Engine, wasm: &[u8], store: &mut Store<Proc>) -> Result<i32, RunError> {
+    let load = |e: wasmi::Error| RunError::Load(e.to_string());
+    let module = Module::new(engine, wasm).map_err(load)?;
+    let mut linker = <Linker<Proc>>::new(engine);
+    define(&mut linker).map_err(|e| RunError::Load(e.to_string()))?;
+
+    // Anything else the module imports gets a stub that returns ENOSYS, so a program that only
+    // mentions a feature (sockets, say) still loads.
+    for imp in module.imports() {
+        if let ExternType::Func(ty) = imp.ty() {
+            let ty = ty.clone();
+            // Fails with "duplicate definition" for the functions we do implement; that is fine.
+            let _ = linker
+                .func_new(imp.module(), imp.name(), ty, |_c, _params, results| {
+                    for r in results.iter_mut() {
+                        *r = match r {
+                            Val::I64(_) => Val::I64(NOSYS as i64),
+                            _ => Val::I32(NOSYS),
+                        };
+                    }
+                    Ok(())
+                });
+        }
+    }
+
+    let instance = linker.instantiate_and_start(&mut *store, &module).map_err(|e| match e.i32_exit_status() {
+        Some(_) => RunError::Trap(e.to_string()),
+        None => RunError::Load(e.to_string()),
+    });
+    let instance = match instance {
+        Ok(i) => i,
+        Err(e) => return Err(e),
+    };
+    let start = instance
+        .get_typed_func::<(), ()>(&mut *store, "_start")
+        .map_err(|_| RunError::Load("no _start export (not a WASI command)".to_string()))?;
+    match start.call(&mut *store, ()) {
+        Ok(()) => Ok(0),
+        Err(e) => match e.i32_exit_status() {
+            Some(code) => Ok(code),
+            None => Err(RunError::Trap(e.to_string())),
+        },
+    }
+}
+
+pub fn engine() -> Engine {
+    Engine::default()
+}

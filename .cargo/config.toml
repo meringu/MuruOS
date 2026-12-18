@@ -1,10 +1,3 @@
-[unstable]
-build-std = ["core", "compiler_builtins", "alloc"]
-build-std-features = ["compiler-builtins-mem"]
-json-target-spec = true
-
-[build]
-target = ".cargo/x86_64.json"
-
-[target.'cfg(target_os = "none")']
-runner = "bootimage runner"
+[env]
+# wasmi's interpreter loop needs more than the 2 MiB default test-thread stack in debug builds.
+RUST_MIN_STACK = "67108864"

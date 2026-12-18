@@ -1,23 +1,15 @@
-[package]
-name = "muruos"
-version = "0.1.0"
-edition = "2018"
+[workspace]
+resolver = "2"
+members = ["crates/core", "xtask"]
+# The kernels and the userland are built for other targets by xtask, so they are
+# not default members and have their own target dirs.
+exclude = ["crates/kernel-x86_64", "crates/kernel-aarch64", "userland"]
 
-[[bin]]
-name = "muruos"
-test = false
-bench = false
+[workspace.package]
+edition = "2021"
+version = "0.2.0"
 
-[dependencies]
-async-trait = "0.1"
-bootloader = { version = "0.9", features = ["map_physical_memory"] }
-conquer-once = { version = "0.4", default-features = false }
-crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
-hashbrown = "0.17"
-lazy_static = { version = "1.5", features = ["spin_no_std"] }
-linked_list_allocator = "0.10"
-pc-keyboard = "0.9"
-pic8259 = "0.11"
-spin = "0.12"
-x86_64 = "0.15.5"
+[profile.dev.package.wasmi]
+opt-level = 3
+[profile.dev.package.wasmi_core]
+opt-level = 3

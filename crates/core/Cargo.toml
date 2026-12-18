@@ -1,0 +1,8 @@
+[package]
+name = "muru-core"
+edition.workspace = true
+version.workspace = true
+description = "Architecture-independent parts of MuruOS: VFS, WASI host, process runner, shell."
+
+[dependencies]
+wasmi = { version = "2", default-features = false, features = ["validate"] }
