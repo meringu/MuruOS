@@ -1,0 +1,26 @@
+[package]
+name = "muruos-i686"
+edition = "2021"
+version = "0.2.0"
+build = "build.rs"
+
+[[bin]]
+name = "muruos-i686"
+test = false
+bench = false
+
+[dependencies]
+muru-core = { path = "../core" }
+linked_list_allocator = "0.10"
+pc-keyboard = "0.8"
+spin = "0.9"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+[profile.dev]
+panic = "abort"
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

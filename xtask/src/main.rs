@@ -6,6 +6,8 @@
 //!   image               build UEFI and BIOS disk images in target/images/
 //!   run [--bios]        boot in QEMU (window + serial on the terminal)
 //!   test-boot [--bios]  boot headless, type commands on the serial port, check the replies
+//!   test-boot-i686      boot the 32-bit kernel (the one the website runs) in QEMU
+//!   web                 build the static site in target/web (page + i686 kernel + v86)
 //!   kernel-aarch64 [--platform virt|rpi3|rpi4]       build the aarch64 kernel
 //!   pi-image --platform rpi3|rpi4                    kernel8.img + config.txt for an SD card
 //!   run-aarch64 / test-boot-aarch64 [--platform ..]  QEMU (virt, or raspi3b for rpi3)
@@ -201,6 +203,67 @@ fn qemu_aarch64(elf: &Path, platform: &str, serial: &str) -> Command {
     container_command("qemu-system-aarch64", &args, &[(elf, "/kernel.elf")])
 }
 
+fn kernel_i686() -> PathBuf {
+    initramfs();
+    let dir = root().join("crates/kernel-i686");
+    run(Command::new("cargo").current_dir(&dir).args(["build", "--release"]));
+    dir.join("target/i686-muruos/release/muruos-i686")
+}
+
+fn qemu_i386(elf: &Path, serial: &str) -> Command {
+    let mut args: Vec<String> = ["-m", "512M", "-display", "none", "-no-reboot", "-serial"].iter().map(|s| s.to_string()).collect();
+    args.push(serial.into());
+    if have("qemu-system-i386") {
+        args.extend(["-kernel".into(), elf.display().to_string()]);
+        let mut c = Command::new("qemu-system-i386");
+        c.args(args);
+        return c;
+    }
+    args.extend(["-kernel".into(), "/kernel.elf".into()]);
+    container_command("qemu-system-i386", &args, &[(elf, "/kernel.elf")])
+}
+
+// v86 (browser PC emulator) assets, pinned. The BIOS files are not in the npm package.
+const V86_NPM: &str = "0.5.494";
+const V86_BIOS_REV: &str = "3d290f2fcdde31e41a70374fc87fc6ba19bc6849";
+
+/// Assemble the static site in target/web: the page, the i686 kernel and the v86 emulator.
+fn web() -> PathBuf {
+    let kernel = kernel_i686();
+    let out = root().join("target/web");
+    let vendor = root().join("target/vendor/v86");
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(&out).unwrap();
+    fs::create_dir_all(&vendor).unwrap();
+    if !vendor.join("libv86.js").exists() {
+        let tmp = vendor.join("npm");
+        fs::create_dir_all(&tmp).unwrap();
+        run(Command::new("npm").current_dir(&tmp).args(["pack", &format!("v86@{V86_NPM}"), "--silent"]));
+        let tgz = fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "tgz")).expect("npm pack output");
+        run(Command::new("tar").current_dir(&tmp).args(["xzf"]).arg(&tgz));
+        for f in ["libv86.js", "v86.wasm"] {
+            fs::copy(tmp.join("package/build").join(f), vendor.join(f)).unwrap();
+        }
+        fs::copy(tmp.join("package/LICENSE"), vendor.join("LICENSE.v86")).unwrap();
+        for f in ["seabios.bin", "vgabios.bin"] {
+            run(Command::new("curl").args(["-fsSL", "-o"]).arg(vendor.join(f)).arg(format!("https://raw.githubusercontent.com/copy/v86/{V86_BIOS_REV}/bios/{f}")));
+        }
+    }
+    for f in ["libv86.js", "v86.wasm", "seabios.bin", "vgabios.bin", "LICENSE.v86"] {
+        fs::copy(vendor.join(f), out.join(f)).unwrap();
+    }
+    for f in ["index.html", "CNAME"] {
+        fs::copy(root().join("web").join(f), out.join(f)).unwrap();
+    }
+    fs::copy(kernel, out.join("muruos-i686.elf")).unwrap();
+    out
+}
+
+fn test_boot_i686() {
+    let elf = kernel_i686();
+    drive(qemu_i386(&elf, "stdio"), "i686 multiboot");
+}
+
 fn kernel_aarch64(platform: &str) -> PathBuf {
     initramfs();
     let dir = root().join("crates/kernel-aarch64");
@@ -320,6 +383,8 @@ fn main() {
             cleanup();
         }
         Some("test-boot") => test_boot(bios),
+        Some("test-boot-i686") => test_boot_i686(),
+        Some("web") => println!("{}", web().display()),
         Some("kernel-aarch64") => println!("{}", kernel_aarch64(&platform).display()),
         Some("pi-image") => println!("{}", pi_image(&platform).display()),
         Some("run-aarch64") => {

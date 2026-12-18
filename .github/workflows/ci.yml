@@ -21,6 +21,8 @@ jobs:
         run: cargo xtask test-boot --bios
       - name: Boot x86_64 UEFI
         run: cargo xtask test-boot
+      - name: Boot i686 (the kernel behind the website)
+        run: cargo xtask test-boot-i686
       - name: Boot aarch64 virt
         run: cargo xtask test-boot-aarch64 --platform virt
       - name: Boot Raspberry Pi 3 (QEMU raspi3b)

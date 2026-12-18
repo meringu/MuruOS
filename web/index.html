@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuruOS</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #0b0b0c; color: #ddd; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+  p { margin: .25rem 0 1rem; color: #aaa; }
+  a { color: #8ab4ff; }
+  #screen { background: #000; border: 1px solid #333; width: fit-content; max-width: 100%; min-height: 200px; }
+  #screen > div { white-space: pre; font: 14px monospace; line-height: 1; }
+  #screen canvas { max-width: 100%; height: auto !important; display: block; }
+  #status { margin: .5rem 0; color: #888; min-height: 1.5em; }
+  button { font: inherit; padding: .3rem .8rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>MuruOS</h1>
+  <p>A small operating system whose programs are WebAssembly. This is the real 32-bit x86 kernel (a Multiboot ELF) running in an in-browser PC emulator (<a href="https://github.com/copy/v86">v86</a>). Click the screen and type: try
+  <code>help</code>, <code>ls /bin</code>, or <code>echo one two three | tr ' ' '\n' | wc -l</code>.
+  Source: <a href="https://github.com/meringu/MuruOS">meringu/MuruOS</a>.</p>
+  <div id="status">Loading…</div>
+  <div id="screen"><div></div><canvas></canvas></div>
+  <p><button id="reset" disabled>Restart</button></p>
+</main>
+<script src="libv86.js"></script>
+<script>
+(async () => {
+  const status = document.getElementById("status");
+  const reset = document.getElementById("reset");
+  try {
+    status.textContent = "Booting…";
+    const emulator = new V86({
+      wasm_path: "v86.wasm",
+      bios: { url: "seabios.bin" },
+      vga_bios: { url: "vgabios.bin" },
+      multiboot: { url: "muruos-i686.elf" },
+      memory_size: 256 * 1024 * 1024,
+      vga_memory_size: 8 * 1024 * 1024,
+      screen_container: document.getElementById("screen"),
+      autostart: true,
+    });
+    window.emulator = emulator;
+    emulator.add_listener("emulator-ready", () => { status.textContent = "Running. Click the screen to type."; reset.disabled = false; });
+    reset.onclick = () => emulator.restart();
+  } catch (e) {
+    status.textContent = "Could not start: " + e.message;
+  }
+})();
+</script>
+</body>
+</html>

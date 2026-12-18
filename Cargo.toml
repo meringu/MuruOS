@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "xtask"]
 # The kernels and the userland are built for other targets by xtask, so they are
 # not default members and have their own target dirs.
-exclude = ["crates/kernel-x86_64", "crates/kernel-aarch64", "userland"]
+exclude = ["crates/kernel-x86_64", "crates/kernel-aarch64", "crates/kernel-i686", "userland"]
 
 [workspace.package]
 edition = "2021"

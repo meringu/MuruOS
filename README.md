@@ -2,7 +2,7 @@
 
 A small operating system whose programs are WebAssembly. The kernel (Rust, `no_std`) embeds the
 [wasmi](https://github.com/wasmi-labs/wasmi) interpreter and implements WASI preview 1, so any
-`wasm32-wasip1` command runs unmodified. It boots on x86_64 (BIOS and UEFI) and aarch64 (QEMU, Raspberry Pi 3/4).
+`wasm32-wasip1` command runs unmodified. It boots on x86_64 (BIOS and UEFI), 32-bit x86 (Multiboot) and aarch64 (QEMU, Raspberry Pi 3/4).
 
 ```
  __  __                   ___  ____
@@ -13,6 +13,8 @@ A small operating system whose programs are WebAssembly. The kernel (Rust, `no_s
 muru:~$ echo one two three | tr ' ' '\n' | wc -l
       3
 ```
+
+**Try it in your browser: https://muruos.henare.dev** (the 32-bit x86 kernel running in the v86 PC emulator).
 
 What works: framebuffer and serial console, a shell (mush) with pipes, redirects, globs and variables, an in-memory
 filesystem loaded from an initramfs, ~40 coreutils (`ls cat cp mv rm mkdir grep sort uniq head tail wc tr cut find
@@ -32,6 +34,8 @@ rustup target add wasm32-wasip1 x86_64-unknown-none aarch64-unknown-none-softflo
 cargo test -p muru-core                  # shell + WASI + coreutils on the host
 cargo xtask test-boot                    # boot x86_64 UEFI in QEMU, type commands on the serial port
 cargo xtask test-boot --bios             # same, BIOS
+cargo xtask test-boot-i686               # the 32-bit kernel the website runs
+cargo xtask web                          # build the website into target/web
 cargo xtask test-boot-aarch64            # QEMU virt; add --platform rpi3 for raspi3b
 cargo xtask run                          # interactive QEMU window (x86_64)
 cargo xtask image                        # disk images for a USB stick

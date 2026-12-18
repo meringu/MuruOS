@@ -11,6 +11,9 @@ ELF loader: the sandbox is the WebAssembly VM, and a WASI import is the system c
 crates/core/            muru-core (no_std + alloc): VFS, WASI host, shell, tty line discipline,
                         framebuffer text console. Tested on the host with `cargo test`.
 crates/kernel-x86_64/   x86_64 kernel. bootloader 0.11 boots it from BIOS or UEFI.
+crates/kernel-i686/     32-bit x86 Multiboot kernel (VGA text). Exists so the browser demo can run it: v86 emulates
+                        32-bit x86 only, so it cannot run the x86_64 kernel. Also boots old PCs.
+web/                    the website (muruos.henare.dev, GitHub Pages): page + `cargo xtask web` assembles it.
 crates/kernel-aarch64/  aarch64 kernel: QEMU virt, Raspberry Pi 3, Raspberry Pi 4.
 userland/box/           WASI multicall binary with the coreutils (a stopgap until murulang can do it).
 rootfs/                 files that go into the initramfs (/etc/motd, /home, ...).
