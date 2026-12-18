@@ -1,14 +1,23 @@
 //! Text console on the linear framebuffer the bootloader hands over.
 
-use bootloader_api::info::{FrameBuffer, PixelFormat};
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
 const HEIGHT: RasterHeight = RasterHeight::Size16;
 const LINE_GAP: usize = 2;
 const PAD: usize = 4;
 
+/// Byte order of a pixel in the framebuffer. All of them are drawn as grey text on black.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PixelFormat {
+    Rgb,
+    Bgr,
+    /// One byte per pixel.
+    Gray,
+}
+
 pub struct Console {
     buf: &'static mut [u8],
+    #[allow(dead_code)]
     width: usize,
     height: usize,
     stride: usize,
@@ -33,23 +42,30 @@ enum Esc {
 }
 
 impl Console {
-    pub fn new(fb: &'static mut FrameBuffer) -> Self {
-        let info = fb.info();
+    /// `stride` is in pixels; `bpp` is bytes per pixel.
+    pub fn new(
+        buf: &'static mut [u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+        bpp: usize,
+        format: PixelFormat,
+    ) -> Self {
         let cw = get_raster_width(FontWeight::Regular, HEIGHT);
         let ch = HEIGHT.val() + LINE_GAP;
         let mut c = Console {
-            width: info.width,
-            height: info.height,
-            stride: info.stride,
-            bpp: info.bytes_per_pixel,
-            format: info.pixel_format,
-            buf: fb.buffer_mut(),
+            width,
+            height,
+            stride,
+            bpp,
+            format,
+            buf,
             cw,
             ch,
             col: 0,
             row: 0,
-            cols: (info.width.saturating_sub(2 * PAD)) / cw,
-            rows: (info.height.saturating_sub(2 * PAD)) / ch,
+            cols: (width.saturating_sub(2 * PAD)) / cw,
+            rows: (height.saturating_sub(2 * PAD)) / ch,
             esc: Esc::None,
             esc_buf: [0; 8],
             esc_len: 0,
@@ -68,12 +84,7 @@ impl Console {
         let off = (y * self.stride + x) * self.bpp;
         let Some(px) = self.buf.get_mut(off..off + self.bpp) else { return };
         match self.format {
-            PixelFormat::Rgb | PixelFormat::Bgr => {
-                px[0] = v;
-                px[1] = v;
-                px[2] = v;
-            }
-            PixelFormat::U8 => px[0] = v,
+            PixelFormat::Gray => px[0] = v,
             _ => px.fill(v),
         }
     }

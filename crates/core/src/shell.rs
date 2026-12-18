@@ -134,6 +134,7 @@ impl Shell {
         self.env.get(name).cloned().unwrap_or_default()
     }
 
+    #[allow(unused_assignments)]
     fn tokenize(&self, line: &str) -> Result<Vec<Tok>, String> {
         let mut toks = Vec::new();
         let mut chars = line.chars().peekable();

@@ -5,7 +5,6 @@
 extern crate alloc;
 
 mod cpu;
-mod fb;
 mod input;
 mod serial;
 mod time;
@@ -36,7 +35,7 @@ entry_point!(kmain, config = &BOOTLOADER_CONFIG);
 
 static INITRAMFS: &[u8] = include_bytes!("../../../target/initramfs.tar");
 
-static FB: Mutex<Option<fb::Console>> = Mutex::new(None);
+static FB: Mutex<Option<muru_core::fbcon::Console>> = Mutex::new(None);
 
 /// Output to both the serial port and the screen.
 pub fn console_write(data: &[u8]) {
@@ -102,8 +101,16 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
     cpu::init();
     if let Some(fb) = boot_info.framebuffer.as_mut() {
         // The console keeps the buffer for the rest of the kernel's life.
-        let fb: &'static mut _ = unsafe { &mut *(fb as *mut _) };
-        *FB.lock() = Some(fb::Console::new(fb));
+        use bootloader_api::info::PixelFormat as P;
+        use muru_core::fbcon::{Console, PixelFormat};
+        let fb: &'static mut bootloader_api::info::FrameBuffer = unsafe { &mut *(fb as *mut _) };
+        let i = fb.info();
+        let format = match i.pixel_format {
+            P::Bgr => PixelFormat::Bgr,
+            P::U8 => PixelFormat::Gray,
+            _ => PixelFormat::Rgb,
+        };
+        *FB.lock() = Some(Console::new(fb.buffer_mut(), i.width, i.height, i.stride, i.bytes_per_pixel, format));
     }
 
     // Use the biggest usable region above 1 MiB as the heap, through the bootloader's physical mapping.

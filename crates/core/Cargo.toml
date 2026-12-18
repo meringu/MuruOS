@@ -6,3 +6,4 @@ description = "Architecture-independent parts of MuruOS: VFS, WASI host, process
 
 [dependencies]
 wasmi = { version = "2", default-features = false, features = ["validate"] }
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }

@@ -1,0 +1,32 @@
+[package]
+name = "muruos-aarch64"
+edition = "2021"
+version = "0.2.0"
+build = "build.rs"
+
+[[bin]]
+name = "muruos-aarch64"
+test = false
+bench = false
+
+[features]
+# Pick exactly one platform.
+default = ["virt"]
+virt = []   # QEMU -M virt
+rpi3 = []   # Raspberry Pi 3 / Zero 2 W (also QEMU -M raspi3b)
+rpi4 = []   # Raspberry Pi 4 / 400 / CM4
+
+[dependencies]
+muru-core = { path = "../core" }
+linked_list_allocator = "0.10"
+spin = "0.9"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+[profile.dev]
+panic = "abort"
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

@@ -6,6 +6,9 @@
 //!   image               build UEFI and BIOS disk images in target/images/
 //!   run [--bios]        boot in QEMU (window + serial on the terminal)
 //!   test-boot [--bios]  boot headless, type commands on the serial port, check the replies
+//!   kernel-aarch64 [--platform virt|rpi3|rpi4]       build the aarch64 kernel
+//!   pi-image --platform rpi3|rpi4                    kernel8.img + config.txt for an SD card
+//!   run-aarch64 / test-boot-aarch64 [--platform ..]  QEMU (virt, or raspi3b for rpi3)
 
 use std::fs;
 use std::io::{Read, Write};
@@ -136,12 +139,24 @@ fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, img: &str) -> Ve
     args
 }
 
-fn container_command(name: String, img: &Path, bios: bool, display: bool, serial: &str) -> Command {
-    let args = qemu_args(bios, display, serial, "/usr/share/OVMF/OVMF_CODE_4M.fd", "/disk.img");
+/// Run `program args` in the QEMU helper container, with `files` copied in first. The Docker daemon may be
+/// remote (docker-in-docker), so nothing is bind-mounted.
+fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) -> Command {
+    let name = format!("muruos-qemu-{}", std::process::id());
+    let has = Command::new("docker").args(["image", "inspect", QEMU_IMAGE]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    if !has {
+        let mut b = Command::new("docker").args(["build", "-t", QEMU_IMAGE, "-"]).stdin(Stdio::piped()).spawn().expect("docker build");
+        b.stdin.take().unwrap().write_all(b"FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
+        assert!(b.wait().unwrap().success(), "docker build failed");
+    }
+    let _ = Command::new("docker").args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let mut create = Command::new("docker");
-    create.args(["create", "-i", "--name", &name, QEMU_IMAGE, "qemu-system-x86_64"]).args(&args);
+    create.args(["create", "-i", "--name", &name, QEMU_IMAGE, program]).args(args);
     run(&mut create);
-    run(Command::new("docker").arg("cp").arg(img).arg(format!("{name}:/disk.img")));
+    CONTAINER.with(|c| *c.borrow_mut() = Some(name.clone()));
+    for (host, inside) in files {
+        run(Command::new("docker").arg("cp").arg(host).arg(format!("{name}:{inside}")));
+    }
     let mut c = Command::new("docker");
     c.args(["start", "-ai", &name]);
     c
@@ -156,32 +171,84 @@ fn cleanup() {
 }
 
 fn qemu_command(img: &Path, bios: bool, display: bool, serial: &str) -> Command {
-    let local = have("qemu-system-x86_64") && (bios || ovmf().is_some());
-    if local {
+    if have("qemu-system-x86_64") && (bios || ovmf().is_some()) {
         let fw = ovmf().map(|p| p.display().to_string()).unwrap_or_default();
         let mut c = Command::new("qemu-system-x86_64");
         c.args(qemu_args(bios, display, serial, &fw, &img.display().to_string()));
         return c;
     }
-    {
-        // Build the helper image once.
-        let has = Command::new("docker").args(["image", "inspect", QEMU_IMAGE]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
-        if !has {
-            let mut b = Command::new("docker").args(["build", "-t", QEMU_IMAGE, "-"]).stdin(Stdio::piped()).spawn().expect("docker build");
-            b.stdin.take().unwrap().write_all(b"FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-gui ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
-            assert!(b.wait().unwrap().success(), "docker build failed");
-        }
-        // The Docker daemon may be remote (docker-in-docker), so copy the image in rather than bind-mounting it.
-        let name = format!("muruos-qemu-{}", std::process::id());
-        CONTAINER.with(|c| *c.borrow_mut() = Some(name.clone()));
-        container_command(name, img, bios, display, serial)
+    let args = qemu_args(bios, display, serial, "/usr/share/OVMF/OVMF_CODE_4M.fd", "/disk.img");
+    container_command("qemu-system-x86_64", &args, &[(img, "/disk.img")])
+}
+
+/// QEMU for the aarch64 kernels. `platform` is virt, rpi3 or rpi4 (rpi4 needs QEMU 9+).
+fn qemu_aarch64(elf: &Path, platform: &str, serial: &str) -> Command {
+    let machine: &[&str] = match platform {
+        "virt" => &["-M", "virt", "-cpu", "cortex-a72", "-m", "1G"],
+        "rpi3" => &["-M", "raspi3b"],
+        "rpi4" => &["-M", "raspi4b"],
+        p => panic!("unknown platform {p}"),
+    };
+    let mut args: Vec<String> = machine.iter().map(|s| s.to_string()).collect();
+    args.extend(["-display".into(), "none".into(), "-serial".into(), serial.into(), "-no-reboot".into()]);
+    if have("qemu-system-aarch64") {
+        args.extend(["-kernel".into(), elf.display().to_string()]);
+        let mut c = Command::new("qemu-system-aarch64");
+        c.args(args);
+        return c;
     }
+    args.extend(["-kernel".into(), "/kernel.elf".into()]);
+    container_command("qemu-system-aarch64", &args, &[(elf, "/kernel.elf")])
+}
+
+fn kernel_aarch64(platform: &str) -> PathBuf {
+    initramfs();
+    let dir = root().join("crates/kernel-aarch64");
+    run(Command::new("cargo").current_dir(&dir).args(["build", "--release", "--target", "aarch64-unknown-none-softfloat", "--no-default-features", "--features", platform]));
+    let elf = dir.join("target/aarch64-unknown-none-softfloat/release/muruos-aarch64");
+    let out = root().join(format!("target/images/muruos-{platform}.elf"));
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    fs::copy(&elf, &out).unwrap();
+    out
+}
+
+/// Raspberry Pi SD card contents: kernel8.img + config.txt (copy next to the firmware files).
+fn pi_image(platform: &str) -> PathBuf {
+    let elf = kernel_aarch64(platform);
+    let dir = root().join(format!("target/images/{platform}-sdcard"));
+    fs::create_dir_all(&dir).unwrap();
+    let objcopy = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
+    let sysroot = String::from_utf8(objcopy.stdout).unwrap().trim().to_string();
+    let tool = fs::read_dir(format!("{sysroot}/lib/rustlib"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("bin/llvm-objcopy"))
+        .find(|p| p.exists())
+        .expect("llvm-objcopy (rustup component add llvm-tools)");
+    run(Command::new(tool).args(["-O", "binary"]).arg(&elf).arg(dir.join("kernel8.img")));
+    fs::write(
+        dir.join("config.txt"),
+        "# Copy kernel8.img and this file onto a Raspberry Pi boot partition (with the stock firmware files).\narm_64bit=1\nenable_uart=1\nkernel=kernel8.img\nuart_2ndstage=1\ndisable_splash=1\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn test_boot_aarch64(platform: &str) {
+    let elf = kernel_aarch64(platform);
+    let cmd = qemu_aarch64(&elf, platform, "stdio");
+    drive(cmd, &format!("aarch64 {platform}"));
 }
 
 fn test_boot(bios: bool) {
     let (uefi, bios_img) = images();
     let img = if bios { bios_img } else { uefi };
-    let mut child = qemu_command(&img, bios, false, "stdio").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("qemu");
+    drive(qemu_command(&img, bios, false, "stdio"), if bios { "x86_64 BIOS" } else { "x86_64 UEFI" });
+}
+
+/// Boot a command that exposes the guest's serial port on stdio, type at it, and check the replies.
+fn drive(mut cmd: Command, what: &str) {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("qemu");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -219,7 +286,7 @@ fn test_boot(bios: bool) {
             stdin.write_all(send.as_bytes()).unwrap();
             stdin.flush().unwrap();
         }
-        let found = wait_for(expect, 90, &mut seen);
+        let found = wait_for(expect, 120, &mut seen);
         println!("[{}] {:?} -> {:?}", if found { " ok " } else { "FAIL" }, send.trim_end(), expect);
         if !found {
             ok = false;
@@ -232,12 +299,13 @@ fn test_boot(bios: bool) {
         eprintln!("--- serial output ---\n{seen}");
         std::process::exit(1);
     }
-    println!("boot test passed ({})", if bios { "BIOS" } else { "UEFI" });
+    println!("boot test passed ({what})");
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bios = args.iter().any(|a| a == "--bios");
+    let platform = args.iter().position(|a| a == "--platform").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "virt".into());
     match args.first().map(|s| s.as_str()) {
         Some("userland") => println!("{}", userland().display()),
         Some("initramfs") => println!("{}", initramfs().display()),
@@ -252,6 +320,13 @@ fn main() {
             cleanup();
         }
         Some("test-boot") => test_boot(bios),
+        Some("kernel-aarch64") => println!("{}", kernel_aarch64(&platform).display()),
+        Some("pi-image") => println!("{}", pi_image(&platform).display()),
+        Some("run-aarch64") => {
+            run(&mut qemu_aarch64(&kernel_aarch64(&platform), &platform, "stdio"));
+            cleanup();
+        }
+        Some("test-boot-aarch64") => test_boot_aarch64(&platform),
         _ => {
             eprintln!("usage: cargo xtask <userland|initramfs|kernel|image|run|test-boot> [--bios]");
             std::process::exit(2);

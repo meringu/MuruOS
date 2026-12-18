@@ -54,6 +54,7 @@ dependencies = [
 name = "muru-core"
 version = "0.2.0"
 dependencies = [
+ "noto-sans-mono-bitmap",
  "wasmi",
 ]
 
@@ -64,7 +65,6 @@ dependencies = [
  "bootloader_api",
  "linked_list_allocator",
  "muru-core",
- "noto-sans-mono-bitmap",
  "pc-keyboard",
  "spin",
  "x86_64",
