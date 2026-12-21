@@ -385,7 +385,8 @@ fn drive(mut cmd: Command, what: &str) {
         ("echo one two three | tr ' ' '\\n' | wc -l\r", "      3"),
         ("mkdir /tmp/x && cd /tmp/x && echo hi > f && cat f && pwd\r", "/tmp/x"),
         ("yes | head -2 | nl\r", "     2\ty"),
-        ("seq 200000 | sort -rn | tail -1; echo sorted\r", "\nsorted"),
+        // More than a pipe holds
+        ("seq 20000 | sort -rn | tail -1; echo sorted\r", "\nsorted"),
         ("sleep 1000\r", "sleep 1000"),
         ("\x03", "^C"),
         ("ls /bin | wc -l; echo $?\r", &count),
