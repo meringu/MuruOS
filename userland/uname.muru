@@ -1,4 +1,4 @@
-# uname [-amnrs]: the name of the system. -a says everything.
+# uname [-amnrs]: the name of the system. -a prints all of it.
 
 import "lib/tool.muru"
 import std/bytes

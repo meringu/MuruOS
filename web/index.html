@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MuruOS: a small operating system in your browser</title>
-<meta name="description" content="A small operating system whose programs are WebAssembly, written in Murulang. Try it in the browser.">
+<meta name="description" content="A small operating system that runs in your browser on an emulated PC. Its shell and programs are written in Murulang and compiled to WebAssembly.">
 <link rel="icon" href="icon.svg">
 <style>
   :root {
@@ -54,8 +54,10 @@
 <body>
 <main>
   <h1>MuruOS</h1>
-  <p>A small operating system whose shell and programs are WebAssembly, written in
-    <a href="https://murulang.henare.dev">Murulang</a>. It runs here on an emulated PC, and nothing you do leaves this page.</p>
+  <p>A small operating system. Its shell and programs are written in
+    <a href="https://murulang.henare.dev">Murulang</a> and compiled to WebAssembly.</p>
+  <p>It runs in your browser, on an emulated PC. The commands you type and the files you make stay in the memory of this tab.
+    They aren't sent to a server, and they are gone when you close or reload the page.</p>
   <div id="computer">
     <div id="screen"><div></div><canvas></canvas>
     <textarea id="keys" class="phone_keyboard" aria-label="Keyboard of MuruOS" aria-describedby="leave" autocapitalize="off"
@@ -77,7 +79,7 @@
   <h2>How it works</h2>
   <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a small <code>.wasm</code> file with memory
     of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator
-    <a href="https://github.com/copy/v86">v86</a>. Others start on 64-bit PCs and on ARM.</p>
+    <a href="https://github.com/copy/v86">v86</a>. There are also versions for 64-bit PCs and for ARM.</p>
   <p><a href="https://github.com/meringu/MuruOS">Source code and documentation</a></p>
 </main>
 <script src="libv86.js"></script>
@@ -106,7 +108,7 @@
     pc.add_listener("emulator-ready", () => {
       // Only while the screen has the focus, so that the keys work as usual on the rest of the page
       pc.keyboard_set_enabled(document.activeElement === keys);
-      status.innerHTML = 'Click the screen to type. <span id="leave">Shift and Tab leave it.</span>';
+      status.innerHTML = 'Click the screen to type. <span id="leave">Press Shift+Tab to leave it.</span>';
       restart.disabled = false;
       for (const button of commands) button.disabled = false;
     });

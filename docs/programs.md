@@ -28,7 +28,7 @@ main!(args) =
 | `lib/system.muru` | starting programs, pipes, single keys, power off |
 | `lib/syntax.muru`, `lib/editor.muru` | the commands and the line editor of the shell |
 
-## What a program can count on
+## What the kernel provides
 
 - **Files, arguments, clocks and random numbers** come through WASI preview 1, which the standard library of Murulang uses.
   Programs in other languages work as well: put a `wasm32-wasip1` command in `rootfs/bin/`. A call that MuruOS lacks gives

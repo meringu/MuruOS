@@ -7,9 +7,23 @@ works, `docs/programs.md` how to write a program.
 - What isn't about one board belongs in `crates/core`, which `cargo test` can run.
 - The kernels are workspaces of their own, each with its `Cargo.lock`.
 - To update the compiler, change the commit in `crates/userland/Cargo.toml` (github.com/meringu/murulang).
-- The docs describe what is there now. Text is plain and says what things do.
+- The docs describe what is there now.
 
-Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p muru-core`, then
+## Writing
+
+Rules for the documentation, the website, messages and comments. Reread every changed sentence against them before a push.
+
+- Write what happens, where, and to what: "Commands and files stay in the memory of this tab, and aren't sent to a server",
+  not "nothing you do leaves this page". A reader has to be able to check the sentence, or act on it.
+- Test: if a sentence would fit on the page of any other product, or needs the reader to work out what it refers to, replace
+  it with the fact behind it, or remove it.
+- No slogans and no drama: "nothing you do ...", "that is all it takes", "costs nothing", "the price is", "is a promise",
+  "disappears", "magic". No things that act like people ("the types travel", "the compiler quietly ...").
+- No praise ("small, fast", "simply", "powerful") without a number or an example next to it.
+
+## Checks
+
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p muru-core`, then
 `cargo xtask test-boot --bios` or the test of the board that changed. For the website: `cargo xtask web`, and open it.
 
 GitHub Actions checks all boards and publishes `main` to GitHub Pages at muruos.henare.dev.

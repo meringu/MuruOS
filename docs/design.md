@@ -2,7 +2,8 @@
 
 The user space of MuruOS is WebAssembly. A program is a WASI preview 1 command. The kernel contains an interpreter,
 [wasmi](https://github.com/wasmi-labs/wasmi), and a WASI import is the system call. There is no ring 3, no page table per
-program and no ELF loader: the interpreter keeps programs apart.
+program and no ELF loader. The interpreter checks every memory access, so a program can't read or change the memory of
+another one or of the kernel.
 
 ## Layout
 
@@ -52,4 +53,6 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, idli
 4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.
 5. **Raspberry Pi 5**, and asking a Pi how much memory it has.
 6. **Jobs in the background** (`&`) in the shell.
-7. **Compiling on MuruOS.** The Murulang compiler is written in Rust and isn't built for MuruOS yet.
+7. **Compiling on MuruOS.** The Murulang compiler is written in Rust. Built for `wasm32-wasip1` it is 670 KB and runs on
+   the kernel, but MuruOS doesn't include it yet.
+8. **A text editor.** Files are written with `echo` and `>`, or `cat` and `>`.
