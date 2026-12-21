@@ -1,0 +1,22 @@
+# stat PATH...: what a path is, and its size
+
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+
+main!([]) = tool.usage!("stat PATH...")
+main!(paths) = each!(paths, 0)
+
+each!([], status) = status
+each!([path, ..rest], status) =
+  match file.stat!(path)
+    Error(why) -> each!(rest, tool.fail!("stat", path, why))
+    Ok((kind, size)) ->
+      name =
+        match kind
+          file.Folder -> "directory"
+          file.File -> "regular file"
+          file.Other -> "other"
+      io.print!("  File: " ++ path ++ "\n  Size: " ++ bytes.from_int(size) ++ "\n  Type: " ++ name ++ "\n")
+      each!(rest, status)

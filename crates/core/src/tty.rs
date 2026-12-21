@@ -1,99 +1,128 @@
-//! Line discipline for the console: echo, backspace, history, Ctrl-C / Ctrl-D.
+//! Line discipline for the console: echo, backspace, Ctrl-C and Ctrl-D.
+//!
+//! Programs read whole lines, unless one asked for single keys (as the shell does, to edit lines itself).
 
-use crate::host::Host;
-use alloc::string::String;
+use crate::host::{Host, NoHost};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+/// Ctrl-D
+const END: u8 = 4;
+
 #[derive(Default)]
-pub struct History {
-    lines: Vec<String>,
+pub struct Tty {
+    /// The line being typed.
+    line: Vec<u8>,
+    /// What programs can read. In a line that was read as a whole, `END` is the end of the input.
+    ready: VecDeque<u8>,
+    single_keys: bool,
+    /// Where an escape sequence is: 0 outside, 1 after ESC, 2 after `ESC [`.
+    escape: u8,
 }
 
-impl History {
-    pub fn push(&mut self, line: &str) {
-        if !line.trim().is_empty() && self.lines.last().map(|l| l.as_str()) != Some(line) {
-            self.lines.push(line.into());
+impl Tty {
+    /// Keys that were pressed before the change are treated as if they came after it. True for a Ctrl-C among them.
+    pub fn set_single_keys(&mut self, on: bool, host: &mut dyn Host) -> bool {
+        if on == self.single_keys {
+            return false;
         }
-    }
-}
-
-fn read_byte(host: &mut dyn Host) -> u8 {
-    let mut b = [0u8; 1];
-    loop {
-        if host.console_read(&mut b) == 1 {
-            return b[0];
+        self.single_keys = on;
+        if on {
+            let started = self.line.clone();
+            while !self.line.is_empty() {
+                self.erase(host);
+            }
+            self.ready.extend(started);
+            return false;
         }
-    }
-}
-
-fn erase(host: &mut dyn Host, line: &[u8]) {
-    for &b in line {
-        if b & 0xC0 != 0x80 {
-            host.console_write(b"\x08 \x08");
+        let early = core::mem::take(&mut self.ready);
+        // The shell shows whole lines when it gets to them.
+        let mut stop = false;
+        for key in early {
+            stop |= self.feed(key, &mut NoHost);
         }
+        host.console_write(&self.line);
+        stop
     }
-}
 
-/// Read one line. `None` means end of input (Ctrl-D on an empty line).
-/// A cancelled line (Ctrl-C) comes back empty.
-pub fn read_line(host: &mut dyn Host, mut history: Option<&mut History>) -> Option<String> {
-    let mut line: Vec<u8> = Vec::new();
-    // Index into history while browsing; `lines.len()` means "the line being typed".
-    let mut browse = history.as_ref().map_or(0, |h| h.lines.len());
-    let mut typed: Vec<u8> = Vec::new();
-    loop {
-        match read_byte(host) {
-            b'\r' | b'\n' => {
-                host.console_write(b"\n");
-                return Some(String::from_utf8_lossy(&line).into_owned());
+    pub fn single_keys(&self) -> bool {
+        self.single_keys
+    }
+
+    /// Handles a key. True for Ctrl-C, which stops the running programs.
+    pub fn feed(&mut self, key: u8, host: &mut dyn Host) -> bool {
+        if self.single_keys {
+            self.ready.push_back(key);
+            return false;
+        }
+        match (self.escape, key) {
+            (1, _) => {
+                self.escape = if key == b'[' { 2 } else { 0 };
+                return false;
             }
-            0x7f | 0x08 => {
-                while let Some(b) = line.pop() {
-                    if b & 0xC0 != 0x80 {
-                        host.console_write(b"\x08 \x08");
-                        break;
-                    }
+            (2, _) => {
+                if (0x40..=0x7e).contains(&key) {
+                    self.escape = 0;
                 }
-            }
-            0x04 if line.is_empty() => return None,
-            0x03 => {
-                host.console_write(b"^C\n");
-                return Some(String::new());
-            }
-            0x15 => {
-                erase(host, &line);
-                line.clear();
-            }
-            0x0c => host.console_write(b"\x1b[2J\x1b[H"),
-            0x1b => {
-                if read_byte(host) != b'[' {
-                    continue;
-                }
-                let key = read_byte(host);
-                if let (Some(h), b'A' | b'B') = (history.as_deref_mut(), key) {
-                    if browse == h.lines.len() {
-                        typed = line.clone();
-                    }
-                    if key == b'A' && browse > 0 {
-                        browse -= 1;
-                    } else if key == b'B' && browse < h.lines.len() {
-                        browse += 1;
-                    } else {
-                        continue;
-                    }
-                    erase(host, &line);
-                    line = if browse == h.lines.len() { typed.clone() } else { h.lines[browse].clone().into_bytes() };
-                    host.console_write(&line);
-                } else if key.is_ascii_digit() {
-                    // Sequences like ESC [ 3 ~ (Delete): swallow up to the final byte.
-                    while !(0x40..=0x7e).contains(&read_byte(host)) {}
-                }
-            }
-            b if b >= 0x20 => {
-                line.push(b);
-                host.console_write(&[b]);
+                return false;
             }
             _ => {}
         }
+        match key {
+            b'\r' | b'\n' => {
+                host.console_write(b"\n");
+                self.ready.extend(self.line.drain(..));
+                self.ready.push_back(b'\n');
+            }
+            0x7f | 0x08 => self.erase(host),
+            0x15 => {
+                while !self.line.is_empty() {
+                    self.erase(host);
+                }
+            }
+            END if self.line.is_empty() => self.ready.push_back(END),
+            END => self.ready.extend(self.line.drain(..)),
+            0x03 => {
+                host.console_write(b"^C\n");
+                self.line.clear();
+                self.ready.clear();
+                return true;
+            }
+            0x1b => self.escape = 1,
+            b'\t' | 0x20.. => {
+                self.line.push(key);
+                host.console_write(&[key]);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Removes the last letter, which can be several bytes.
+    fn erase(&mut self, host: &mut dyn Host) {
+        while let Some(b) = self.line.pop() {
+            if b & 0xc0 != 0x80 {
+                host.console_write(b"\x08 \x08");
+                break;
+            }
+        }
+    }
+
+    /// Reads what is there: `Some(0)` is the end of the input, `None` means that nothing has been typed yet.
+    pub fn read(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if self.single_keys {
+            // One at a time: what comes after a command is for that command, and not for the shell.
+            *buf.first_mut()? = self.ready.pop_front()?;
+            return Some(1);
+        }
+        if *self.ready.front()? == END {
+            self.ready.pop_front();
+            return Some(0);
+        }
+        let n = self.ready.iter().position(|&b| b == END).unwrap_or(self.ready.len()).min(buf.len());
+        for (to, from) in buf.iter_mut().zip(self.ready.drain(..n)) {
+            *to = from;
+        }
+        Some(n)
     }
 }

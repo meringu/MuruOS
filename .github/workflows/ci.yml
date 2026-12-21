@@ -1,21 +1,26 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Toolchain
         run: |
           rustup show
-          rustup target add wasm32-wasip1 x86_64-unknown-none aarch64-unknown-none-softfloat
+          rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat
       - name: Install QEMU
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf
-      - name: Userland
-        run: cargo xtask userland
-      - name: Host tests (shell, WASI, coreutils)
+      - name: Format
+        run: for w in . crates/kernel-*; do (cd "$w" && cargo fmt --all --check) || exit 1; done
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Kernel core, shell and programs
         run: cargo test -p muru-core
       - name: Boot x86_64 BIOS
         run: cargo xtask test-boot --bios

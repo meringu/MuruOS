@@ -5,7 +5,8 @@ extern crate std;
 
 pub mod fbcon;
 pub mod host;
-pub mod shell;
+pub mod pipe;
+pub mod process;
 pub mod tty;
 pub mod vfs;
 pub mod wasi;

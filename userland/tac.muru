@@ -1,0 +1,9 @@
+# tac [FILE...]: the lines from last to first
+
+import "lib/tool.muru"
+import std/list
+
+main!(names) =
+  (status, lines) = tool.all_lines!("tac", names)
+  tool.print_lines!(list.reverse(lines))
+  status

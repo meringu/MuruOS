@@ -1,0 +1,93 @@
+# ls [-1ahl] [PATH...]: what is in a folder
+#
+# -a names that start with a dot too   -l with sizes   -h sizes such as 1.5K   -1 one name on each line
+
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/bytes
+import std/file
+import std/io
+import std/list
+import std/process
+
+main!(args) =
+  (letters, paths) = tool.options(args)
+  single = tool.has(letters, '1') or not io.is_terminal!(io.stdout)
+  width =
+    match process.env!("COLUMNS")
+      Some(text) -> tool.whole(text, 80)
+      None -> 80
+  each!(if paths == [] then ["."] else paths, letters, if single then 0 else width, len(paths) > 1, true, 0)
+
+each! : ([bytes], bytes, i32, bool, bool, i32) -> i32
+each!([], _, _, _, _, status) = status
+each!([path, ..rest], letters, width, many, first, status) =
+  match entries!(path, tool.has(letters, 'a'))
+    Error(why) -> each!(rest, letters, width, many, first, tool.fail!("ls", path, why))
+    Ok((folder, entries)) ->
+      title = if many and folder then (if first then "" else "\n") ++ path ++ ":\n" else ""
+      names = list.map(entries, ((name, kind)) => if kind == file.Folder then name ++ "/" else name)
+      text =
+        if tool.has(letters, 'l') then
+          list.fold!(entries, "", (out, (name, kind)) => out ++ long!(if folder then path else "", name, kind, letters))
+        else if width == 0 then
+          list.fold(names, "", (out, name) => out ++ name ++ "\n")
+        else
+          columns(names, width)
+      io.print!(title ++ text)
+      each!(rest, letters, width, many, false, status)
+
+# Whether it is a folder, and what to show for it
+entries! : (bytes, bool) -> Result((bool, [(bytes, file.Kind)]))
+entries!(path, hidden) =
+  match file.stat!(path)
+    Error(why) -> Error(why)
+    Ok((file.Folder, _)) ->
+      match tree.sorted!(path)
+        Error(why) -> Error(why)
+        Ok(all) -> Ok((true, if hidden then all else list.filter(all, ((name, _)) => name[0] != '.')))
+    Ok((kind, _)) -> Ok((false, [(path, kind)]))
+
+long! : (bytes, bytes, file.Kind, bytes) -> bytes
+long!(folder, name, kind, letters) =
+  size =
+    match file.stat!(file.inside(folder, name))
+      Ok((_, n)) -> n
+      Error(_) -> 0
+  shown = if tool.has(letters, 'h') then tool.human(size) else bytes.from_int(size)
+  (sign, end) = if kind == file.Folder then ("d ", "/\n") else ("- ", "\n")
+  sign ++ bytes.pad_left(shown, 8) ++ " " ++ name ++ end
+
+# In as many columns as fit, read from top to bottom
+columns : ([bytes], i32) -> bytes
+columns([], _) = ""
+columns(names, width) =
+  n = len(names)
+  rows = rows_for(names, 1, width)
+  widths = list.map(list.range(0, (n + rows - 1) / rows), c => widest(slice(names, c * rows, (c + 1) * rows)))
+  list.fold(list.range(0, rows), "", (out, row) => out ++ line(names, row, rows, widths, "") ++ "\n")
+
+line : ([bytes], i32, i32, [i32], bytes) -> bytes
+line(names, at, rows, [width, ..rest], out) if at < len(names) =
+  last = at + rows >= len(names)
+  line(names, at + rows, rows, rest, out ++ (if last then names[at] else pad(names[at], width + 2)))
+line(_, _, _, _, out) = out
+
+rows_for : ([bytes], i32, i32) -> i32
+rows_for(names, rows, width) =
+  if rows >= len(names) or total_width(names, rows, 0) <= width then rows else rows_for(names, rows + 1, width)
+
+total_width : ([bytes], i32, i32) -> i32
+total_width([], _, sum) = sum - 2
+total_width(names, rows, sum) = total_width(slice(names, rows, len(names)), rows, sum + 2 + widest(slice(names, 0, rows)))
+
+widest : [bytes] -> i32
+widest(names) = list.fold(names, 0, (most, name) => max(most, letters_in(name, 0)))
+
+pad : (bytes, i32) -> bytes
+pad(name, width) = name ++ bytes.repeat(" ", width - letters_in(name, 0))
+
+# Bytes that go on with a letter take no place.
+letters_in : (bytes, i32) -> i32
+letters_in("", n) = n
+letters_in([b, ..rest], n) = letters_in(rest, if b & 0xc0 == 0x80 then n else n + 1)

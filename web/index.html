@@ -3,55 +3,136 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MuruOS</title>
+<title>MuruOS: a small operating system in your browser</title>
+<meta name="description" content="A small operating system whose programs are WebAssembly, written in Murulang. Try it in the browser.">
+<link rel="icon" href="icon.svg">
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; background: #0b0b0c; color: #ddd; font: 15px/1.5 system-ui, sans-serif; }
-  main { max-width: 1100px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
-  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
-  p { margin: .25rem 0 1rem; color: #aaa; }
-  a { color: #8ab4ff; }
-  #screen { background: #000; border: 1px solid #333; width: fit-content; max-width: 100%; min-height: 200px; }
-  #screen > div { white-space: pre; font: 14px monospace; line-height: 1; }
-  #screen canvas { max-width: 100%; height: auto !important; display: block; }
-  #status { margin: .5rem 0; color: #888; min-height: 1.5em; }
-  button { font: inherit; padding: .3rem .8rem; }
+  :root {
+    color-scheme: light dark;
+    --page: #faf8f3; --panel: #fff; --ink: #1f2629; --soft: #566066; --line: #d9d5ca; --accent: #0b5f54;
+    --target: 2.25rem;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --page: #14181a; --panel: #1b2124; --ink: #e6e9e7; --soft: #a3aeb0; --line: #343d41; --accent: #6fd6bd; }
+  }
+  @media (pointer: coarse) { :root { --target: 2.75rem; } }
+  *, ::before, ::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 1rem/1.6 system-ui, sans-serif; overflow-wrap: anywhere; }
+  main { max-inline-size: 62rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+  h1, h2 { line-height: 1.25; text-wrap: balance; }
+  h1 { margin: 0; font-size: 1.75rem; }
+  h2 { margin: 2rem 0 0.5rem; font-size: 1.2rem; }
+  p { max-inline-size: 65ch; margin: 0.5rem 0 1rem; }
+  a { color: var(--accent); text-underline-offset: 0.15em; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  code, #try button { font-family: ui-monospace, Menlo, Consolas, "Liberation Mono", monospace; font-size: 0.9em; }
+  button {
+    font: inherit; color: inherit; cursor: pointer; text-align: start; min-block-size: var(--target);
+    padding: 0.25rem 0.75rem; border: 1px solid var(--line); border-radius: 0.4rem; background: var(--panel);
+  }
+  button:hover:enabled { border-color: var(--accent); }
+  button:disabled { color: var(--soft); cursor: default; }
+  #computer { container-type: inline-size; background: #000; border-radius: 0.4rem; overflow: auto hidden; }
+  #computer:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
+  /* 80 letters in a row, and 25 rows. On a narrow page it scrolls sideways, to stay readable. */
+  #screen {
+    position: relative; inline-size: max-content; min-inline-size: 100%; min-block-size: 31.25em;
+    font: max(0.7rem, 100cqi / 49) / 1.25 "DejaVu Sans Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  #screen > div { position: relative; white-space: pre; overflow-wrap: normal; inline-size: max-content; margin-inline: auto; }
+  /* Receives the keys, and brings up the keyboard of a phone */
+  #keys {
+    position: absolute; inset: 0; inline-size: 100%; block-size: 100%; margin: 0; padding: 0; border: 0; resize: none;
+    opacity: 0; cursor: text; font-size: 1rem;
+  }
+  #bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-block: 0.75rem; }
+  #status { flex: 1 1 20rem; min-inline-size: 0; margin: 0; color: var(--soft); }
+  #try { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0; padding: 0; list-style: none; }
 </style>
 </head>
 <body>
 <main>
   <h1>MuruOS</h1>
-  <p>A small operating system whose programs are WebAssembly. This is the real 32-bit x86 kernel (a Multiboot ELF) running in an in-browser PC emulator (<a href="https://github.com/copy/v86">v86</a>). Click the screen and type: try
-  <code>help</code>, <code>ls /bin</code>, or <code>echo one two three | tr ' ' '\n' | wc -l</code>.
-  Source: <a href="https://github.com/meringu/MuruOS">meringu/MuruOS</a>.</p>
-  <div id="status">Loading…</div>
-  <div id="screen"><div></div><canvas></canvas></div>
-  <p><button id="reset" disabled>Restart</button></p>
+  <p>A small operating system whose shell and programs are WebAssembly, written in
+    <a href="https://murulang.henare.dev">Murulang</a>. It runs here on an emulated PC, and nothing you do leaves this page.</p>
+  <div id="computer">
+    <div id="screen"><div></div><canvas></canvas>
+    <textarea id="keys" class="phone_keyboard" aria-label="Keyboard of MuruOS" aria-describedby="leave" autocapitalize="off"
+      autocomplete="off" autocorrect="off" spellcheck="false"></textarea></div>
+  </div>
+  <div id="bar">
+    <p id="status">Starting <progress aria-label="Starting MuruOS"></progress></p>
+    <button id="restart" type="button" disabled>Restart</button>
+  </div>
+  <h2>Commands to try</h2>
+  <ul id="try" role="list">
+    <li><button type="button" disabled>help</button></li>
+    <li><button type="button" disabled>ls /bin</button></li>
+    <li><button type="button" disabled>seq 1 100000 | grep 77 | head -n 5</button></li>
+    <li><button type="button" disabled>echo one two three | tr ' ' '\n' | sort</button></li>
+    <li><button type="button" disabled>yes | head -n 3 | nl</button></li>
+    <li><button type="button" disabled>find / -name '*.txt'</button></li>
+  </ul>
+  <h2>How it works</h2>
+  <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a small <code>.wasm</code> file with memory
+    of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator
+    <a href="https://github.com/copy/v86">v86</a>. Others start on 64-bit PCs and on ARM.</p>
+  <p><a href="https://github.com/meringu/MuruOS">Source code and documentation</a></p>
 </main>
 <script src="libv86.js"></script>
 <script>
-(async () => {
-  const status = document.getElementById("status");
-  const reset = document.getElementById("reset");
+  const find = (id) => document.getElementById(id);
+  const status = find("status"), keys = find("keys"), restart = find("restart");
+  const commands = document.querySelectorAll("#try button");
+
+  function say(text) {
+    status.textContent = text;
+  }
+
   try {
-    status.textContent = "Booting…";
-    const emulator = new V86({
+    const pc = new V86({
       wasm_path: "v86.wasm",
       bios: { url: "seabios.bin" },
       vga_bios: { url: "vgabios.bin" },
       multiboot: { url: "muruos-i686.elf" },
       memory_size: 256 * 1024 * 1024,
       vga_memory_size: 8 * 1024 * 1024,
-      screen_container: document.getElementById("screen"),
+      screen_container: find("screen"),
       autostart: true,
     });
-    window.emulator = emulator;
-    emulator.add_listener("emulator-ready", () => { status.textContent = "Running. Click the screen to type."; reset.disabled = false; });
-    reset.onclick = () => emulator.restart();
-  } catch (e) {
-    status.textContent = "Could not start: " + e.message;
+    window.emulator = pc;
+
+    pc.add_listener("emulator-ready", () => {
+      // Only while the screen has the focus, so that the keys work as usual on the rest of the page
+      pc.keyboard_set_enabled(document.activeElement === keys);
+      status.innerHTML = 'Click the screen to type. <span id="leave">Shift and Tab leave it.</span>';
+      restart.disabled = false;
+      for (const button of commands) button.disabled = false;
+    });
+    pc.add_listener("download-error", () => say("A file couldn't be loaded. Reload the page to try again."));
+
+    keys.addEventListener("focus", () => pc.keyboard_set_enabled(true));
+    keys.addEventListener("blur", () => {
+      pc.keyboard_set_enabled(false);
+      pc.keyboard_send_scancodes([0xaa, 0xb6, 0x9d, 0xb8]); // shift, ctrl and alt are up
+    });
+    keys.addEventListener("keydown", (event) => {
+      if (event.key === "Tab" && event.shiftKey) event.stopPropagation();
+    });
+    restart.addEventListener("click", () => {
+      pc.restart();
+      keys.focus();
+    });
+    for (const button of commands) {
+      button.addEventListener("click", () => {
+        keys.focus();
+        pc.keyboard_send_text(button.textContent + "\n");
+      });
+    }
+  } catch (error) {
+    say("MuruOS couldn't start: " + error.message);
   }
-})();
 </script>
 </body>
 </html>

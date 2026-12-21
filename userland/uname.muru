@@ -1,0 +1,15 @@
+# uname [-amnrs]: the name of the system. -a says everything.
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+
+main!(args) =
+  (letters, _) = tool.options(args)
+  all = tool.has(letters, 'a')
+  parts =
+    (if all or letters == "" or tool.has(letters, 's') then ["MuruOS"] else [])
+      ++ (if all or tool.has(letters, 'n') then ["muruos"] else [])
+      ++ (if all or tool.has(letters, 'r') then ["0.3"] else [])
+      ++ (if all or tool.has(letters, 'm') then ["wasm32"] else [])
+  io.print!(bytes.join(parts, " ") ++ "\n")

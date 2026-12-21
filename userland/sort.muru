@@ -1,0 +1,38 @@
+# sort [-nru] [FILE...]: the lines in order. -n by the number at their start, -r backwards, -u without repeats.
+
+import "lib/tool.muru"
+import std/bytes
+import std/list
+
+main!(args) =
+  (letters, names) = tool.options(args)
+  (status, lines) = tool.all_lines!("sort", names)
+  sorted = if tool.has(letters, 'n') then by_number(lines) else list.sort(lines, (a, b) => a < b)
+  turned = if tool.has(letters, 'r') then list.reverse(sorted) else sorted
+  tool.print_lines!(if tool.has(letters, 'u') then without_repeats(turned, []) else turned)
+  status
+
+by_number : [bytes] -> [bytes]
+by_number(lines) =
+  pairs = list.map(lines, line => (number(line), line))
+  list.map(list.sort(pairs, ((x, a), (y, b)) => x < y or x == y and a < b), ((_, line)) => line)
+
+number : bytes -> f64
+number(line) =
+  text = bytes.trim(line)
+  match bytes.to_float(slice(text, 0, number_end(text, 0)))
+    Some(x) -> x
+    None -> 0
+
+number_end : (bytes, i32) -> i32
+number_end(text, at) =
+  if at < len(text) and (bytes.is_digit(text[at]) or text[at] == '.' or at == 0 and text[at] == '-') then
+    number_end(text, at + 1)
+  else
+    at
+
+without_repeats : ([bytes], [bytes]) -> [bytes]
+without_repeats([], out) = out
+without_repeats([line, ..rest], out) =
+  n = len(out)
+  without_repeats(rest, if n > 0 and out[n - 1] == line then out else out ++ [line])

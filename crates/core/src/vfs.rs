@@ -1,6 +1,7 @@
 //! A small in-memory filesystem. Nodes live in an arena and are addressed by [`NodeId`].
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -28,12 +29,16 @@ enum Kind {
 struct Node {
     kind: Kind,
     parent: NodeId,
+    /// Programs that have it open hold this too.
+    open: Rc<()>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Vfs {
     nodes: Vec<Node>,
     free: Vec<NodeId>,
+    /// Removed, but maybe still open somewhere.
+    removed: Vec<NodeId>,
 }
 
 impl Default for Vfs {
@@ -51,13 +56,23 @@ pub enum NodeType {
 impl Vfs {
     pub fn new() -> Self {
         Vfs {
-            nodes: alloc::vec![Node { kind: Kind::Dir(BTreeMap::new()), parent: ROOT }],
+            nodes: alloc::vec![Node { kind: Kind::Dir(BTreeMap::new()), parent: ROOT, open: Rc::new(()) }],
             free: Vec::new(),
+            removed: Vec::new(),
         }
     }
 
     fn alloc(&mut self, kind: Kind, parent: NodeId) -> NodeId {
-        let node = Node { kind, parent };
+        let nodes = &mut self.nodes;
+        self.removed.retain(|&id| {
+            let open = Rc::strong_count(&nodes[id].open) > 1;
+            if !open {
+                nodes[id].kind = Kind::Free;
+                self.free.push(id);
+            }
+            open
+        });
+        let node = Node { kind, parent, open: Rc::new(()) };
         if let Some(id) = self.free.pop() {
             self.nodes[id] = node;
             id
@@ -65,6 +80,11 @@ impl Vfs {
             self.nodes.push(node);
             self.nodes.len() - 1
         }
+    }
+
+    /// While this is held, the node stays as it is, even when it is removed from its folder.
+    pub fn hold(&self, id: NodeId) -> Rc<()> {
+        self.nodes[id].open.clone()
     }
 
     pub fn node_type(&self, id: NodeId) -> NodeType {
@@ -103,11 +123,7 @@ impl Vfs {
     }
 
     /// Split a path into (directory node, final name). The directory must exist.
-    pub fn resolve_parent<'a>(
-        &self,
-        base: NodeId,
-        path: &'a str,
-    ) -> Result<(NodeId, &'a str), FsError> {
+    pub fn resolve_parent<'a>(&self, base: NodeId, path: &'a str) -> Result<(NodeId, &'a str), FsError> {
         let trimmed = path.trim_end_matches('/');
         let (dir, name) = match trimmed.rfind('/') {
             Some(0) => ("/", &trimmed[1..]),
@@ -182,19 +198,12 @@ impl Vfs {
             _ => {}
         }
         self.entries_mut(dir)?.remove(name);
-        self.nodes[id].kind = Kind::Free;
-        self.free.push(id);
+        self.removed.push(id);
         Ok(())
     }
 
     /// Move `from_dir/from` to `to_dir/to`, replacing a file at the destination.
-    pub fn rename(
-        &mut self,
-        from_dir: NodeId,
-        from: &str,
-        to_dir: NodeId,
-        to: &str,
-    ) -> Result<(), FsError> {
+    pub fn rename(&mut self, from_dir: NodeId, from: &str, to_dir: NodeId, to: &str) -> Result<(), FsError> {
         let id = *self.entries_mut(from_dir)?.get(from).ok_or(FsError::NotFound)?;
         // Refuse to move a directory into itself.
         let mut p = to_dir;
@@ -348,10 +357,8 @@ fn parse_octal(b: &[u8]) -> usize {
     for &c in b {
         if (b'0'..=b'7').contains(&c) {
             n = n * 8 + (c - b'0') as usize;
-        } else if n > 0 || c == 0 || c == b' ' {
-            if n > 0 {
-                break;
-            }
+        } else if n > 0 {
+            break;
         }
     }
     n

@@ -1,8 +1,8 @@
 //! Keyboard (PS/2, polled) and serial input, merged into one byte stream.
 
+use crate::io::inb;
 use crate::serial;
 use pc_keyboard::{layouts, DecodedKey, HandleControl, KeyCode, Keyboard, ScancodeSet1};
-use crate::io::inb;
 
 pub struct Input {
     kb: Keyboard<layouts::Us104Key, ScancodeSet1>,

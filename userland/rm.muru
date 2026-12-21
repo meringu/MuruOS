@@ -1,0 +1,18 @@
+# rm [-rf] FILE...: removes files. -r whole folders too, -f says nothing about missing ones.
+
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/file
+
+main!(args) =
+  (letters, names) = tool.options(args)
+  if names == [] and not tool.has(letters, 'f') then tool.usage!("rm [-rf] FILE...") else each!(names, letters, 0)
+
+each!([], _, status) = status
+each!([name, ..rest], letters, status) =
+  result =
+    match file.stat!(name)
+      Error(why) -> if tool.has(letters, 'f') then Ok(()) else Error(why)
+      Ok((file.Folder, _)) if not (tool.has(letters, 'r') or tool.has(letters, 'R')) -> Error("Is a directory (use -r)")
+      Ok((kind, _)) -> tree.remove!(name, kind)
+  each!(rest, letters, max(status, tool.check!(result, "rm", name)))

@@ -1,0 +1,11 @@
+# id: who is using this machine
+
+import std/io
+import std/process
+
+main! =
+  user =
+    match process.env!("USER")
+      Some(name) -> name
+      None -> "muru"
+  io.print!("uid=0(" ++ user ++ ") gid=0(" ++ user ++ ")\n")

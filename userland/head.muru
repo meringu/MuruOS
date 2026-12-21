@@ -1,0 +1,33 @@
+# head [-n COUNT] [FILE...]: the first lines, 10 of them
+
+import "lib/tool.muru"
+import std/io
+
+main!(args) =
+  (n, names) = tool.count_option(args, 10)
+  many = len(names) > 1
+  (status, _) =
+    tool.files!("head", names, true, (stream, name, first) =>
+      if many then io.print!((if first then "" else "\n") ++ "==> " ++ name ++ " <==\n") else ()
+      match top!(stream, n)
+        Ok(_) -> Ok(false)
+        Error(why) -> Error(why))
+  status
+
+# Stops reading as soon as it has enough, so that it also ends when the input doesn't.
+top! : (io.Stream, i32) -> Result(())
+top!(_, n) if n < 1 = Ok(())
+top!(stream, n) =
+  match io.read!(stream)
+    Error(why) -> Error(why)
+    Ok("") -> Ok(())
+    Ok(piece) ->
+      (end, left) = after_lines(piece, 0, n)
+      io.print!(slice(piece, 0, end))
+      top!(stream, left)
+
+# The place after `n` lines, and how many are still missing there
+after_lines : (bytes, i32, i32) -> (i32, i32)
+after_lines(_, at, 0) = (at, 0)
+after_lines(piece, at, n) =
+  if at == len(piece) then (at, n) else after_lines(piece, at + 1, if piece[at] == '\n' then n - 1 else n)

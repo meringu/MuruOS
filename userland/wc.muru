@@ -1,0 +1,39 @@
+# wc [-clw] [FILE...]: counts lines, words and bytes
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+
+main!(args) =
+  (letters, names) = tool.options(args)
+  (status, (lines, words, size)) =
+    tool.files!("wc", names, (0, 0, 0), (stream, name, (lines, words, size)) =>
+      match tool.pieces!(stream, (0, 0, 0, false), (counts, piece) => count(piece, 0, counts))
+        Error(why) -> Error(why)
+        Ok((l, w, b, _)) ->
+          show!(letters, l, w, b, if names == [] then "" else name)
+          Ok((lines + l, words + w, size + b)))
+  if len(names) > 1 then show!(letters, lines, words, size, "total") else ()
+  status
+
+count : (bytes, i32, (i64, i64, i64, bool)) -> (i64, i64, i64, bool)
+count(piece, at, (lines, words, size, inside)) =
+  if at == len(piece) then
+    (lines, words, size + i64(at), inside)
+  else
+    space = bytes.is_space(piece[at])
+    next = (lines + i64(piece[at] == '\n'), words + i64(not space and not inside), size, not space)
+    count(piece, at + 1, next)
+
+show! : (bytes, i64, i64, i64, bytes) -> ()
+show!(letters, lines, words, size, name) =
+  all = letters == ""
+  parts =
+    (if all or tool.has(letters, 'l') then [number(lines)] else [])
+      ++ (if all or tool.has(letters, 'w') then [number(words)] else [])
+      ++ (if all or tool.has(letters, 'c') then [number(size)] else [])
+      ++ (if name == "" then [] else [name])
+  io.print!(bytes.join(parts, " ") ++ "\n")
+
+number : i64 -> bytes
+number(n) = bytes.pad_left(bytes.from_int(n), 7)

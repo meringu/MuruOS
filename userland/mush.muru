@@ -1,0 +1,419 @@
+# mush: the shell of MuruOS
+#
+# mush              reads commands from the keyboard, or from what is piped into it
+# mush FILE [ARG..] runs the commands in a file, with its arguments as $1, $2 ...
+# mush -c COMMAND   runs one command
+# mush -l           the shell that MuruOS starts with
+
+import "lib/editor.muru"
+import "lib/pattern.muru"
+import "lib/syntax.muru"
+import "lib/system.muru"
+import "lib/tree.muru"
+import std/bytes
+import std/file
+import std/io
+import std/list
+import std/process
+
+# The variables, how the last command ended, the arguments of the script, and the lines from before
+type Shell = Shell([(bytes, bytes)], i32, [bytes], [bytes])
+
+# One program of a pipeline: started, or done already with a status
+type Job = Job(i32) | Done(i32)
+
+main!(args) =
+  variables = list.map(process.environment!, variable)
+  match args
+    ["-l"] ->
+      match file.read!("/etc/motd")
+        Ok(text) -> io.print!(text)
+        Error(_) -> ()
+      status(ask!(Shell(variables, 0, ["-mush"], [])))
+    ["-c", line, ..more] -> status(lines!(Shell(variables, 0, ["mush"] ++ more, []), bytes.lines(line)))
+    [] ->
+      shell = Shell(variables, 0, ["mush"], [])
+      if io.is_terminal!(io.stdin) then
+        status(ask!(shell))
+      else
+        match io.read_all!(io.stdin)
+          Ok(text) -> status(lines!(shell, bytes.lines(text)))
+          Error(why) -> complain!("standard input: " ++ why, 1)
+    [script, ..] ->
+      match file.read!(script)
+        Ok(text) -> status(lines!(Shell(variables, 0, args, []), bytes.lines(text)))
+        Error(why) -> complain!(script ++ ": " ++ why, 127)
+
+variable : bytes -> (bytes, bytes)
+variable(entry) =
+  match bytes.find(entry, '=')
+    Some(at) -> (slice(entry, 0, at), slice(entry, at + 1, len(entry)))
+    None -> (entry, "")
+
+status : Shell -> i32
+status(Shell(_, status, _, _)) = status
+
+ended : (Shell, i32) -> Shell
+ended(Shell(variables, _, args, past), status) = Shell(variables, status, args, past)
+
+complain! : (bytes, i32) -> i32
+complain!(message, status) =
+  io.warn!("mush: " ++ message)
+  status
+
+# Reads and runs lines until there are no more
+ask! : Shell -> Shell
+ask!(shell) =
+  Shell(variables, before, args, past) = shell
+  folder = get(shell, "PWD")
+  home = get(shell, "HOME")
+  place =
+    if folder == home then "~"
+    else if bytes.starts_with(folder, home ++ "/") then "~" ++ slice(folder, len(home), len(folder))
+    else folder
+  prompt = "\x1b[1m" ++ get(shell, "USER") ++ "\x1b[0m:" ++ place ++ "$ "
+  width =
+    match bytes.to_int(get(shell, "COLUMNS"))
+      Some(n) -> i32(n)
+      None -> 80
+  match editor.read!(prompt, width, past, text => complete!(shell, text))
+    editor.Stopped ->
+      if args[0] == "-mush" then
+        io.print!("Use `poweroff` to turn the machine off.\n")
+        ask!(shell)
+      else
+        shell
+    editor.Nothing -> ask!(ended(shell, 130))
+    editor.Line(line) ->
+      n = len(past)
+      kept = if bytes.trim(line) == "" or n > 0 and past[n - 1] == line then past else past ++ [line]
+      ask!(line!(Shell(variables, before, args, kept), line))
+
+lines! : (Shell, [bytes]) -> Shell
+lines!(shell, []) = shell
+lines!(shell, [line, ..rest]) = lines!(line!(shell, line), rest)
+
+line! : (Shell, bytes) -> Shell
+line!(shell, line) =
+  match syntax.parse(line)
+    Ok(pipelines) -> pipelines!(shell, pipelines)
+    Error(why) -> ended(shell, complain!(why, 2))
+
+pipelines! : (Shell, [syntax.Pipeline]) -> Shell
+pipelines!(shell, []) = shell
+pipelines!(shell, [syntax.Pipeline(before, stages), ..rest]) =
+  skipped = before == "&&" and status(shell) != 0 or before == "||" and status(shell) == 0
+  pipelines!(if skipped then shell else pipeline!(shell, stages), rest)
+
+pipeline! : (Shell, [syntax.Stage]) -> Shell
+pipeline!(shell, [stage]) = one!(shell, stage)
+pipeline!(shell, stages) =
+  (jobs, texts) = stages!(shell, stages, io.stdin, [], [])
+  # What commands of the shell itself print has to wait until its readers have started.
+  list.each!(texts, ((stream, text)) =>
+    _ = io.write!(stream, text)
+    close!(stream))
+  ended(shell, list.fold!(jobs, 0, (_, job) => finish!(job)))
+
+finish! : Job -> i32
+finish!(Done(status)) = status
+finish!(Job(id)) = system.finish!(id)
+
+# A command on its own can also change the shell.
+one! : (Shell, syntax.Stage) -> Shell
+one!(shell, syntax.Stage(parts, redirects)) =
+  match open_all!(shell, redirects, (io.stdin, io.stdout, io.stderr))
+    Error(why) -> ended(shell, complain!(why, 1))
+    Ok((input, output, errors)) ->
+      words = words!(shell, parts)
+      match own!(shell, words)
+        Some((next, text)) ->
+          _ = io.write!(output, text)
+          close_all!([input, output, errors])
+          next
+        None ->
+          job = start!(shell, words, (input, output, errors))
+          close_all!([input, output, errors])
+          ended(shell, finish!(job))
+
+stages! : (Shell, [syntax.Stage], io.Stream, [Job], [(io.Stream, bytes)]) -> ([Job], [(io.Stream, bytes)])
+stages!(_, [], _, jobs, texts) = (jobs, texts)
+stages!(shell, [syntax.Stage(parts, redirects), ..rest], input, jobs, texts) =
+  (next, piped) = if rest == [] then (io.stdin, io.stdout) else system.pair!
+  match open_all!(shell, redirects, (input, piped, io.stderr))
+    Error(why) ->
+      close_all!([input, piped])
+      stages!(shell, rest, next, jobs ++ [Done(complain!(why, 1))], texts)
+    Ok((from, to, errors)) ->
+      words = words!(shell, parts)
+      # A redirect takes the place of the pipe.
+      if from != input then close!(input) else ()
+      if to != piped then close!(piped) else ()
+      match own!(shell, words)
+        Some((after, text)) ->
+          close_all!([from, errors])
+          stages!(shell, rest, next, jobs ++ [Done(status(after))], texts ++ [(to, text)])
+        None ->
+          job = start!(shell, words, (from, to, errors))
+          close_all!([from, to, errors])
+          stages!(shell, rest, next, jobs ++ [job], texts)
+
+close! : io.Stream -> ()
+close!(stream) =
+  io.Stream(fd) = stream
+  if fd > 2 then io.close!(stream) else ()
+
+close_all! : [io.Stream] -> ()
+close_all!(streams) = list.each!(streams, stream => close!(stream))
+
+open_all! :
+  (Shell, [syntax.Redirect], (io.Stream, io.Stream, io.Stream)) -> Result((io.Stream, io.Stream, io.Stream))
+open_all!(_, [], streams) = Ok(streams)
+open_all!(shell, [syntax.Redirect(sign, parts), ..rest], (input, output, errors)) =
+  name = bytes.join(words!(shell, [parts]), " ")
+  path = absolute(shell, name)
+  opened =
+    match sign
+      "<" -> file.open!(path)
+      ">" | "2>" -> file.create!(path)
+      _ -> file.open_end!(path)
+  match opened
+    Error(why) -> Error(name ++ ": " ++ why)
+    Ok(stream) ->
+      match sign
+        "<" -> open_all!(shell, rest, (stream, output, errors))
+        ">" | ">>" -> open_all!(shell, rest, (input, stream, errors))
+        _ -> open_all!(shell, rest, (input, output, stream))
+
+start! : (Shell, [bytes], (io.Stream, io.Stream, io.Stream)) -> Job
+start!(_, [], _) = Done(0)
+start!(shell, words, streams) =
+  name = words[0]
+  Shell(variables, _, _, _) = shell
+  match program!(shell, name)
+    None -> Done(complain!(name ++ (if bytes.contains(name, "/") then ": No such file" else ": command not found"), 127))
+    Some(path) ->
+      match system.start!(path, words, list.map(variables, ((n, value)) => n ++ "=" ++ value), streams)
+        Ok(id) -> Job(id)
+        Error(why) -> Done(complain!(name ++ ": " ++ why, 126))
+
+# Where a program is
+program! : (Shell, bytes) -> Option(bytes)
+program!(shell, name) =
+  if bytes.contains(name, "/") then
+    path = absolute(shell, name)
+    if is_file!(path) then Some(path) else None
+  else
+    first!(bytes.split(get(shell, "PATH"), ':'), name)
+
+first! : ([bytes], bytes) -> Option(bytes)
+first!([], _) = None
+first!([folder, ..rest], name) =
+  path = file.inside(folder, name)
+  if name != "" and is_file!(path) then Some(path) else first!(rest, name)
+
+is_file! : bytes -> bool
+is_file!(path) = file.exists!(path) and not file.is_folder!(path)
+
+# Commands that the shell does itself: how it is after them, and what they print
+own! : (Shell, [bytes]) -> Option((Shell, bytes))
+own!(shell, []) = Some((ended(shell, 0), ""))
+own!(shell, [name, ..args]) =
+  well = ended(shell, 0)
+  match name
+    "cd" -> Some((go!(shell, if args == [] then get(shell, "HOME") else args[0]), ""))
+    "export" | "set" ->
+      Shell(variables, _, _, _) = shell
+      if args == [] then
+        Some((well, list.fold(variables, "", (out, (n, value)) => out ++ n ++ "=" ++ value ++ "\n")))
+      else
+        Some((list.fold(args, well, assign), ""))
+    "unset" -> Some((list.fold(args, well, unset), ""))
+    "source" | "." ->
+      if args == [] then
+        Some((ended(shell, complain!(name ++ ": which file?", 2)), ""))
+      else
+        match file.read!(absolute(shell, args[0]))
+          Ok(text) -> Some((lines!(well, bytes.lines(text)), ""))
+          Error(why) -> Some((ended(shell, complain!(args[0] ++ ": " ++ why, 1)), ""))
+    "history" ->
+      Shell(_, _, _, past) = shell
+      Some((well, list.fold(past, "", (out, line) => out ++ line ++ "\n")))
+    "which" ->
+      list.fold!(args, Some((well, "")), (result, arg) => which!(result, shell, arg))
+    "exit" ->
+      Shell(_, last, all, _) = shell
+      if all[0] == "-mush" then
+        Some((well, "Use `poweroff` to turn the machine off.\n"))
+      else
+        process.exit!(if args == [] then last else i32(or_zero(bytes.to_int(args[0]))))
+        None
+    "help" -> Some((well, help))
+    _ ->
+      # NAME=value
+      n = syntax.name_end(name, 0)
+      if args == [] and n > 0 and n < len(name) and name[n] == '=' then Some((assign(well, name), "")) else None
+
+own_names : [bytes]
+own_names = ["cd", "exit", "export", "help", "history", "set", "source", "unset", "which"]
+
+help : bytes
+help =
+  "The shell itself: cd, exit, export, help, history, set, source, unset, which.\n"
+    ++ "Everything else is a program in /bin: try `ls /bin`.\n"
+    ++ "Quotes, $NAME, NAME=value, * and ?, |, < > >> 2>, ; && || work as in other shells.\n"
+    ++ "Tab completes, the arrows bring back earlier lines, ctrl-C stops a program.\n"
+
+or_zero : Option(i64) -> i64
+or_zero(Some(n)) = n
+or_zero(None) = 0
+
+which! : (Option((Shell, bytes)), Shell, bytes) -> Option((Shell, bytes))
+which!(None, _, _) = None
+which!(Some((after, out)), shell, name) =
+  if list.contains(own_names, name) then
+    Some((after, out ++ name ++ ": a command of the shell\n"))
+  else
+    match program!(shell, name)
+      Some(path) -> Some((after, out ++ path ++ "\n"))
+      None -> Some((ended(after, 1), out))
+
+go! : (Shell, bytes) -> Shell
+go!(shell, to) =
+  path = absolute(shell, to)
+  if file.is_folder!(path) then
+    ended(put(shell, "PWD", path), 0)
+  else
+    why = if file.exists!(path) then "Not a directory" else "No such file or directory"
+    ended(shell, complain!("cd: " ++ to ++ ": " ++ why, 1))
+
+get : (Shell, bytes) -> bytes
+get(Shell(variables, _, _, _), name) =
+  match list.find(variables, ((n, _)) => n == name)
+    Some((_, value)) -> value
+    None -> ""
+
+put : (Shell, bytes, bytes) -> Shell
+put(shell, name, value) =
+  Shell(variables, status, args, past) = unset(shell, name)
+  Shell(list.sort(variables ++ [(name, value)], ((a, _), (b, _)) => a < b), status, args, past)
+
+unset : (Shell, bytes) -> Shell
+unset(Shell(variables, status, args, past), name) =
+  Shell(list.filter(variables, ((n, _)) => n != name), status, args, past)
+
+assign : (Shell, bytes) -> Shell
+assign(shell, text) =
+  (name, value) = variable(text)
+  if bytes.contains(text, "=") then put(shell, name, value) else shell
+
+# A path from the top, without `.` and `..`
+absolute : (Shell, bytes) -> bytes
+absolute(shell, path) =
+  whole = if path != "" and path[0] == '/' then path else get(shell, "PWD") ++ "/" ++ path
+  "/" ++ bytes.join(list.fold(bytes.split(whole, '/'), [], step), "/")
+
+step : ([bytes], bytes) -> [bytes]
+step(parts, "" | ".") = parts
+step(parts, "..") = slice(parts, 0, len(parts) - 1)
+step(parts, part) = parts ++ [part]
+
+# The words of a command, with variables and patterns replaced
+words! : (Shell, [[syntax.Part]]) -> [bytes]
+words!(shell, words) = list.fold!(words, [], (out, parts) => out ++ word!(shell, parts))
+
+word! : (Shell, [syntax.Part]) -> [bytes]
+word!(shell, parts) =
+  Shell(_, _, args, _) = shell
+  text = list.fold(parts, "", (out, part) => out ++ value(shell, part))
+  match parts
+    # `"$@"` is all arguments, each a word.
+    [syntax.Variable("@")] | [syntax.Text(""), syntax.Variable("@")] -> slice(args, 1, len(args))
+    # A variable that is empty leaves nothing.
+    [syntax.Variable(_)] if text == "" -> []
+    _ ->
+      wild = list.any(parts, part =>
+        match part
+          syntax.Wild(_) -> true
+          _ -> false)
+      if not wild then
+        [text]
+      else
+        found = matching!(shell, "", bytes.split(text, '/'))
+        if found == [] then [text] else found
+
+value : (Shell, syntax.Part) -> bytes
+value(_, syntax.Text(text)) = text
+value(_, syntax.Wild(text)) = text
+value(shell, syntax.Variable(name)) =
+  Shell(_, status, args, _) = shell
+  match name
+    "?" -> bytes.from_int(i64(status))
+    "#" -> bytes.from_int(i64(len(args) - 1))
+    "@" -> bytes.join(slice(args, 1, len(args)), " ")
+    _ ->
+      match bytes.to_int(name)
+        Some(n) -> if i32(n) < len(args) then args[i32(n)] else ""
+        None -> get(shell, name)
+
+# The paths that fit a pattern, part by part. `before` is the path so far.
+matching! : (Shell, bytes, [bytes]) -> [bytes]
+matching!(_, before, []) = [before]
+matching!(shell, before, [part, ..rest]) =
+  end = if rest == [] then "" else "/"
+  if not (bytes.contains(part, "*") or bytes.contains(part, "?")) then
+    path = before ++ part ++ end
+    if rest != [] or file.exists!(absolute(shell, path)) then matching!(shell, path, rest) else []
+  else
+    match tree.sorted!(absolute(shell, before))
+      Error(_) -> []
+      Ok(entries) ->
+        fitting =
+          list.filter(entries, ((name, kind)) =>
+            shown = name[0] != '.' or part[0] == '.'
+            shown and (rest == [] or kind == file.Folder) and pattern.name_fits(part, name))
+        list.fold!(fitting, [], (out, (name, _)) => out ++ matching!(shell, before ++ name ++ end, rest))
+
+# What the last word could become: a command if it is the first one, or else a path
+complete! : (Shell, bytes) -> (i32, [bytes])
+complete!(shell, text) =
+  start = last_word(text, len(text))
+  word = slice(text, start, len(text))
+  if starts_command(slice(text, 0, start)) and not bytes.contains(word, "/") then
+    folders = bytes.split(get(shell, "PATH"), ':')
+    programs = list.fold!(folders, own_names, (out, folder) => out ++ names!(folder))
+    (len(word), unique(list.sort(list.filter(programs, name => bytes.starts_with(name, word)), (a, b) => a < b), []))
+  else
+    n = last_slash(word, len(word))
+    inside = slice(word, 0, n)
+    part = slice(word, n, len(word))
+    home = bytes.starts_with(inside, "~/")
+    folder = if home then get(shell, "HOME") ++ slice(inside, 1, n) else absolute(shell, inside)
+    match tree.sorted!(folder)
+      Error(_) -> (0, [])
+      Ok(entries) ->
+        fitting = list.filter(entries, ((name, _)) => bytes.starts_with(name, part) and (part != "" or name[0] != '.'))
+        (len(part), list.map(fitting, ((name, kind)) => if kind == file.Folder then name ++ "/" else name))
+
+names! : bytes -> [bytes]
+names!(folder) =
+  match file.list!(folder)
+    Ok(entries) -> list.map(entries, ((name, _)) => name)
+    Error(_) -> []
+
+unique : ([bytes], [bytes]) -> [bytes]
+unique([], out) = out
+unique([name, ..rest], out) = unique(rest, if out != [] and out[len(out) - 1] == name then out else out ++ [name])
+
+last_word : (bytes, i32) -> i32
+last_word(text, n) =
+  if n == 0 or bytes.find(" |;&<>", text[n - 1]) != None then n else last_word(text, n - 1)
+
+last_slash : (bytes, i32) -> i32
+last_slash(text, n) = if n == 0 or text[n - 1] == '/' then n else last_slash(text, n - 1)
+
+# Whether a command comes after this
+starts_command : bytes -> bool
+starts_command(text) =
+  before = bytes.trim(text)
+  before == "" or bytes.find("|;&", before[len(before) - 1]) != None

@@ -1,0 +1,20 @@
+# du [-h] [PATH...]: how many bytes files and folders hold
+
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/bytes
+import std/file
+import std/io
+
+main!(args) =
+  (letters, paths) = tool.options(args)
+  each!(if paths == [] then ["."] else paths, tool.has(letters, 'h'), 0)
+
+each!([], _, status) = status
+each!([path, ..rest], short, status) =
+  if file.exists!(path) then
+    size = tree.size!(path)
+    io.print!((if short then tool.human(size) else bytes.from_int(size)) ++ "\t" ++ path ++ "\n")
+    each!(rest, short, status)
+  else
+    each!(rest, short, tool.fail!("du", path, "No such file or directory"))

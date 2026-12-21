@@ -1,0 +1,118 @@
+# The words and signs of a command line
+
+# A piece of a word: text as it is, `*` or `?`, or the name of a variable
+type Part = Text(bytes) | Wild(bytes) | Variable(bytes)
+type Token = Word([Part]) | Sign(bytes)
+# What it is (`<`, `>`, `>>`, `2>` or `2>>`), and the file
+type Redirect = Redirect(bytes, [Part])
+# One program of a pipeline
+type Stage = Stage([[Part]], [Redirect])
+# A pipeline, and what has to be before it: `;`, `&&` or `||`
+type Pipeline = Pipeline(bytes, [Stage])
+
+export parse : bytes -> Result([Pipeline])
+parse(line) =
+  match scan(line, [], false, [])
+    Error(why) -> Error(why)
+    Ok(tokens) -> pipelines(tokens, ";", Stage([], []), [], [])
+
+# `parts` is the word so far, if one has `started`.
+scan : (bytes, [Part], bool, [Token]) -> Result([Token])
+scan("", parts, started, out) = Ok(ended(parts, started, out))
+scan([' ' | '\t' | '\r', ..rest], parts, started, out) = scan(rest, [], false, ended(parts, started, out))
+scan("#" ++ _, _, false, out) = Ok(out)
+scan("~", _, false, out) = Ok(out ++ [Word([Variable("HOME")])])
+scan(['~', next, ..rest], _, false, out) if next == '/' or next == ' ' =
+  scan(byte(next) ++ rest, [Variable("HOME")], true, out)
+scan("2>>" ++ rest, _, false, out) = scan(rest, [], false, out ++ [Sign("2>>")])
+scan("2>" ++ rest, _, false, out) = scan(rest, [], false, out ++ [Sign("2>")])
+scan("&&" ++ rest, parts, started, out) = sign("&&", rest, parts, started, out)
+scan("||" ++ rest, parts, started, out) = sign("||", rest, parts, started, out)
+scan(">>" ++ rest, parts, started, out) = sign(">>", rest, parts, started, out)
+scan("&" ++ _, _, _, _) = Error("programs can't run in the background (&)")
+scan([b, ..rest], parts, started, out) if b == '|' or b == ';' or b == '<' or b == '>' =
+  sign(byte(b), rest, parts, started, out)
+scan("\\", _, _, _) = Error("there is nothing after the last \\")
+scan(['\\', b, ..rest], parts, _, out) = scan(rest, add(parts, byte(b)), true, out)
+scan("'" ++ rest, parts, _, out) =
+  match end_of(rest, '\'', 0)
+    -1 -> Error("a ' has no other end")
+    n -> scan(slice(rest, n + 1, len(rest)), add(parts, slice(rest, 0, n)), true, out)
+scan("\"" ++ rest, parts, _, out) = quoted(rest, add(parts, ""), out)
+scan("$" ++ rest, parts, _, out) =
+  (part, more) = variable(rest)
+  scan(more, parts ++ [part], true, out)
+scan([b, ..rest], parts, _, out) if b == '*' or b == '?' = scan(rest, parts ++ [Wild(byte(b))], true, out)
+scan([b, ..rest], parts, _, out) = scan(rest, add(parts, byte(b)), true, out)
+
+sign : (bytes, bytes, [Part], bool, [Token]) -> Result([Token])
+sign(text, rest, parts, started, out) = scan(rest, [], false, ended(parts, started, out) ++ [Sign(text)])
+
+ended : ([Part], bool, [Token]) -> [Token]
+ended(parts, started, out) = if started then out ++ [Word(parts)] else out
+
+# Between double quotes, where only `$` and `\` mean something
+quoted : (bytes, [Part], [Token]) -> Result([Token])
+quoted("", _, _) = Error("a \" has no other end")
+quoted("\"" ++ rest, parts, out) = scan(rest, parts, true, out)
+quoted(['\\', b, ..rest], parts, out) if b == '"' or b == '\\' or b == '$' = quoted(rest, add(parts, byte(b)), out)
+quoted("$" ++ rest, parts, out) =
+  (part, more) = variable(rest)
+  quoted(more, parts ++ [part], out)
+quoted([b, ..rest], parts, out) = quoted(rest, add(parts, byte(b)), out)
+
+# Text goes with the text before it.
+add : ([Part], bytes) -> [Part]
+add(parts, text) =
+  n = len(parts)
+  if n == 0 then
+    [Text(text)]
+  else
+    match parts[n - 1]
+      Text(before) -> slice(parts, 0, n - 1) ++ [Text(before ++ text)]
+      _ -> parts ++ [Text(text)]
+
+# What `$` stands for, and what is after it
+variable : bytes -> (Part, bytes)
+variable("{" ++ rest) =
+  match end_of(rest, '}', 0)
+    -1 -> (Text("${"), rest)
+    n -> (Variable(slice(rest, 0, n)), slice(rest, n + 1, len(rest)))
+variable([b, ..rest]) if b == '?' or b == '#' or b == '@' or b >= '0' and b <= '9' = (Variable(byte(b)), rest)
+variable(text) =
+  n = name_end(text, 0)
+  if n == 0 then (Text("$"), text) else (Variable(slice(text, 0, n)), slice(text, n, len(text)))
+
+export name_end : (bytes, i32) -> i32
+name_end(text, at) =
+  if at < len(text) and in_name(text[at]) then name_end(text, at + 1) else at
+
+in_name : i32 -> bool
+in_name(b) = b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b >= '0' and b <= '9' or b == '_'
+
+end_of : (bytes, i32, i32) -> i32
+end_of(text, b, at) = if at >= len(text) then -1 else if text[at] == b then at else end_of(text, b, at + 1)
+
+pipelines : ([Token], bytes, Stage, [Stage], [Pipeline]) -> Result([Pipeline])
+pipelines([], before, last, stages, out) = add_pipeline(before, last, stages, out)
+pipelines([Word(parts), ..rest], before, Stage(words, files), stages, out) =
+  pipelines(rest, before, Stage(words ++ [parts], files), stages, out)
+pipelines([Sign("|"), ..rest], before, last, stages, out) =
+  match last
+    Stage([], _) -> Error("there is no command before |")
+    _ -> if rest == [] then Error("there is no command after |") else pipelines(rest, before, Stage([], []), stages ++ [last], out)
+pipelines([Sign("&&" | "||"), ..], _, Stage([], []), [], _) = Error("there is no command before && or ||")
+pipelines([Sign(sign), ..rest], before, last, stages, out) if sign == ";" or sign == "&&" or sign == "||" =
+  match add_pipeline(before, last, stages, out)
+    Ok(all) -> pipelines(rest, sign, Stage([], []), [], all)
+    problem -> problem
+pipelines([Sign(sign), Word(parts), ..rest], before, Stage(words, files), stages, out) =
+  pipelines(rest, before, Stage(words, files ++ [Redirect(sign, parts)]), stages, out)
+pipelines([Sign(sign), ..], _, _, _, _) = Error("there is no file after " ++ sign)
+
+add_pipeline : (bytes, Stage, [Stage], [Pipeline]) -> Result([Pipeline])
+add_pipeline(before, last, stages, out) =
+  match last
+    Stage([], []) if stages == [] -> if before == ";" then Ok(out) else Error("there is no command after " ++ before)
+    Stage([], _) -> Error("there is no command")
+    _ -> Ok(out ++ [Pipeline(before, stages ++ [last])])

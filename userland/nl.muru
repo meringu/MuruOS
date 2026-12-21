@@ -1,0 +1,9 @@
+# nl [FILE...]: numbers the lines
+
+import "lib/tool.muru"
+import std/bytes
+
+main!(names) =
+  (status, _) =
+    tool.lines!("nl", names, 1, (n, line) => (n + 1, bytes.pad_left(bytes.from_int(n), 6) ++ "\t" ++ line ++ "\n"))
+  status

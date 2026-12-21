@@ -4,19 +4,19 @@
 extern crate alloc;
 
 mod boot;
+#[cfg(any(feature = "rpi3", feature = "rpi4"))]
+mod mailbox;
 mod mmu;
 mod platform;
 mod time;
 mod uart;
-#[cfg(any(feature = "rpi3", feature = "rpi4"))]
-mod mailbox;
 
 use alloc::boxed::Box;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
 use muru_core::fbcon::{Console, PixelFormat};
 use muru_core::host::Host;
-use muru_core::shell::Shell;
+use muru_core::process::Kernel;
 use muru_core::vfs::Vfs;
 use platform::p;
 use spin::Mutex;
@@ -56,14 +56,11 @@ impl Host for Aarch64Host {
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
     }
-    fn console_read(&mut self, buf: &mut [u8]) -> usize {
-        loop {
-            if let Some(b) = uart::try_read() {
-                buf[0] = b;
-                return 1;
-            }
-            core::hint::spin_loop();
-        }
+    fn console_poll(&mut self) -> Option<u8> {
+        uart::try_read()
+    }
+    fn columns(&self) -> usize {
+        FB.lock().as_ref().map_or(80, |c| c.columns())
     }
     fn monotonic_ns(&mut self) -> u64 {
         time::monotonic_ns()
@@ -91,7 +88,8 @@ impl Host for Aarch64Host {
                 let pm = p::PM_BASE as *mut u32;
                 core::ptr::write_volatile(pm.add(0x1c / 4), 0x5A00_0000 | 0x555); // RSTS
                 core::ptr::write_volatile(pm.add(0x24 / 4), 0x5A00_0000 | 10); // WDOG
-                core::ptr::write_volatile(pm.add(0x20 / 4), 0x5A00_0000 | 0x20); // RSTC: full reset
+                core::ptr::write_volatile(pm.add(0x20 / 4), 0x5A00_0000 | 0x20);
+                // RSTC: full reset
             }
         }
         loop {
@@ -114,7 +112,10 @@ extern "C" fn kmain(_dtb: usize) -> ! {
             clock = Some(4_000_000);
         }
         configure_gpio_uart();
-        if let Some(f) = mailbox::framebuffer(1280, 720).or_else(|| mailbox::framebuffer(1024, 768)).or_else(|| mailbox::framebuffer(640, 480)) {
+        if let Some(f) = mailbox::framebuffer(1280, 720)
+            .or_else(|| mailbox::framebuffer(1024, 768))
+            .or_else(|| mailbox::framebuffer(640, 480))
+        {
             fb_info = Some((f.addr, f.size, f.width, f.height, f.pitch, f.rgb));
         }
     }
@@ -133,19 +134,14 @@ extern "C" fn kmain(_dtb: usize) -> ! {
         *FB.lock() = Some(Console::new(buf, w, h, pitch / 4, 4, format));
     }
 
-    println!("MuruOS 0.2 on aarch64 ({}): {} MiB heap at {:#x}", p::NAME, HEAP_SIZE >> 20, heap_start);
+    println!("MuruOS 0.3 on aarch64 ({}): {} MiB heap at {:#x}", p::NAME, HEAP_SIZE >> 20, heap_start);
 
     let mut fs = Vfs::new();
     if let Err(e) = fs.load_tar(INITRAMFS) {
         println!("initramfs: {e:?}");
     }
     let host = Box::new(Aarch64Host { rng: 0x9E37_79B9_7F4A_7C15 ^ time::count() });
-    let mut sh = Shell::new(fs, host);
-    sh.install_multicall();
-    if let Ok(motd) = sh.fs().resolve(muru_core::vfs::ROOT, "/etc/motd").and_then(|n| sh.fs().read_all(n).map(|d| d.to_vec())) {
-        console_write(&motd);
-    }
-    sh.run()
+    Kernel::new(fs, host).run_shell()
 }
 
 /// Route PL011 to GPIO 14/15 (alt function 0) and turn pulls off.
@@ -168,9 +164,13 @@ fn configure_gpio_uart() {
         #[cfg(feature = "rpi3")]
         {
             write_volatile(gpio.add(0x94 / 4), 0); // GPPUD: off
-            for _ in 0..150 { core::arch::asm!("nop") }
+            for _ in 0..150 {
+                core::arch::asm!("nop")
+            }
             write_volatile(gpio.add(0x98 / 4), (1 << 14) | (1 << 15));
-            for _ in 0..150 { core::arch::asm!("nop") }
+            for _ in 0..150 {
+                core::arch::asm!("nop")
+            }
             write_volatile(gpio.add(0x98 / 4), 0);
         }
     }

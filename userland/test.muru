@@ -1,0 +1,64 @@
+# test CONDITION, or [ CONDITION ]: succeeds if the condition is true
+#
+# -e PATH exists   -f PATH is a file   -d PATH is a folder   -s PATH isn't empty   -n TEXT isn't empty   -z TEXT is empty
+# A = B, A != B compare text; A -eq B, -ne, -lt, -le, -gt, -ge compare whole numbers; ! CONDITION is the opposite
+
+import std/bytes
+import std/file
+import std/io
+import std/process
+
+main!(args) =
+  n = len(args)
+  if file.name(process.name!) != "[" then
+    status!(args)
+  else if n > 0 and args[n - 1] == "]" then
+    status!(slice(args, 0, n - 1))
+  else
+    io.warn!("[: missing ]")
+    2
+
+status! : [bytes] -> i32
+status!(args) =
+  match holds!(args)
+    Some(true) -> 0
+    Some(false) -> 1
+    None ->
+      io.warn!("test: can't understand this condition")
+      2
+
+holds! : [bytes] -> Option(bool)
+holds!([]) = Some(false)
+holds!([text]) = Some(text != "")
+holds!(["!", ..rest]) =
+  match holds!(rest)
+    Some(answer) -> Some(not answer)
+    None -> None
+holds!(["-n", text]) = Some(text != "")
+holds!(["-z", text]) = Some(text == "")
+holds!(["-e", path]) = Some(file.exists!(path))
+holds!(["-d", path]) = Some(file.is_folder!(path))
+holds!(["-f", path]) =
+  match file.stat!(path)
+    Ok((kind, _)) -> Some(kind == file.File)
+    Error(_) -> Some(false)
+holds!(["-s", path]) =
+  match file.stat!(path)
+    Ok((_, size)) -> Some(size > 0)
+    Error(_) -> Some(false)
+holds!([a, "=" | "==", b]) = Some(a == b)
+holds!([a, "!=", b]) = Some(a != b)
+holds!([a, sign, b]) =
+  match (bytes.to_int(a), bytes.to_int(b))
+    (Some(x), Some(y)) -> compare(x, sign, y)
+    _ -> None
+holds!(_) = None
+
+compare : (i64, bytes, i64) -> Option(bool)
+compare(x, "-eq", y) = Some(x == y)
+compare(x, "-ne", y) = Some(x != y)
+compare(x, "-lt", y) = Some(x < y)
+compare(x, "-le", y) = Some(x <= y)
+compare(x, "-gt", y) = Some(x > y)
+compare(x, "-ge", y) = Some(x >= y)
+compare(_, _, _) = None

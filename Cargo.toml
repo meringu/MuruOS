@@ -1,14 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "xtask"]
-# The kernels and the userland are built for other targets by xtask, so they are
-# not default members and have their own target dirs.
-exclude = ["crates/kernel-x86_64", "crates/kernel-aarch64", "crates/kernel-i686", "userland"]
+members = ["crates/core", "crates/userland", "xtask"]
+# xtask builds the kernels for other targets, so they aren't members and have their own target dirs.
+exclude = ["crates/kernel-x86_64", "crates/kernel-aarch64", "crates/kernel-i686"]
 
 [workspace.package]
 edition = "2021"
-version = "0.2.0"
+version = "0.3.0"
 
+[profile.dev.package.murulang]
+opt-level = 2
 [profile.dev.package.wasmi]
 opt-level = 3
 [profile.dev.package.wasmi_core]

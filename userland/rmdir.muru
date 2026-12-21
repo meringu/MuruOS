@@ -1,0 +1,10 @@
+# rmdir FOLDER...: removes empty folders
+
+import "lib/tool.muru"
+import std/file
+
+main!([]) = tool.usage!("rmdir FOLDER...")
+main!(folders) = each!(folders, 0)
+
+each!([], status) = status
+each!([folder, ..rest], status) = each!(rest, max(status, tool.check!(file.remove_folder!(folder), "rmdir", folder)))

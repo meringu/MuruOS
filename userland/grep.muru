@@ -1,0 +1,59 @@
+# grep [-FchilnqrvR] PATTERN [FILE...]: the lines that have a pattern
+#
+# -F the pattern is plain text   -i capitals don't matter   -v lines without it   -n with line numbers
+# -c only how many               -l only the names of files  -q prints nothing     -r whole folders
+# -h without the names of files
+
+import "lib/pattern.muru"
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/bytes
+import std/file
+import std/io
+
+main!(args) =
+  match tool.options(args)
+    (_, []) -> tool.usage!("grep [-Fchilnqrv] PATTERN [FILE...]")
+    (letters, [text, ..names]) ->
+      deep = tool.has(letters, 'r') or tool.has(letters, 'R')
+      files = if deep then all_files!(if names == [] then ["."] else names, []) else names
+      search!(letters, text, files, deep or len(names) > 1)
+
+all_files! : ([bytes], [bytes]) -> [bytes]
+all_files!([], out) = out
+all_files!([path, ..rest], out) =
+  if file.is_folder!(path) then
+    inner = tree.walk!(path, out, (found, name, kind) => if kind == file.Folder then found else found ++ [name])
+    all_files!(rest, inner)
+  else
+    all_files!(rest, out ++ [path])
+
+search! : (bytes, bytes, [bytes], bool) -> i32
+search!(letters, text, files, many) =
+  small = tool.has(letters, 'i')
+  wanted = if small then bytes.lower(text) else text
+  steps = pattern.parse(wanted)
+  plain = tool.has(letters, 'F')
+  other = tool.has(letters, 'v')
+  numbers = tool.has(letters, 'n')
+  quiet = tool.has(letters, 'q') or tool.has(letters, 'c') or tool.has(letters, 'l')
+  named = many and not tool.has(letters, 'h')
+  (status, total) =
+    tool.files!("grep", files, 0, (stream, name, before) =>
+      start = if named then name ++ ":" else ""
+      found =
+        tool.stream_lines!(stream, (0, 0), ((n, hits), line) =>
+          seen = if small then bytes.lower(line) else line
+          hit = (if plain then bytes.contains(seen, wanted) else pattern.found(seen, steps)) != other
+          number = if numbers then bytes.from_int(i64(n + 1)) ++ ":" else ""
+          ((n + 1, if hit then hits + 1 else hits), if hit and not quiet then start ++ number ++ line ++ "\n" else ""))
+      match found
+        Error(why) -> Error(why)
+        Ok((_, hits)) ->
+          if tool.has(letters, 'q') then ()
+          else if tool.has(letters, 'l') then
+            if hits > 0 then io.print!(name ++ "\n") else ()
+          else if tool.has(letters, 'c') then io.print!(start ++ bytes.from_int(i64(hits)) ++ "\n")
+          else ()
+          Ok(before + hits))
+  if status != 0 then 2 else if total > 0 then 0 else 1

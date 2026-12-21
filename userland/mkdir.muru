@@ -1,0 +1,23 @@
+# mkdir [-p] FOLDER...: makes folders, and with -p the ones that they are in
+
+import "lib/tool.muru"
+import std/file
+
+main!(args) =
+  (letters, folders) = tool.options(args)
+  if folders == [] then tool.usage!("mkdir [-p] FOLDER...") else each!(folders, tool.has(letters, 'p'), 0)
+
+each!([], _, status) = status
+each!([folder, ..rest], parents, status) =
+  problem = tool.check!(if parents then make_all!(folder) else file.make_folder!(folder), "mkdir", folder)
+  each!(rest, parents, max(status, problem))
+
+make_all! : bytes -> Result(())
+make_all!(folder) =
+  if file.is_folder!(folder) then
+    Ok(())
+  else
+    parent = file.folder(folder)
+    match if parent == folder then Ok(()) else make_all!(parent)
+      Ok(_) -> file.make_folder!(folder)
+      problem -> problem

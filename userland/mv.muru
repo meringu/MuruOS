@@ -1,0 +1,20 @@
+# mv FROM... TO: moves or renames files and folders
+
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/file
+
+main!(args) =
+  (_, names) = tool.options(args)
+  n = len(names) - 1
+  if n < 1 then
+    tool.usage!("mv FROM... TO")
+  else if n > 1 and not file.is_folder!(names[n]) then
+    tool.fail!("mv", names[n], "Not a directory")
+  else
+    each!(slice(names, 0, n), names[n], 0)
+
+each!([], _, status) = status
+each!([from, ..rest], to, status) =
+  problem = tool.check!(file.rename!(from, tree.destination!(from, to)), "mv", from)
+  each!(rest, to, max(status, problem))

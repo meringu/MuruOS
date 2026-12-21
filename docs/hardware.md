@@ -1,7 +1,7 @@
-# Booting on hardware
+# Starting MuruOS on hardware
 
-Status of each path, honestly: **QEMU is tested in CI-style runs for all of them; real hardware has not been
-tried yet.** Expect to debug the first real boot over a serial cable.
+**It hasn't been tried on real hardware yet.** GitHub Actions starts it in QEMU as a BIOS PC, a UEFI PC, a 32-bit PC, an ARM
+`virt` machine and a Raspberry Pi 3. Have a serial cable ready for the first try.
 
 ## x86_64 PC
 

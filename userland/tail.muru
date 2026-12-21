@@ -1,0 +1,20 @@
+# tail [-n COUNT] [FILE...]: the last lines, 10 of them
+
+import "lib/tool.muru"
+import std/io
+
+main!(args) =
+  (n, names) = tool.count_option(args, 10)
+  many = len(names) > 1
+  (status, _) =
+    tool.files!("tail", names, true, (stream, name, first) =>
+      if many then io.print!((if first then "" else "\n") ++ "==> " ++ name ++ " <==\n") else ()
+      match tool.stream_lines!(stream, [], (lines, line) => (last(lines ++ [line], n), ""))
+        Error(why) -> Error(why)
+        Ok(lines) ->
+          tool.print_lines!(lines)
+          Ok(false))
+  status
+
+last : ([bytes], i32) -> [bytes]
+last(lines, n) = slice(lines, len(lines) - n, len(lines))

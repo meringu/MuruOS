@@ -1,0 +1,31 @@
+# seq [FIRST [STEP]] LAST: whole numbers, one on each line
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+
+main!(args) =
+  match numbers(args, [])
+    Some([last]) -> count!(1, 1, last, "")
+    Some([first, last]) -> count!(first, 1, last, "")
+    Some([first, step, last]) if step != 0 -> count!(first, step, last, "")
+    _ -> tool.usage!("seq [FIRST [STEP]] LAST")
+
+numbers : ([bytes], [i64]) -> Option([i64])
+numbers([], out) = Some(out)
+numbers([text, ..rest], out) =
+  match bytes.to_int(text)
+    Some(n) -> numbers(rest, out ++ [n])
+    None -> None
+
+count! : (i64, i64, i64, bytes) -> i32
+count!(n, step, last, out) =
+  if (if step > 0 then n > last else n < last) then
+    io.print!(out)
+    0
+  else if len(out) < 8192 then
+    count!(n + step, step, last, out ++ bytes.from_int(n) ++ "\n")
+  else
+    match io.write!(io.stdout, out)
+      Ok(_) -> count!(n, step, last, "")
+      Error(_) -> 0

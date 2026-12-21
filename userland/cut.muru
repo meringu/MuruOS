@@ -1,0 +1,54 @@
+# cut (-f LIST [-d CHAR] | -c LIST) [FILE...]: parts of each line. A list is such as `1,3-5,7-`.
+
+import "lib/tool.muru"
+import std/bytes
+import std/list
+
+type What = Nothing | Fields([(i32, i32)]) | Characters([(i32, i32)])
+
+main!(args) = options!(args, '\t', Nothing, [])
+
+options! : ([bytes], i32, What, [bytes]) -> i32
+options!([], between, what, names) =
+  match what
+    Nothing -> tool.usage!("cut (-f LIST [-d CHAR] | -c LIST) [FILE...]")
+    Fields(ranges) ->
+      (status, _) = tool.lines!("cut", names, (), (_, line) => ((), fields(line, between, ranges) ++ "\n"))
+      status
+    Characters(ranges) ->
+      (status, _) = tool.lines!("cut", names, (), (_, line) =>
+        ((), bytes.join(chosen(bytes.characters(line), ranges), "") ++ "\n"))
+      status
+options!(["-d", value, ..rest], _, what, names) if value != "" = options!(rest, value[0], what, names)
+options!(["-f", value, ..rest], between, _, names) = options!(rest, between, Fields(ranges(value)), names)
+options!(["-c", value, ..rest], between, _, names) = options!(rest, between, Characters(ranges(value)), names)
+options!([arg, ..rest], between, what, names) =
+  # `-d,` and `-f2` in one piece
+  if len(arg) > 2 and arg[0] == '-' and (arg[1] == 'd' or arg[1] == 'f' or arg[1] == 'c') then
+    options!([slice(arg, 0, 2), slice(arg, 2, len(arg))] ++ rest, between, what, names)
+  else
+    options!(rest, between, what, names ++ [arg])
+
+ranges : bytes -> [(i32, i32)]
+ranges(text) = list.map(bytes.split(text, ','), range)
+
+range : bytes -> (i32, i32)
+range(text) =
+  match bytes.find(text, '-')
+    None -> (tool.whole(text, 0), tool.whole(text, 0))
+    Some(at) -> (tool.whole(slice(text, 0, at), 1), tool.whole(slice(text, at + 1, len(text)), 2147483647))
+
+# A line without the separator stays whole.
+fields : (bytes, i32, [(i32, i32)]) -> bytes
+fields(line, between, ranges) =
+  parts = bytes.split(line, between)
+  if len(parts) == 1 then line else bytes.join(chosen(parts, ranges), byte(between))
+
+chosen : ([bytes], [(i32, i32)]) -> [bytes]
+chosen(parts, ranges) = chosen_from(parts, 1, ranges, [])
+
+chosen_from : ([bytes], i32, [(i32, i32)], [bytes]) -> [bytes]
+chosen_from([], _, _, out) = out
+chosen_from([part, ..rest], n, ranges, out) =
+  wanted = list.any(ranges, ((from, to)) => n >= from and n <= to)
+  chosen_from(rest, n + 1, ranges, if wanted then out ++ [part] else out)

@@ -1,0 +1,13 @@
+# sleep SECONDS: waits
+
+import "lib/tool.muru"
+import std/bytes
+import std/time
+
+main!([text]) =
+  match bytes.to_float(text)
+    None -> tool.usage!("sleep SECONDS")
+    Some(seconds) ->
+      time.sleep!(i64(seconds * 1e9))
+      0
+main!(_) = tool.usage!("sleep SECONDS")

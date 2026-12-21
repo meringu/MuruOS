@@ -1,78 +1,55 @@
 # MuruOS design
 
-MuruOS is a small operating system whose user space is WebAssembly. A program is a WASI (preview 1)
-command module; the kernel embeds an interpreter ([wasmi](https://github.com/wasmi-labs/wasmi)) and
-implements the WASI system interface directly. There is no ring 3, no per-process page table and no
-ELF loader: the sandbox is the WebAssembly VM, and a WASI import is the system call.
+The user space of MuruOS is WebAssembly. A program is a WASI preview 1 command. The kernel contains an interpreter,
+[wasmi](https://github.com/wasmi-labs/wasmi), and a WASI import is the system call. There is no ring 3, no page table per
+program and no ELF loader: the interpreter keeps programs apart.
 
 ## Layout
 
-```
-crates/core/            muru-core (no_std + alloc): VFS, WASI host, shell, tty line discipline,
-                        framebuffer text console. Tested on the host with `cargo test`.
-crates/kernel-x86_64/   x86_64 kernel. bootloader 0.11 boots it from BIOS or UEFI.
-crates/kernel-i686/     32-bit x86 Multiboot kernel (VGA text). Exists so the browser demo can run it: v86 emulates
-                        32-bit x86 only, so it cannot run the x86_64 kernel. Also boots old PCs.
-web/                    the website (muruos.henare.dev, GitHub Pages): page + `cargo xtask web` assembles it.
-crates/kernel-aarch64/  aarch64 kernel: QEMU virt, Raspberry Pi 3, Raspberry Pi 4.
-userland/box/           WASI multicall binary with the coreutils (a stopgap until murulang can do it).
-rootfs/                 files that go into the initramfs (/etc/motd, /home, ...).
-xtask/                  build, image, run and boot-test tooling (`cargo xtask ...`).
-```
+| Folder | |
+|---|---|
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), text on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
+| `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
+| `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
+| `userland` | the programs and the shell, in Murulang; `docs/programs.md` |
+| `crates/userland` | compiles them |
+| `rootfs` | the other files that are there after starting |
+| `web` | the page of muruos.henare.dev |
+| `xtask` | `cargo xtask ...`: builds, images, QEMU, boot tests, the website |
 
-A kernel crate only supplies the `Host` trait (console in/out, clock, random, shutdown) and boots
-`muru_core::shell::Shell`. Everything else is shared, so a new board is one new kernel crate.
+A kernel crate implements the trait `Host` (console, clock, random numbers, idling, power off), unpacks the files and calls
+`Kernel::run_shell`. A new board is one more such crate.
 
-## What runs where
+## How programs run
 
-- **Kernel** (Rust): hardware, heap, the `Host` implementation, and the interpreter that runs inside it.
-- **WASI host** (`crates/core/src/wasi.rs`): preview 1 over an in-memory filesystem: `args_*`, `environ_*`,
-  `clock_*`, `random_get`, `fd_*`, `path_*`, `poll_oneoff` (sleep only), `proc_exit`. Imports the host does not
-  implement are stubbed to return `ENOSYS` so programs that merely mention sockets still load.
-- **mush** (`crates/core/src/shell.rs`): quotes, `$VAR`, `*` and `?` globs, `|`, `<`, `>`, `>>`, `;`, `&&`, `||`,
-  builtins (`cd`, `pwd`, `export`, `set`, `unset`, `source`, `clear`, `poweroff`, `help`, `true`, `false`).
-  It is native Rust in the kernel for now; see "Open design questions".
-- **Programs**: `/bin/<name>` is a file starting with `#!/bin/box`, which runs the multicall module with
-  `argv[0]` set to the name. A real `.wasm` file in `/bin` runs directly.
+- The kernel starts `/bin/mush -l`, and starts it again if it ends. Every other program is started by the shell.
+- Every program has its own interpreter and memory. It runs until it has to wait (for a key, a pipe, the time or another
+  program) or until its share of about two million instructions is used up. Then the next one runs. When all of them wait,
+  the processor sleeps until an interrupt.
+- The programs of a pipeline run at the same time.
+- Ctrl-C ends the programs that the shell waits for, but not the shell.
+- A removed file stays readable for the programs that have it open.
 
-## Decisions and their reasons
+## Decisions
 
-- **Interpreter, not a JIT.** wasmi is `no_std` and small. Wasmtime/Cranelift need `std` and an OS underneath.
-  The cost is speed; revisit when something is actually too slow.
-- **Soft float.** Both kernels build without SSE/NEON state handling. WebAssembly float ops run in software.
-- **One address space, one task.** A program runs to completion while the shell waits. Pipelines run stage by
-  stage with buffered output, so `yes | head` does not stream. Real concurrency needs wasmi's resumable calls
-  (or one interpreter per task) plus a scheduler; that is the main thing missing for a "real" OS.
-- **No working directory in WASI.** The shell sets `$PWD`; programs resolve relative paths against it and
-  pass absolute paths. Only `/` is preopened. (wasi-libc resolves `"."` against a preopen literally, which was
-  wrong for a `cd`-able shell.)
-- **Terminals.** The line discipline (echo, backspace, history, Ctrl-C/D) lives in `tty.rs`, so it is the same on
-  every console. `fd_fdstat_get` reports a character device for the console and a regular file for pipes and
-  redirects, so `isatty()` works.
-- **Memory.** x86_64 uses the largest usable region from the bootloader memory map. aarch64 uses a fixed 256 MiB
-  after the kernel image; it does not read the device tree yet.
+- **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
+- **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
+- **One small file per program.** All of them together take less than 300 KB, so they don't need to share one binary.
+- **The shell is an ordinary program.** It needs `spawn`, `wait` and `pipe`, which WASI lacks, so those are in a module of
+  our own, `muruos`.
+- **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C and ctrl-D), so that it is the same for every
+  program and on every console. The shell asks for single keys and edits its line itself.
+- **Memory.** On x86 the kernel uses the largest free region that the boot loader reports. On aarch64 it is always the
+  256 MB after the kernel.
 
-## Not done yet
+## Missing
 
-1. **Persistent storage.** Everything is in RAM. Next: virtio-blk (QEMU) plus a simple on-disk filesystem
-   (FAT32 first, because every machine can read it), then the SD card on a Pi (SDHCI/EMMC2) and NVMe/AHCI on PCs.
-2. **Networking.** virtio-net with smoltcp for QEMU; the Pi 3 needs the LAN9514 behind USB, the Pi 4 a Genet
-   driver. Expose it as WASI sockets (preview 1 only has `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown`
-   on pre-opened sockets) or a custom import module.
-3. **Keyboard on real hardware.** x86_64 reads PS/2 (also works through USB "legacy emulation" on many BIOS
-   boots, not on most UEFI ones). USB HID (xHCI on PCs, DWC2/xHCI on a Pi) is not written. Serial works everywhere.
-   Pi: serial and HDMI output only.
-4. **Real power off on PCs** needs ACPI (FADT PM1a control block). Today: QEMU/Cloud Hypervisor ports, otherwise
-   "safe to turn off". Pi: watchdog reset into the halt partition.
-5. **Raspberry Pi 5** (RP1 southbridge: different UART/GPIO), and reading the device tree for RAM size.
-6. **Processes**: concurrency, `spawn` for a shell written in WASM, signals/Ctrl-C into a running program.
-7. **Self-hosting the toolchain.** See `murulang-requirements.md`.
-
-## Open design questions (decide with the murulang work)
-
-- Does mush stay in the kernel image, or become a WASM program? A WASM shell needs a spawn primitive.
-  WASI preview 1 has none; the options are a custom import module (`muru:proc`) or the component model's
-  `wasi:cli` plus a custom `spawn` interface.
-- Preview 1 or preview 2/component model for the system interface? Preview 1 is what murulang emits today and
-  what every toolchain supports; the component model is the better long-term story (typed interfaces, sockets,
-  streams) but wasmi's component support is not there yet.
+1. **Disks.** All files are in memory and gone after power off. First virtio-blk with FAT32, then SD cards on the Pi, and
+   NVMe and AHCI on PCs.
+2. **Network.** virtio-net with smoltcp first. The Pi 3 needs USB for it, the Pi 4 a driver of its own.
+3. **USB keyboards.** PCs read PS/2, which many BIOS machines also imitate for USB. A Pi has only the serial port.
+4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.
+5. **Raspberry Pi 5**, and asking a Pi how much memory it has.
+6. **Jobs in the background** (`&`) in the shell.
+7. **Compiling on MuruOS.** The Murulang compiler is written in Rust and isn't built for MuruOS yet.

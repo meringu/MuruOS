@@ -1,7 +1,7 @@
 //! Build and run tooling: `cargo xtask <command>`.
 //!
-//!   userland            build the WASI userland (userland/target/wasm32-wasip1/release/box.wasm)
-//!   initramfs           pack rootfs/ and /bin/box into target/initramfs.tar
+//!   userland            compile the Murulang programs in userland/ to target/userland
+//!   initramfs           pack rootfs/ and the programs, as /bin, into target/initramfs.tar
 //!   kernel              build the x86_64 kernel
 //!   image               build UEFI and BIOS disk images in target/images/
 //!   run [--bios]        boot in QEMU (window + serial on the terminal)
@@ -30,10 +30,19 @@ fn run(cmd: &mut Command) {
     }
 }
 
+/// Compiles the programs into target/userland, one file each.
 fn userland() -> PathBuf {
-    let dir = root().join("userland");
-    run(Command::new("cargo").current_dir(&dir).args(["build", "--release", "--target", "wasm32-wasip1"]));
-    dir.join("target/wasm32-wasip1/release/box.wasm")
+    let dir = root().join("target/userland");
+    let programs = userland::programs().unwrap_or_else(|e| {
+        eprint!("{e}");
+        std::process::exit(1);
+    });
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (name, wasm) in programs {
+        fs::write(dir.join(name), wasm).unwrap();
+    }
+    dir
 }
 
 // --- ustar writer ---
@@ -64,15 +73,16 @@ fn tar_entry(out: &mut Vec<u8>, path: &str, data: &[u8], dir: bool) {
     }
 }
 
-fn pack(out: &mut Vec<u8>, base: &Path, rel: &str) {
-    let mut entries: Vec<_> = fs::read_dir(base.join(rel)).unwrap().flatten().collect();
+/// Adds what is in a folder, under another path.
+fn pack(out: &mut Vec<u8>, folder: &Path, rel: &str) {
+    let mut entries: Vec<_> = fs::read_dir(folder).unwrap().flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
         if e.file_type().unwrap().is_dir() {
             tar_entry(out, &path, &[], true);
-            pack(out, base, &path);
+            pack(out, &e.path(), &path);
         } else {
             tar_entry(out, &path, &fs::read(e.path()).unwrap(), false);
         }
@@ -80,11 +90,11 @@ fn pack(out: &mut Vec<u8>, base: &Path, rel: &str) {
 }
 
 fn initramfs() -> PathBuf {
-    let boxed = userland();
+    let programs = userland();
     let mut tar = Vec::new();
     pack(&mut tar, &root().join("rootfs"), "");
     tar_entry(&mut tar, "bin", &[], true);
-    tar_entry(&mut tar, "bin/box", &fs::read(boxed).unwrap(), false);
+    pack(&mut tar, &programs, "bin");
     tar.extend_from_slice(&[0u8; 1024]);
     let out = root().join("target/initramfs.tar");
     fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -119,10 +129,15 @@ fn have(cmd: &str) -> bool {
 }
 
 fn ovmf() -> Option<PathBuf> {
-    ["/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/ovmf/OVMF.fd", "/usr/share/qemu/OVMF.fd"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    [
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "/usr/share/OVMF/OVMF_CODE.fd",
+        "/usr/share/ovmf/OVMF.fd",
+        "/usr/share/qemu/OVMF.fd",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
 }
 
 thread_local! {
@@ -145,9 +160,19 @@ fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, img: &str) -> Ve
 /// remote (docker-in-docker), so nothing is bind-mounted.
 fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) -> Command {
     let name = format!("muruos-qemu-{}", std::process::id());
-    let has = Command::new("docker").args(["image", "inspect", QEMU_IMAGE]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    let has = Command::new("docker")
+        .args(["image", "inspect", QEMU_IMAGE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
     if !has {
-        let mut b = Command::new("docker").args(["build", "-t", QEMU_IMAGE, "-"]).stdin(Stdio::piped()).spawn().expect("docker build");
+        let mut b = Command::new("docker")
+            .args(["build", "-t", QEMU_IMAGE, "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("docker build");
         b.stdin.take().unwrap().write_all(b"FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
         assert!(b.wait().unwrap().success(), "docker build failed");
     }
@@ -211,7 +236,8 @@ fn kernel_i686() -> PathBuf {
 }
 
 fn qemu_i386(elf: &Path, serial: &str) -> Command {
-    let mut args: Vec<String> = ["-m", "512M", "-display", "none", "-no-reboot", "-serial"].iter().map(|s| s.to_string()).collect();
+    let mut args: Vec<String> =
+        ["-m", "512M", "-display", "none", "-no-reboot", "-serial"].iter().map(|s| s.to_string()).collect();
     args.push(serial.into());
     if have("qemu-system-i386") {
         args.extend(["-kernel".into(), elf.display().to_string()]);
@@ -239,20 +265,28 @@ fn web() -> PathBuf {
         let tmp = vendor.join("npm");
         fs::create_dir_all(&tmp).unwrap();
         run(Command::new("npm").current_dir(&tmp).args(["pack", &format!("v86@{V86_NPM}"), "--silent"]));
-        let tgz = fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "tgz")).expect("npm pack output");
+        let tgz = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "tgz"))
+            .expect("npm pack output");
         run(Command::new("tar").current_dir(&tmp).args(["xzf"]).arg(&tgz));
         for f in ["libv86.js", "v86.wasm"] {
             fs::copy(tmp.join("package/build").join(f), vendor.join(f)).unwrap();
         }
         fs::copy(tmp.join("package/LICENSE"), vendor.join("LICENSE.v86")).unwrap();
         for f in ["seabios.bin", "vgabios.bin"] {
-            run(Command::new("curl").args(["-fsSL", "-o"]).arg(vendor.join(f)).arg(format!("https://raw.githubusercontent.com/copy/v86/{V86_BIOS_REV}/bios/{f}")));
+            run(Command::new("curl")
+                .args(["-fsSL", "-o"])
+                .arg(vendor.join(f))
+                .arg(format!("https://raw.githubusercontent.com/copy/v86/{V86_BIOS_REV}/bios/{f}")));
         }
     }
     for f in ["libv86.js", "v86.wasm", "seabios.bin", "vgabios.bin", "LICENSE.v86"] {
         fs::copy(vendor.join(f), out.join(f)).unwrap();
     }
-    for f in ["index.html", "CNAME"] {
+    for f in ["index.html", "icon.svg", "CNAME"] {
         fs::copy(root().join("web").join(f), out.join(f)).unwrap();
     }
     fs::copy(kernel, out.join("muruos-i686.elf")).unwrap();
@@ -267,7 +301,15 @@ fn test_boot_i686() {
 fn kernel_aarch64(platform: &str) -> PathBuf {
     initramfs();
     let dir = root().join("crates/kernel-aarch64");
-    run(Command::new("cargo").current_dir(&dir).args(["build", "--release", "--target", "aarch64-unknown-none-softfloat", "--no-default-features", "--features", platform]));
+    run(Command::new("cargo").current_dir(&dir).args([
+        "build",
+        "--release",
+        "--target",
+        "aarch64-unknown-none-softfloat",
+        "--no-default-features",
+        "--features",
+        platform,
+    ]));
     let elf = dir.join("target/aarch64-unknown-none-softfloat/release/muruos-aarch64");
     let out = root().join(format!("target/images/muruos-{platform}.elf"));
     fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -324,7 +366,7 @@ fn drive(mut cmd: Command, what: &str) {
         }
     });
     let mut seen = String::new();
-    let mut wait_for = |needle: &str, secs: u64, seen: &mut String| -> bool {
+    let wait_for = |needle: &str, secs: u64, seen: &mut String| -> bool {
         let end = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < end {
             if seen.contains(needle) {
@@ -336,12 +378,17 @@ fn drive(mut cmd: Command, what: &str) {
         }
         seen.contains(needle)
     };
+    let count = format!("{:7}", fs::read_dir(root().join("target/userland")).unwrap().count());
     let steps: &[(&str, &str)] = &[
         ("", ":~$ "),
         ("echo hello wasm\r", "hello wasm"),
         ("echo one two three | tr ' ' '\\n' | wc -l\r", "      3"),
         ("mkdir /tmp/x && cd /tmp/x && echo hi > f && cat f && pwd\r", "/tmp/x"),
-        ("ls /bin | wc -l\r", "     42"),
+        ("yes | head -2 | nl\r", "     2\ty"),
+        ("seq 200000 | sort -rn | tail -1; echo sorted\r", "\nsorted"),
+        ("sleep 1000\r", "sleep 1000"),
+        ("\x03", "^C"),
+        ("ls /bin | wc -l; echo $?\r", &count),
     ];
     let mut ok = true;
     for (send, expect) in steps {
@@ -357,6 +404,7 @@ fn drive(mut cmd: Command, what: &str) {
         }
     }
     let _ = child.kill();
+    let _ = child.wait();
     cleanup();
     if !ok {
         eprintln!("--- serial output ---\n{seen}");
@@ -368,7 +416,12 @@ fn drive(mut cmd: Command, what: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bios = args.iter().any(|a| a == "--bios");
-    let platform = args.iter().position(|a| a == "--platform").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "virt".into());
+    let platform = args
+        .iter()
+        .position(|a| a == "--platform")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "virt".into());
     match args.first().map(|s| s.as_str()) {
         Some("userland") => println!("{}", userland().display()),
         Some("initramfs") => println!("{}", initramfs().display()),
@@ -393,7 +446,7 @@ fn main() {
         }
         Some("test-boot-aarch64") => test_boot_aarch64(&platform),
         _ => {
-            eprintln!("usage: cargo xtask <userland|initramfs|kernel|image|run|test-boot> [--bios]");
+            eprintln!("usage: cargo xtask <userland|initramfs|kernel|image|run|test-boot> [--bios]\n       cargo xtask <kernel-aarch64|pi-image|run-aarch64|test-boot-aarch64> [--platform virt|rpi3|rpi4]\n       cargo xtask <test-boot-i686|web>");
             std::process::exit(2);
         }
     }

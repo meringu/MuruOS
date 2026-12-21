@@ -183,6 +183,10 @@ impl Console {
         }
     }
 
+    pub fn columns(&self) -> usize {
+        self.cols
+    }
+
     fn csi(&mut self, fin: u8) {
         let arg = core::str::from_utf8(&self.esc_buf[..self.esc_len]).ok().and_then(|s| s.parse::<u32>().ok());
         match fin {

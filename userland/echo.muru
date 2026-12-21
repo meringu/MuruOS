@@ -1,0 +1,7 @@
+# echo [-n] [TEXT...]: prints its arguments. -n leaves out the end of the line.
+
+import std/bytes
+import std/io
+
+main!(["-n", ..words]) = io.print!(bytes.join(words, " "))
+main!(words) = io.print!(bytes.join(words, " ") ++ "\n")

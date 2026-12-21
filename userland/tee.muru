@@ -1,0 +1,24 @@
+# tee [-a] [FILE...]: copies its input to its output and to files. -a adds to the end of the files.
+
+import "lib/tool.muru"
+import std/file
+import std/io
+import std/list
+
+main!(args) =
+  (letters, names) = tool.options(args)
+  (status, files) = open_all!(names, tool.has(letters, 'a'), 0, [])
+  result = tool.pieces!(io.stdin, (), (_, piece) =>
+    io.print!(piece)
+    list.each!(files, ((name, stream)) =>
+      _ = tool.check!(io.write!(stream, piece), "tee", name)
+      ()))
+  list.each!(files, ((_, stream)) => io.close!(stream))
+  max(status, tool.check!(result, "tee", "standard input"))
+
+open_all! : ([bytes], bool, i32, [(bytes, io.Stream)]) -> (i32, [(bytes, io.Stream)])
+open_all!([], _, status, out) = (status, out)
+open_all!([name, ..rest], add, status, out) =
+  match if add then file.open_end!(name) else file.create!(name)
+    Ok(stream) -> open_all!(rest, add, status, out ++ [(name, stream)])
+    Error(why) -> open_all!(rest, add, tool.fail!("tee", name, why), out)

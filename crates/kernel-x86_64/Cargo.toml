@@ -1,7 +1,7 @@
 [package]
 name = "muruos-x86_64"
 edition = "2021"
-version = "0.2.0"
+version = "0.3.0"
 
 [[bin]]
 name = "muruos-x86_64"

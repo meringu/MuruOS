@@ -1,0 +1,15 @@
+# printenv [NAME]: one variable of the environment, or all of them
+
+import "lib/tool.muru"
+import std/io
+import std/process
+
+main!([]) =
+  tool.print_lines!(process.environment!)
+  0
+main!([name, ..]) =
+  match process.env!(name)
+    None -> 1
+    Some(value) ->
+      io.print!(value ++ "\n")
+      0

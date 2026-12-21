@@ -1,0 +1,20 @@
+# uniq [-cd] [FILE]: leaves out lines that are the same as the one before. -c counts them, -d shows only repeated ones.
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+
+main!(args) =
+  (letters, names) = tool.options(args)
+  (status, (line, n)) =
+    tool.lines!("uniq", names, ("", 0), ((before, n), line) =>
+      if n > 0 and line == before then ((before, n + 1), "") else ((line, 1), shown(before, n, letters)))
+  io.print!(shown(line, n, letters))
+  status
+
+shown : (bytes, i32, bytes) -> bytes
+shown(_, 0, _) = ""
+shown(line, n, letters) =
+  if tool.has(letters, 'd') and n < 2 then ""
+  else if tool.has(letters, 'c') then bytes.pad_left(bytes.from_int(i64(n)), 7) ++ " " ++ line ++ "\n"
+  else line ++ "\n"

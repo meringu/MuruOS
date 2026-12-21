@@ -1,0 +1,10 @@
+# dirname PATH: the path without its last part
+
+import "lib/tool.muru"
+import std/file
+import std/io
+
+main!([path]) =
+  io.print!(file.folder(path) ++ "\n")
+  0
+main!(_) = tool.usage!("dirname PATH")

@@ -1,0 +1,10 @@
+# hostname: the name of this machine
+
+import std/bytes
+import std/file
+import std/io
+
+main! =
+  match file.read!("/etc/hostname")
+    Ok(name) -> io.print!(bytes.trim(name) ++ "\n")
+    Error(_) -> io.print!("muruos\n")

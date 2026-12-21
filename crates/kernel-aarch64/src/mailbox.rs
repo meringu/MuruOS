@@ -47,13 +47,35 @@ pub fn framebuffer(w: u32, h: u32) -> Option<Fb> {
     unsafe {
         let m = &mut (*(&raw mut MSG)).0;
         let msg: [u32; 30] = [
-            30 * 4, 0,
-            0x0004_8003, 8, 8, w, h, // physical size
-            0x0004_8004, 8, 8, w, h, // virtual size
-            0x0004_8005, 4, 4, 32, // depth
-            0x0004_8006, 4, 4, 1, // pixel order: RGB
-            0x0004_0001, 8, 8, 4096, 0, // allocate (reply: address, size)
-            0x0004_0008, 4, 4, 0, // pitch
+            30 * 4,
+            0,
+            0x0004_8003,
+            8,
+            8,
+            w,
+            h, // physical size
+            0x0004_8004,
+            8,
+            8,
+            w,
+            h, // virtual size
+            0x0004_8005,
+            4,
+            4,
+            32, // depth
+            0x0004_8006,
+            4,
+            4,
+            1, // pixel order: RGB
+            0x0004_0001,
+            8,
+            8,
+            4096,
+            0, // allocate (reply: address, size)
+            0x0004_0008,
+            4,
+            4,
+            0, // pitch
             0,
         ];
         m[..30].copy_from_slice(&msg);
@@ -64,6 +86,13 @@ pub fn framebuffer(w: u32, h: u32) -> Option<Fb> {
         if addr == 0 {
             return None;
         }
-        Some(Fb { addr, size: m[24] as usize, width: m[5] as usize, height: m[6] as usize, pitch: m[28] as usize, rgb: m[19] == 1 })
+        Some(Fb {
+            addr,
+            size: m[24] as usize,
+            width: m[5] as usize,
+            height: m[6] as usize,
+            pitch: m[28] as usize,
+            rgb: m[19] == 1,
+        })
     }
 }

@@ -6,7 +6,7 @@ const BASE: u16 = 0x3F8;
 
 pub fn init() {
     unsafe {
-        let mut p = |off: u16| Port::<u8>::new(BASE + off);
+        let p = |off: u16| Port::<u8>::new(BASE + off);
         p(1).write(0x00); // no interrupts
         p(3).write(0x80); // DLAB
         p(0).write(0x01); // 115200 baud

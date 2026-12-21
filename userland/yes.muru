@@ -1,0 +1,13 @@
+# yes [TEXT...]: prints a line again and again, until nobody reads it
+
+import std/bytes
+import std/io
+
+main!(args) =
+  line = (if args == [] then "y" else bytes.join(args, " ")) ++ "\n"
+  forever!(bytes.repeat(line, max(1, 4096 / len(line))))
+
+forever!(text) =
+  match io.write!(io.stdout, text)
+    Ok(_) -> forever!(text)
+    Error(_) -> 0

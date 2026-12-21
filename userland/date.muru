@@ -1,0 +1,41 @@
+# date [+FORMAT]: the date and time, in UTC. In a format, %Y %m %d %H %M %S are its parts and %s is the seconds since 1970.
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/time
+
+main!([]) = show!("%Y-%m-%d %H:%M:%S UTC")
+main!(["+" ++ format]) = show!(format)
+main!(_) = tool.usage!("date [+FORMAT]")
+
+show!(format) =
+  io.print!(fill(format, time.now!, "") ++ "\n")
+  0
+
+fill : (bytes, i64, bytes) -> bytes
+fill("", _, out) = out
+fill(['%', letter, ..rest], now, out) = fill(rest, now, out ++ part(letter, now))
+fill([b, ..rest], now, out) = fill(rest, now, out ++ byte(b))
+
+part : (i32, i64) -> bytes
+part(letter, now) =
+  (year, month, day) = time.date(now)
+  (hour, minute, second) = time.clock(now)
+  match letter
+    'Y' -> digits(year, 4)
+    'm' -> digits(month, 2)
+    'd' -> digits(day, 2)
+    'H' -> digits(hour, 2)
+    'M' -> digits(minute, 2)
+    'S' -> digits(second, 2)
+    's' -> bytes.from_int(now / 1_000_000_000)
+    'F' -> part('Y', now) ++ "-" ++ part('m', now) ++ "-" ++ part('d', now)
+    'T' -> part('H', now) ++ ":" ++ part('M', now) ++ ":" ++ part('S', now)
+    '%' -> "%"
+    _ -> "%" ++ byte(letter)
+
+digits : (i32, i32) -> bytes
+digits(n, width) =
+  text = bytes.from_int(i64(n))
+  bytes.repeat("0", width - len(text)) ++ text

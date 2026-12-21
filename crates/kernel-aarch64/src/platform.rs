@@ -1,4 +1,5 @@
-//! Addresses that differ between boards.
+//! Addresses that differ between boards. No kernel uses all of them.
+#![allow(dead_code)]
 
 #[cfg(feature = "virt")]
 pub mod p {
@@ -6,7 +7,7 @@ pub mod p {
     pub const UART_BASE: usize = 0x0900_0000;
     /// Is this 2 MiB block device memory (everything that is not RAM)?
     pub fn is_device(addr: usize) -> bool {
-        addr < 0x4000_0000 || addr >= 0x1_0000_0000
+        !(0x4000_0000..0x1_0000_0000).contains(&addr)
     }
     pub const HAS_MAILBOX: bool = false;
     pub const MAILBOX_BASE: usize = 0;

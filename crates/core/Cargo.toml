@@ -5,5 +5,10 @@ version.workspace = true
 description = "Architecture-independent parts of MuruOS: VFS, WASI host, process runner, shell."
 
 [dependencies]
-wasmi = { version = "2", default-features = false, features = ["validate"] }
+# Without "portable-dispatch" the interpreter relies on the compiler to turn its jumps from instruction to instruction into
+# tail calls. That isn't certain, and a long loop then runs out of stack.
+wasmi = { version = "2", default-features = false, features = ["portable-dispatch", "validate"] }
 noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
+
+[dev-dependencies]
+userland = { path = "../userland" }

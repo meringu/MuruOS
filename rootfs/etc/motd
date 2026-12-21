@@ -5,5 +5,5 @@
 | |  | | |_| | |  | |_| | |_| |___) |
 |_|  |_|\__,_|_|   \__,_|\___/|____/
 
-Programs are WebAssembly (WASI) modules. Type `help`, or `ls /bin`.
+Programs are WebAssembly, written in Murulang. Type `help`, or `ls /bin`.
 

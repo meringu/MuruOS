@@ -1,0 +1,64 @@
+# Whole folders
+
+import std/file
+import std/list
+
+# What is in a folder, by name
+export sorted! : bytes -> Result([(bytes, file.Kind)])
+sorted!(folder) =
+  match file.list!(folder)
+    Ok(entries) -> Ok(list.sort(entries, ((a, _), (b, _)) => a < b))
+    Error(why) -> Error(why)
+
+# Visits everything under a folder with a running result, each folder before what is in it. Folders that can't be read
+# count as empty.
+export walk! : (bytes, a, (a, bytes, file.Kind) ->! a) -> a
+walk!(folder, state, visit!) =
+  match sorted!(folder)
+    Ok(entries) -> walk_entries!(folder, entries, state, visit!)
+    Error(_) -> state
+
+walk_entries! : (bytes, [(bytes, file.Kind)], a, (a, bytes, file.Kind) ->! a) -> a
+walk_entries!(_, [], state, _) = state
+walk_entries!(folder, [(name, kind), ..rest], state, visit!) =
+  path = file.inside(folder, name)
+  next = visit!(state, path, kind)
+  walk_entries!(folder, rest, if kind == file.Folder then walk!(path, next, visit!) else next, visit!)
+
+# The size of a file, or of all files in a folder
+export size! : bytes -> i64
+size!(path) =
+  match file.stat!(path)
+    Ok((file.Folder, _)) -> walk!(path, 0, (sum, inner, kind) => if kind == file.Folder then sum else sum + own_size!(inner))
+    Ok((_, size)) -> size
+    Error(_) -> 0
+
+own_size! : bytes -> i64
+own_size!(path) =
+  match file.stat!(path)
+    Ok((_, size)) -> size
+    Error(_) -> 0
+
+# Removes a file, or a folder with everything in it
+export remove! : (bytes, file.Kind) -> Result(())
+remove!(path, kind) =
+  if kind != file.Folder then
+    file.remove!(path)
+  else
+    match file.list!(path)
+      Error(why) -> Error(why)
+      Ok(entries) ->
+        match remove_all!(path, entries)
+          Ok(_) -> file.remove_folder!(path)
+          problem -> problem
+
+remove_all! : (bytes, [(bytes, file.Kind)]) -> Result(())
+remove_all!(_, []) = Ok(())
+remove_all!(folder, [(name, kind), ..rest]) =
+  match remove!(file.inside(folder, name), kind)
+    Ok(_) -> remove_all!(folder, rest)
+    problem -> problem
+
+# Where a file goes: into `to` if that is a folder
+export destination! : (bytes, bytes) -> bytes
+destination!(from, to) = if file.is_folder!(to) then file.inside(to, file.name(from)) else to

@@ -1,0 +1,160 @@
+# Edits a line at the bottom of the screen, a key at a time
+
+import "system.muru"
+import std/bytes
+import std/io
+import std/list
+
+type Ended = Line(bytes) | Nothing | Stopped
+
+# Reads a line. `past` are the lines from before, for the arrows up and down. `complete!` gives the words that the end of
+# a text could become, and how many bytes of the text they replace.
+export read! : (bytes, i32, [bytes], bytes ->! (i32, [bytes])) -> Ended
+read!(prompt, width, past, complete!) =
+  system.single_keys!(true)
+  io.print!(prompt)
+  room = max(10, width - shown_width(prompt, 0) - 1)
+  line = edit!(prompt, room, past ++ [""], len(past), [], [], complete!)
+  system.single_keys!(false)
+  line
+
+# The letters before and after the cursor. `lines` are the ones to choose from, and `at` is the one that is shown.
+edit! : (bytes, i32, [bytes], i32, [bytes], [bytes], bytes ->! (i32, [bytes])) -> Ended
+edit!(prompt, room, lines, at, before, after, complete!) =
+  n = len(before)
+  match key!
+    -1 -> Stopped
+    '\r' | '\n' ->
+      if after == [] then () else draw!(prompt, room, before ++ after, [])
+      io.print!("\n")
+      Line(text(before ++ after))
+    3 ->
+      io.print!("^C\n")
+      Nothing
+    4 if before ++ after == [] ->
+      io.print!("\n")
+      Stopped
+    # Backspace, and ctrl-W for a whole word
+    8 | 127 -> show!(prompt, room, lines, at, slice(before, 0, n - 1), after, complete!)
+    23 -> show!(prompt, room, lines, at, slice(before, 0, word_start(before, n)), after, complete!)
+    # Ctrl-U and ctrl-K remove everything on one side.
+    21 -> show!(prompt, room, lines, at, [], after, complete!)
+    11 -> show!(prompt, room, lines, at, before, [], complete!)
+    # Ctrl-A and ctrl-E go to the ends.
+    1 -> show!(prompt, room, lines, at, [], before ++ after, complete!)
+    5 -> show!(prompt, room, lines, at, before ++ after, [], complete!)
+    12 ->
+      io.print!("\x1b[2J\x1b[H")
+      show!(prompt, room, lines, at, before, after, complete!)
+    '\t' ->
+      (new, others) = completed!(text(before), complete!)
+      if len(others) > 1 then io.print!("\n" ++ bytes.join(others, "  ") ++ "\n") else ()
+      show!(prompt, room, lines, at, bytes.characters(new), after, complete!)
+    0x1b ->
+      match arrow!
+        'A' if at > 0 -> other!(prompt, room, lines, at, at - 1, before ++ after, complete!)
+        'B' if at < len(lines) - 1 -> other!(prompt, room, lines, at, at + 1, before ++ after, complete!)
+        'C' if after != [] -> show!(prompt, room, lines, at, before ++ slice(after, 0, 1), slice(after, 1, len(after)), complete!)
+        'D' if n > 0 -> show!(prompt, room, lines, at, slice(before, 0, n - 1), slice(before, n - 1, n) ++ after, complete!)
+        'H' -> show!(prompt, room, lines, at, [], before ++ after, complete!)
+        'F' -> show!(prompt, room, lines, at, before ++ after, [], complete!)
+        '3' -> show!(prompt, room, lines, at, before, slice(after, 1, len(after)), complete!)
+        _ -> edit!(prompt, room, lines, at, before, after, complete!)
+    b if b < 32 -> edit!(prompt, room, lines, at, before, after, complete!)
+    b ->
+      letter = byte(b) ++ rest_of_letter!(b)
+      if after == [] and n + 1 < room then
+        io.print!(letter)
+        edit!(prompt, room, lines, at, before ++ [letter], after, complete!)
+      else
+        show!(prompt, room, lines, at, before ++ [letter], after, complete!)
+
+show! : (bytes, i32, [bytes], i32, [bytes], [bytes], bytes ->! (i32, [bytes])) -> Ended
+show!(prompt, room, lines, at, before, after, complete!) =
+  draw!(prompt, room, before, after)
+  edit!(prompt, room, lines, at, before, after, complete!)
+
+# Another line from before. What was typed stays in place of the one that was shown.
+other! : (bytes, i32, [bytes], i32, i32, [bytes], bytes ->! (i32, [bytes])) -> Ended
+other!(prompt, room, lines, at, next, typed, complete!) =
+  kept = slice(lines, 0, at) ++ [text(typed)] ++ slice(lines, at + 1, len(lines))
+  show!(prompt, room, kept, next, bytes.characters(lines[next]), [], complete!)
+
+# As much of the line as fits, with the cursor in it
+draw! : (bytes, i32, [bytes], [bytes]) -> ()
+draw!(prompt, room, before, after) =
+  start = max(0, len(before) - room)
+  tail = slice(after, 0, room - (len(before) - start))
+  io.print!("\r" ++ prompt ++ text(slice(before, start, len(before))) ++ text(tail) ++ "\x1b[K" ++ bytes.repeat("\x08", len(tail)))
+
+text : [bytes] -> bytes
+text(letters) = bytes.join(letters, "")
+
+key! : i32
+key! =
+  match io.read!(io.stdin)
+    Ok([b, ..]) -> b
+    _ -> -1
+
+# Which key a sequence such as `ESC [ A` or `ESC [ 3 ~` stands for
+arrow! : i32
+arrow! =
+  first = key!
+  if first != '[' and first != 'O' then
+    0
+  else
+    match key!
+      '1' | '7' -> ended!('H')
+      '4' | '8' -> ended!('F')
+      '3' -> ended!('3')
+      b if bytes.is_digit(b) -> ended!(0)
+      b -> b
+
+ended! : i32 -> i32
+ended!(result) =
+  b = key!
+  if b == -1 or b >= 0x40 and b <= 0x7e then result else ended!(result)
+
+# Letters outside of English are several bytes.
+rest_of_letter! : i32 -> bytes
+rest_of_letter!(b) =
+  if b < 0xc0 then "" else if b < 0xe0 then more!(1) else if b < 0xf0 then more!(2) else more!(3)
+
+more! : i32 -> bytes
+more!(0) = ""
+more!(n) =
+  b = byte(key!)
+  b ++ more!(n - 1)
+
+word_start : ([bytes], i32) -> i32
+word_start(letters, 0) = 0
+word_start(letters, n) =
+  if letters[n - 1] == " " then word_start(letters, n - 1) else inner_start(letters, n)
+
+inner_start : ([bytes], i32) -> i32
+inner_start(letters, n) = if n > 0 and letters[n - 1] != " " then inner_start(letters, n - 1) else n
+
+# The width without colours
+shown_width : (bytes, i32) -> i32
+shown_width("", n) = n
+shown_width("\x1b[" ++ rest, n) = shown_width(after_colour(rest), n)
+shown_width([b, ..rest], n) = shown_width(rest, if b & 0xc0 == 0x80 then n else n + 1)
+
+after_colour : bytes -> bytes
+after_colour("") = ""
+after_colour([b, ..rest]) = if b >= 0x40 then rest else after_colour(rest)
+
+# The text with its end completed as far as is certain, and the words to choose from if that doesn't add anything
+completed! : (bytes, bytes ->! (i32, [bytes])) -> (bytes, [bytes])
+completed!(before, complete!) =
+  match complete!(before)
+    (_, []) -> (before, [])
+    (n, [first, ..rest]) ->
+      common = list.fold(rest, first, (a, b) => slice(a, 0, same(a, b, 0)))
+      kept = slice(before, 0, len(before) - n)
+      if rest == [] then (kept ++ first ++ (if bytes.ends_with(first, "/") then "" else " "), [])
+      else if len(common) > n then (kept ++ common, [])
+      else (before, [first] ++ rest)
+
+same : (bytes, bytes, i32) -> i32
+same(a, b, n) = if n < len(a) and n < len(b) and a[n] == b[n] then same(a, b, n + 1) else n

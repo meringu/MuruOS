@@ -1,5 +1,0 @@
-[package]
-name = "box"
-version = "0.1.0"
-edition = "2021"
-description = "Multicall binary with the MuruOS coreutils. Stopgap until murulang can do this."

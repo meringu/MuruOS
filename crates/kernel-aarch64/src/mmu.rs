@@ -28,7 +28,7 @@ pub unsafe fn enable(nc: Option<(usize, usize)>) {
     let l2 = &raw mut L2;
     for g in 0..4 {
         let t = &mut (*l2)[g];
-        for i in 0..512 {
+        for (i, entry) in t.0.iter_mut().enumerate() {
             let addr = g * GIB + i * MIB2;
             let attr = if p::is_device(addr) {
                 ATTR_DEVICE
@@ -37,7 +37,7 @@ pub unsafe fn enable(nc: Option<(usize, usize)>) {
             } else {
                 ATTR_NORMAL
             };
-            t.0[i] = block(addr, attr);
+            *entry = block(addr, attr);
         }
         (*l1).0[g] = t as *const Table as u64 | 0b11;
     }

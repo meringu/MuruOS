@@ -1,0 +1,5 @@
+# poweroff: turns the machine off
+
+import "lib/system.muru"
+
+main! = system.turn_off!

@@ -1,0 +1,30 @@
+# find [PATH...] [-name PATTERN] [-type f|d]: everything under a path
+
+import "lib/pattern.muru"
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/file
+import std/io
+
+main!(args) = options!(args, [], "*", "")
+
+options! : ([bytes], [bytes], bytes, bytes) -> i32
+options!([], paths, name, kind) = each!(if paths == [] then ["."] else paths, name, kind, 0)
+options!(["-name", name, ..rest], paths, _, kind) = options!(rest, paths, name, kind)
+options!(["-type", kind, ..rest], paths, name, _) if kind == "f" or kind == "d" = options!(rest, paths, name, kind)
+options!(["-" ++ _, ..], _, _, _) = tool.usage!("find [PATH...] [-name PATTERN] [-type f|d]")
+options!([path, ..rest], paths, name, kind) = options!(rest, paths ++ [path], name, kind)
+
+each!([], _, _, status) = status
+each!([path, ..rest], name, wanted, status) =
+  match file.stat!(path)
+    Ok((kind, _)) ->
+      show!(path, kind, name, wanted)
+      if kind == file.Folder then tree.walk!(path, (), (_, inner, k) => show!(inner, k, name, wanted)) else ()
+      each!(rest, name, wanted, status)
+    Error(why) -> each!(rest, name, wanted, tool.fail!("find", path, why))
+
+show! : (bytes, file.Kind, bytes, bytes) -> ()
+show!(path, kind, name, wanted) =
+  right = wanted == "" or (kind == file.Folder) == (wanted == "d")
+  if right and pattern.name_fits(name, file.name(path)) then io.print!(path ++ "\n") else ()

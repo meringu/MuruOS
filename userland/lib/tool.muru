@@ -1,0 +1,156 @@
+# What the programs share: options, messages, and going through files
+
+import std/bytes
+import std/file
+import std/io
+
+# Splits arguments into the letters of the options, such as `-la`, and the rest. After `--` everything is the rest, and so
+# is `-` alone.
+export options : [bytes] -> (bytes, [bytes])
+options(args) = options_from(args, "", [])
+
+options_from : ([bytes], bytes, [bytes]) -> (bytes, [bytes])
+options_from([], letters, rest) = (letters, rest)
+options_from(["--", ..more], letters, rest) = (letters, rest ++ more)
+options_from([arg, ..more], letters, rest) =
+  if len(arg) > 1 and arg[0] == '-' then
+    options_from(more, letters ++ slice(arg, 1, len(arg)), rest)
+  else
+    options_from(more, letters, rest ++ [arg])
+
+# Whether a letter is among the options
+export has : (bytes, i32) -> bool
+has(letters, letter) = bytes.find(letters, letter) != None
+
+# Takes `-n 5`, `-n5` or `-5` out of the arguments
+export count_option : ([bytes], i32) -> (i32, [bytes])
+count_option(args, default) = count_from(args, default, [])
+
+count_from : ([bytes], i32, [bytes]) -> (i32, [bytes])
+count_from([], n, rest) = (n, rest)
+count_from(["-n", number, ..more], n, rest) = count_from(more, whole(number, n), rest)
+count_from([arg, ..more], n, rest) =
+  digits = if slice(arg, 0, 2) == "-n" then 2 else 1
+  if len(arg) > digits and arg[0] == '-' and bytes.is_digit(arg[digits]) then
+    count_from(more, whole(slice(arg, digits, len(arg)), n), rest)
+  else
+    count_from(more, n, rest ++ [arg])
+
+# The number that a text is, or `default` if it isn't one
+export whole : (bytes, i32) -> i32
+whole(text, default) =
+  match bytes.to_int(text)
+    Some(n) -> i32(max(-2147483647, min(n, 2147483647)))
+    None -> default
+
+# Says what went wrong, and gives the exit status for that
+export fail! : (bytes, bytes, bytes) -> i32
+fail!(tool, what, why) =
+  io.warn!(tool ++ ": " ++ what ++ ": " ++ why)
+  1
+
+export usage! : bytes -> i32
+usage!(text) =
+  io.warn!("usage: " ++ text)
+  2
+
+# Reports the problem if there was one. The exit status.
+export check! : (Result(a), bytes, bytes) -> i32
+check!(Ok(_), _, _) = 0
+check!(Error(why), tool, what) = fail!(tool, what, why)
+
+# Uses each of the files with a running result, or standard input if there are none. Files that can't be read are
+# reported. Gives the exit status, and the last result.
+export files! : (bytes, [bytes], a, (io.Stream, bytes, a) ->! Result(a)) -> (i32, a)
+files!(tool, names, state, use!) = files_from!(tool, if names == [] then ["-"] else names, 0, state, use!)
+
+files_from! : (bytes, [bytes], i32, a, (io.Stream, bytes, a) ->! Result(a)) -> (i32, a)
+files_from!(_, [], status, state, _) = (status, state)
+files_from!(tool, [name, ..rest], status, state, use!) =
+  match with!(name, state, use!)
+    Ok(next) -> files_from!(tool, rest, status, next, use!)
+    Error(why) -> files_from!(tool, rest, fail!(tool, name, why), state, use!)
+
+with! : (bytes, a, (io.Stream, bytes, a) ->! Result(a)) -> Result(a)
+with!("-", state, use!) = use!(io.stdin, "-", state)
+with!(name, state, use!) =
+  match file.open!(name)
+    Error(why) -> Error(why)
+    Ok(stream) ->
+      result = use!(stream, name, state)
+      io.close!(stream)
+      result
+
+# Uses the pieces of a stream with a running result
+export pieces! : (io.Stream, a, (a, bytes) ->! a) -> Result(a)
+pieces!(stream, state, use!) =
+  match io.read!(stream)
+    Ok("") -> Ok(state)
+    Ok(piece) -> pieces!(stream, use!(state, piece), use!)
+    Error(why) -> Error(why)
+
+# Goes through the lines of the files with a running result. `step` gives the next result, and what to print for the line.
+export lines! : (bytes, [bytes], a, (a, bytes) -> (a, bytes)) -> (i32, a)
+lines!(tool, names, state, step) =
+  files!(tool, names, state, (stream, _, before) => stream_lines!(stream, before, step))
+
+export stream_lines! : (io.Stream, a, (a, bytes) -> (a, bytes)) -> Result(a)
+stream_lines!(stream, state, step) = lines_after!(stream, "", state, step)
+
+# `left` is the start of a line whose end isn't read yet.
+lines_after! : (io.Stream, bytes, a, (a, bytes) -> (a, bytes)) -> Result(a)
+lines_after!(stream, left, state, step) =
+  match io.read!(stream)
+    Error(why) -> Error(why)
+    Ok("") ->
+      if left == "" then
+        Ok(state)
+      else
+        (last, out) = step(state, left)
+        io.print!(out)
+        Ok(last)
+    Ok(piece) ->
+      (rest, next, out) = lines_in(left ++ piece, len(left), state, "", step)
+      match io.write!(io.stdout, out)
+        Ok(_) -> lines_after!(stream, rest, next, step)
+        # Nobody reads the output any more.
+        Error(_) -> Ok(next)
+
+lines_in : (bytes, i32, a, bytes, (a, bytes) -> (a, bytes)) -> (bytes, a, bytes)
+lines_in(text, at, state, out, step) =
+  if at >= len(text) then
+    (text, state, out)
+  else if text[at] == '\n' then
+    (next, more) = step(state, slice(text, 0, at))
+    lines_in(slice(text, at + 1, len(text)), 0, next, out ++ more, step)
+  else
+    lines_in(text, at + 1, state, out, step)
+
+# Every line of the files, in a list
+export all_lines! : (bytes, [bytes]) -> (i32, [bytes])
+all_lines!(tool, names) = lines!(tool, names, [], (lines, line) => (lines ++ [line], ""))
+
+# Prints lines, some at a time
+export print_lines! : [bytes] -> ()
+print_lines!(lines) = print_from!(lines, "")
+
+print_from! : ([bytes], bytes) -> ()
+print_from!([], out) = io.print!(out)
+print_from!([line, ..rest], out) =
+  if len(out) < 8192 then
+    print_from!(rest, out ++ line ++ "\n")
+  else
+    match io.write!(io.stdout, out)
+      Ok(_) -> print_from!(rest, line ++ "\n")
+      Error(_) -> ()
+
+# A size as `ls -h` and `du -h` show it
+export human : i64 -> bytes
+human(n) =
+  if n < 1024 then bytes.from_int(n)
+  else if n < 1024 * 1024 then tenths(n, 1024) ++ "K"
+  else if n < 1024 * 1024 * 1024 then tenths(n, 1024 * 1024) ++ "M"
+  else tenths(n, 1024 * 1024 * 1024) ++ "G"
+
+tenths : (i64, i64) -> bytes
+tenths(n, unit) = bytes.from_int(n / unit) ++ "." ++ bytes.from_int(n % unit * 10 / unit)

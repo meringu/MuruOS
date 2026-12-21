@@ -1,0 +1,9 @@
+# pwd: the current folder
+
+import std/io
+import std/process
+
+main! =
+  match process.env!("PWD")
+    Some(folder) -> io.print!(folder ++ "\n")
+    None -> io.print!("/\n")

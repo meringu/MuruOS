@@ -5,4 +5,5 @@ version.workspace = true
 publish = false
 
 [dependencies]
+userland = { path = "../crates/userland" }
 bootloader = "0.11"

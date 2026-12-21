@@ -22,12 +22,14 @@ pub fn init() {
         t.interrupt_stack_table[DOUBLE_FAULT_IST as usize] = VirtAddr::from_ptr(&raw const DF_STACK) + 16 * 1024u64;
         t
     });
-    let (gdt, code, tss_sel) = GDT.call_once(|| {
-        let mut g = GlobalDescriptorTable::new();
-        let c = g.append(Descriptor::kernel_code_segment());
-        let t = g.append(Descriptor::tss_segment(tss));
-        (g, c, t)
-    }).clone_parts();
+    let (gdt, code, tss_sel) = GDT
+        .call_once(|| {
+            let mut g = GlobalDescriptorTable::new();
+            let c = g.append(Descriptor::kernel_code_segment());
+            let t = g.append(Descriptor::tss_segment(tss));
+            (g, c, t)
+        })
+        .clone_parts();
     gdt.load();
     unsafe {
         CS::set_reg(code);

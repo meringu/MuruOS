@@ -1,0 +1,83 @@
+# Patterns for `grep`: `.` is any character, `[a-z]` one of a set, `[^a-z]` one outside of it, `*`, `+` and `?` repeat what
+# is before them, `^` and `$` are the ends of a line, and `\` takes away the meaning of what follows.
+# Also the simpler patterns for file names, where `*` is anything and `?` is any character.
+
+type Piece = Any | Is(i32) | In(bytes, bool) | End
+# At least so many times, and whether more are fine
+type Step = Step(Piece, i32, bool, bool)
+
+export parse : bytes -> (bool, [Step])
+parse("^" ++ rest) = (true, steps(rest, []))
+parse(text) = (false, steps(text, []))
+
+steps : (bytes, [Step]) -> [Step]
+steps("", out) = out
+steps("$", out) = out ++ [Step(End, 1, false, false)]
+steps("." ++ rest, out) = repeated(Any, rest, out)
+steps("[" ++ rest, out) = set(rest, out)
+steps("\\" ++ rest, out) if rest != "" = repeated(Is(rest[0]), slice(rest, 1, len(rest)), out)
+steps([b, ..rest], out) = repeated(Is(b), rest, out)
+
+# The first character after `[` or `[^` can be `]` itself.
+set : (bytes, [Step]) -> [Step]
+set("^" ++ rest, out) = set_end(rest, 1, false, out)
+set(rest, out) = set_end(rest, 1, true, out)
+
+set_end : (bytes, i32, bool, [Step]) -> [Step]
+set_end(rest, at, inside, out) =
+  if at >= len(rest) then repeated(Is('['), rest, out)
+  else if rest[at] == ']' then repeated(In(slice(rest, 0, at), inside), slice(rest, at + 1, len(rest)), out)
+  else set_end(rest, at + 1, inside, out)
+
+repeated : (Piece, bytes, [Step]) -> [Step]
+repeated(piece, "*" ++ rest, out) = steps(rest, out ++ [Step(piece, 0, true, false)])
+repeated(piece, "+" ++ rest, out) = steps(rest, out ++ [Step(piece, 1, true, false)])
+repeated(piece, "?" ++ rest, out) = steps(rest, out ++ [Step(piece, 0, false, true)])
+repeated(piece, rest, out) = steps(rest, out ++ [Step(piece, 1, false, false)])
+
+# Whether a line has the pattern somewhere
+export found : (bytes, (bool, [Step])) -> bool
+found(line, (true, all)) = here(line, 0, all)
+found(line, (false, all)) = anywhere(line, 0, all)
+
+anywhere : (bytes, i32, [Step]) -> bool
+anywhere(line, at, all) =
+  if here(line, at, all) then true
+  else if at >= len(line) then false
+  else anywhere(line, at + 1, all)
+
+here : (bytes, i32, [Step]) -> bool
+here(_, _, []) = true
+here(line, at, [Step(End, _, _, _), ..rest]) = at == len(line) and here(line, at, rest)
+here(line, at, [Step(piece, 0, true, _), ..rest]) = many(line, at, piece, rest)
+here(line, at, [Step(piece, 0, _, true), ..rest]) =
+  here(line, at, rest) or fits(line, at, piece) and here(line, at + 1, rest)
+here(line, at, [Step(piece, _, more, _), ..rest]) =
+  if not fits(line, at, piece) then false
+  else if more then many(line, at + 1, piece, rest)
+  else here(line, at + 1, rest)
+
+many : (bytes, i32, Piece, [Step]) -> bool
+many(line, at, piece, rest) =
+  if here(line, at, rest) then true
+  else if fits(line, at, piece) then many(line, at + 1, piece, rest)
+  else false
+
+fits : (bytes, i32, Piece) -> bool
+fits(line, at, _) if at >= len(line) = false
+fits(_, _, Any) = true
+fits(line, at, Is(b)) = line[at] == b
+fits(line, at, In(set, inside)) = member(line[at], set) == inside
+fits(_, _, End) = false
+
+member : (i32, bytes) -> bool
+member(_, "") = false
+member(b, [from, '-', to, ..rest]) = b >= from and b <= to or member(b, rest)
+member(b, [one, ..rest]) = b == one or member(b, rest)
+
+# Whether a whole name fits a pattern with `*` and `?`
+export name_fits : (bytes, bytes) -> bool
+name_fits("", name) = name == ""
+name_fits("*" ++ rest, name) = name_fits(rest, name) or name != "" and name_fits("*" ++ rest, slice(name, 1, len(name)))
+name_fits("?" ++ rest, name) = name != "" and name_fits(rest, slice(name, 1, len(name)))
+name_fits([b, ..rest], name) = name != "" and name[0] == b and name_fits(rest, slice(name, 1, len(name)))

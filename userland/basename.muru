@@ -1,0 +1,21 @@
+# basename PATH [ENDING]: the last part of a path, without the ending
+
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+
+main!([path]) = show!(last(path))
+main!([path, ending]) =
+  name = last(path)
+  shorter = len(name) > len(ending) and bytes.ends_with(name, ending)
+  show!(if shorter then slice(name, 0, len(name) - len(ending)) else name)
+main!(_) = tool.usage!("basename PATH [ENDING]")
+
+last(path) =
+  name = file.name(path)
+  if name == "" and path != "" then "/" else name
+
+show!(text) =
+  io.print!(text ++ "\n")
+  0

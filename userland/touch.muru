@@ -1,0 +1,12 @@
+# touch FILE...: makes files that don't exist yet
+
+import "lib/tool.muru"
+import std/file
+
+main!([]) = tool.usage!("touch FILE...")
+main!(names) = each!(names, 0)
+
+each!([], status) = status
+each!([name, ..rest], status) =
+  result = if file.exists!(name) then Ok(()) else file.write!(name, "")
+  each!(rest, max(status, tool.check!(result, "touch", name)))

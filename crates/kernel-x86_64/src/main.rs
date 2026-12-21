@@ -16,7 +16,7 @@ use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
 use muru_core::host::Host;
-use muru_core::shell::Shell;
+use muru_core::process::Kernel;
 use muru_core::vfs::Vfs;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
@@ -65,14 +65,11 @@ impl Host for X86Host {
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
     }
-    fn console_read(&mut self, buf: &mut [u8]) -> usize {
-        loop {
-            if let Some(b) = self.input.poll() {
-                buf[0] = b;
-                return 1;
-            }
-            core::hint::spin_loop();
-        }
+    fn console_poll(&mut self) -> Option<u8> {
+        self.input.poll()
+    }
+    fn columns(&self) -> usize {
+        FB.lock().as_ref().map_or(80, |c| c.columns())
     }
     fn monotonic_ns(&mut self) -> u64 {
         time::monotonic_ns()
@@ -126,19 +123,14 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
 
     time::init();
 
-    println!("MuruOS 0.2 on x86_64: {} MiB heap, tsc ok", size >> 20);
+    println!("MuruOS 0.3 on x86_64: {} MiB heap, tsc ok", size >> 20);
 
     let mut fs = Vfs::new();
     if let Err(e) = fs.load_tar(INITRAMFS) {
         println!("initramfs: {e:?}");
     }
     let host = Box::new(X86Host { input: input::Input::new() });
-    let mut sh = Shell::new(fs, host);
-    sh.install_multicall();
-    if let Ok(motd) = sh.fs().resolve(muru_core::vfs::ROOT, "/etc/motd").and_then(|n| sh.fs().read_all(n).map(|d| d.to_vec())) {
-        console_write(&motd);
-    }
-    sh.run()
+    Kernel::new(fs, host).run_shell()
 }
 
 #[panic_handler]

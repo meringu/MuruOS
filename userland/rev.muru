@@ -1,0 +1,10 @@
+# rev [FILE...]: each line backwards
+
+import "lib/tool.muru"
+import std/bytes
+import std/list
+
+main!(names) =
+  (status, _) =
+    tool.lines!("rev", names, (), (_, line) => ((), bytes.join(list.reverse(bytes.characters(line)), "") ++ "\n"))
+  status

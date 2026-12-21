@@ -1,6 +1,2 @@
-[env]
-# wasmi's interpreter loop needs more than the 2 MiB default test-thread stack in debug builds.
-RUST_MIN_STACK = "67108864"
-
 [alias]
 xtask = "run -p xtask --"

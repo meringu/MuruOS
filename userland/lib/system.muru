@@ -1,0 +1,38 @@
+# What MuruOS has besides WASI
+
+import std/io
+
+# Starts a program: its file, its arguments and environment with a `\0` after each, and what it reads from, writes to and
+# writes errors to. Gives its number, or below 0 the number of a problem.
+host spawn! : (bytes, bytes, bytes, i32, i32, i32) -> i32 from "muruos"
+# Waits for a program to end, and gives its status
+host wait! : i32 -> i32 from "muruos"
+# Makes a pipe, and gives the end to read from. The number after it is the end to write to.
+host pipe! : i32 from "muruos"
+# Whether keys come one at a time, as they are pressed, or in lines that can be edited first
+host raw! : bool -> () from "muruos"
+host poweroff! : () from "muruos"
+
+export start! : (bytes, [bytes], [bytes], (io.Stream, io.Stream, io.Stream)) -> Result(i32)
+start!(path, args, environment, (io.Stream(input), io.Stream(output), io.Stream(errors))) =
+  id = spawn!(path, ended(args, ""), ended(environment, ""), input, output, errors)
+  if id >= 0 then Ok(id) else Error(if id == -45 then "Not a program" else "Can't be started")
+
+ended : ([bytes], bytes) -> bytes
+ended([], out) = out
+ended([text, ..rest], out) = ended(rest, out ++ text ++ "\0")
+
+export finish! : i32 -> i32
+finish!(id) = wait!(id)
+
+# The end to read from, and the end to write to
+export pair! : (io.Stream, io.Stream)
+pair! =
+  end = pipe!
+  (io.Stream(end), io.Stream(end + 1))
+
+export single_keys! : bool -> ()
+single_keys!(on) = raw!(on)
+
+export turn_off! : ()
+turn_off! = poweroff!

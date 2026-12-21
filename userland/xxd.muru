@@ -1,0 +1,37 @@
+# xxd [FILE...]: the bytes of files, in hexadecimal and as text
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+
+main!(names) =
+  (status, _) =
+    tool.files!("xxd", names, (), (stream, _, _) =>
+      match tool.pieces!(stream, (0, ""), ((at, left), piece) => rows!(left ++ piece, at, ""))
+        Error(why) -> Error(why)
+        Ok((_, "")) -> Ok(())
+        Ok((at, left)) -> Ok(io.print!(row(at, left))))
+  status
+
+# Prints the full rows of 16, and gives what is left
+rows! : (bytes, i32, bytes) -> (i32, bytes)
+rows!(text, at, out) =
+  if len(text) < 16 then
+    io.print!(out)
+    (at, text)
+  else
+    rows!(slice(text, 16, len(text)), at + 16, out ++ row(at, slice(text, 0, 16)))
+
+row : (i32, bytes) -> bytes
+row(at, part) =
+  text = bytes.map(part, b => if b >= 0x20 and b < 0x7f then b else '.')
+  hex(at, 8) ++ ": " ++ bytes.pad_right(pairs(part, ""), 39) ++ "  " ++ text ++ "\n"
+
+pairs : (bytes, bytes) -> bytes
+pairs("", out) = out
+pairs([a], out) = out ++ hex(a, 2)
+pairs([a, b, ..rest], out) = pairs(rest, out ++ hex(a, 2) ++ hex(b, 2) ++ (if rest == "" then "" else " "))
+
+hex : (i32, i32) -> bytes
+hex(_, 0) = ""
+hex(n, digits) = hex(n >>> 4, digits - 1) ++ slice("0123456789abcdef", n & 15, (n & 15) + 1)
