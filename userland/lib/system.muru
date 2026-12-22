@@ -79,6 +79,8 @@ host host_key! : bytes -> i32 from "muruos"
 # The columns of the terminal, times 65536, and its rows
 host size! : i32 from "muruos"
 host poweroff! : () from "muruos"
+# How many cores the processor has that run programs
+host core_count! : i32 from "muruos"
 # A stream that takes data. Reading it gives the SHA-256 checksum of that, in 64 hexadecimal digits.
 host checksum! : i32 from "muruos"
 # Whether somebody signed a text: the text, the 64 bytes of the signature, and the 32 bytes of their public key
@@ -500,9 +502,9 @@ copy_all!(from, to) =
         Ok(_) -> copy_all!(from, to)
         Error(why) -> Error(why)
 
-# The number of this program, which no other one has at the same time
-export own_number! : i32
-own_number! = id!
+# How many cores of the processor run programs
+export cores! : i32
+cores! = core_count!
 
 # Whether the owner of a public key signed a text with Ed25519
 export signed! : (bytes, bytes, bytes) -> bool

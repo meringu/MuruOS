@@ -1,0 +1,15 @@
+# time COMMAND...: how long a command takes, in seconds. This goes to the output for errors.
+
+import "lib/run.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/process
+import std/time
+
+main!([]) = tool.usage!("time COMMAND...")
+main!(words) =
+  start = time.timer!
+  status = run.run!("time", words, process.environment!)
+  io.warn!(bytes.from_float(f64(time.timer! - start) / 1000000000, 3) ++ " s")
+  status

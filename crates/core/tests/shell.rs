@@ -586,7 +586,7 @@ fn a_page_at_a_time() {
 #[test]
 fn options_that_are_unknown() {
     let o = run(&["ls -z; ls --help; echo $?; wc -lx"]);
-    let usage = "usage: ls [-1ahl] [PATH...]\n";
+    let usage = "usage: ls [-1adhl] [PATH...]\n";
     assert_eq!(
         o,
         format!("there is no option -z\n{usage}{usage}2\nthere is no option -x\nusage: wc [-clw] [FILE...]\n")
@@ -890,6 +890,23 @@ fn programs_work() {
         ("[ a = a ] && echo 1; [ 2 -gt 10 ] || echo 2; test -d /bin && echo 3; [ ! -e /x ] && echo 4; [ 1", "1\n2\n3\n4\n[: missing ]\n"),
         ("echo b > f; cat f f | uniq -c; seq 2 | uniq -d", "      2 b\n"),
         ("echo a b c | wc; echo > e; wc -c e e", "      1       3       6\n      1 e\n      1 e\n      2 total\n"),
+        ("printf 'a b\\n\"c d\" e\\n' | xargs -n 2 printf '<%s>'; echo; seq 3 | xargs; printf '' | xargs", "<a><b><c d><e>\n1 2 3\n"),
+        ("printf 'a b\\nc\\n' | xargs -I % echo '[%] %'; echo x | xargs false; echo $?; echo x | xargs nothing 2> /dev/null; echo $?", "[a b] a b\n[c] c\n123\n127\n"),
+        ("mkdir d; touch 'd/a b' d/c; find d -type f -print0 | xargs -0 rm; ls d; seq 12000 | xargs | wc -l", "      3\n"),
+        ("timeout 0.05 sleep 9; echo $?; timeout 5 false; echo $?; timeout 0.05 yes | tail -n 0; time true 2>&1 | tr 0-9 n", "124\n1\nn.nnn s\n"),
+        ("env A=1 B=2 printenv B; env -x; echo $?", "2\nenv: -x: No such program\n127\n"),
+        // Programs run on one core of a 32-bit computer.
+        ("nproc", if cfg!(target_arch = "x86") { "1\n" } else { "3\n" }),
+        ("printf Kia | base64; printf 'Kia o' | base64; echo S2lh | base64 -d; echo; seq 99 > a; base64 a | head -1 | wc -c; base64 a | base64 -d | cmp - a && echo same", "S2lh\nS2lhIG8=\nKia\n     77\nsame\n"),
+        ("printf 'abc\\0\\377' | base64 | tee e; base64 -d e | xxd; echo abc | base64 -d; echo $?", "YWJjAP8=\n00000000: 6162 6300 ff                             abc..\nbase64: standard input: This isn't base64, or its end is missing\n1\n"),
+        ("seq 3 > a; printf 'x\\ny\\n' > b; paste a b; paste -d , a b; paste -s a; paste -sd+ a", "1\tx\n2\ty\n3\t\n1,x\n2,y\n3,\n1\t2\t3\n1+2+3\n"),
+        ("printf 'a\\nb\\nd\\n' > a; printf 'b\\nc\\n' > b; comm a b; comm -12 a b; comm -3 a b; comm -13 a b", "a\n\t\tb\n\tc\nd\nb\na\n\tc\nd\nc\n"),
+        ("echo 'one two three' | fold -w 5; echo 'one two three' | fold -s -w 8; echo kōwhai | fold -w 3", "one t\nwo th\nree\none two \nthree\nkōw\nhai\n"),
+        ("seq 2500 | split; wc -l x*; seq 5 | split -l 2 - n; cat nac; seq 5 > a; split -b 4 a b; ls b*; cat baa bab bac | cmp - a; echo $?", "   1000 xaa\n   1000 xab\n    500 xac\n   2500 total\n5\nbaa\nbab\nbac\n0\n"),
+        ("f=$(mktemp); ls -l $f | cut -c1-10; d=$(mktemp -d q.XXXX); ls -d q.*| wc -l; mktemp ab; echo $?", "-rw-------\n      1\nmktemp: ab: The name has to end with at least three X\n1\n"),
+        ("mkdir -p p/q; ln -s p/q l; touch p/q/f; realpath l/f l/.. .; realpath nothing; ln -s o o; realpath o", "/home/p/q/f\n/home/p\n/home\nrealpath: nothing: No such file or directory\nrealpath: o: Too many links\n"),
+        ("printf 'a\\nb' > a; printf 'a\\nc' > b; cmp a b; echo $?; printf a | cmp - a; cmp -s a b; echo $?; cmp a nothing; echo $?", "a b differ: byte 3, line 2\n1\ncmp: - a: One ends after byte 1\n1\ncmp: nothing: No such file or directory\n2\n"),
+        ("seq 100 > a; seq 100 | shuf | sort -n | cmp - a; echo $?; seq 100 | shuf -n 5 | wc -l", "0\n      5\n"),
         (
             "echo -n abc > a; sha256sum a | tee s; sha256sum -c s; echo -n b >> a; sha256sum -c s; echo $?",
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a\na: OK\na: FAILED\n1\n",
@@ -899,9 +916,12 @@ fn programs_work() {
         ("ps | cut -c1-12,40- | head -1", "   ID PARENTSTATE    COMMAND\n"),
         ("clear", "\x1b[2J\x1b[H"),
     ];
-    for (line, want) in cases {
-        assert_eq!(run(&[line]), want, "{line}");
-    }
+    let wrong: Vec<String> = (cases.iter())
+        .map(|(line, want)| (line, want, run(&[line])))
+        .filter(|(_, want, got)| got != *want)
+        .map(|(line, want, got)| format!("{line}\n  gives {got:?}\n  and not {want:?}\n"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -909,7 +929,7 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 7_000 && all < 800_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 900_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 
@@ -1035,6 +1055,14 @@ The output can't be written: Disk quota exceeded
         "{end}"
     );
     assert_eq!(on(&["cat a /copy/a /home/.snapshots/second/b"]), "two\nchanged\nb\n");
+}
+
+#[test]
+fn a_scrub_in_steps() {
+    let disk = [new_disk(64)];
+    let on = |line: &str| machine(&["root", "/bin/mush", "-c", line], "", false, &[], &disk).0;
+    let o = on("head -c 12000000 /dev/random > big; fs scrub > out & sleep 0.005; fs scrub; echo x > small; rm big; wait; cut -d , -f 2- out");
+    assert!(o.ends_with(" 0 repaired, 0 damaged\n") && o.contains("fs: scrub: Another scrub is running\n"), "{o}");
 }
 
 #[test]

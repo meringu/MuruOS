@@ -1,7 +1,9 @@
 # Whole folders
 
+import std/bytes
 import std/file
 import std/list
+import std/process
 
 # What is in a folder, by name
 export sorted! : bytes -> Result([(bytes, file.Kind)])
@@ -62,3 +64,21 @@ remove_all!(folder, [(name, kind), ..rest]) =
 # Where a file goes: into `to` if that is a folder
 export destination! : (bytes, bytes) -> bytes
 destination!(from, to) = if file.is_folder!(to) then file.inside(to, file.name(from)) else to
+
+# The path from `/` on, without `.` and `..`
+export absolute! : bytes -> bytes
+absolute!(path) =
+  whole = if bytes.starts_with(path, "/") then path else here! ++ "/" ++ path
+  "/" ++ bytes.join(list.fold(bytes.split(whole, '/'), [], step), "/")
+
+# The current folder
+export here! : bytes
+here! =
+  match process.env!("PWD")
+    Some(folder) -> folder
+    None -> "/"
+
+step : ([bytes], bytes) -> [bytes]
+step(parts, "" | ".") = parts
+step(parts, "..") = slice(parts, 0, max(0, len(parts) - 1))
+step(parts, part) = parts ++ [part]

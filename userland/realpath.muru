@@ -1,0 +1,33 @@
+# realpath PATH...: the whole path of a file, without links, `.` and `..`
+
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/bytes
+import std/file
+import std/io
+
+main!([]) = tool.usage!("realpath PATH...")
+main!(paths) = each!(paths, 0)
+
+each! : ([bytes], i32) -> i32
+each!([], status) = status
+each!([path, ..rest], status) =
+  whole = if bytes.starts_with(path, "/") then path else tree.here! ++ "/" ++ path
+  match follow!("/", bytes.split(whole, '/'), 40)
+    Ok(real) ->
+      io.print!(real ++ "\n")
+      each!(rest, status)
+    Error(why) -> each!(rest, tool.fail!("realpath", path, why))
+
+# Goes on from a real path, part by part. `links` is how many links may still come.
+follow! : (bytes, [bytes], i32) -> Result(bytes)
+follow!(here, [], _) = if file.exists!(here) then Ok(here) else Error("No such file or directory")
+follow!(here, [part, ..rest], links) =
+  if part == "" or part == "." then follow!(here, rest, links)
+  else if part == ".." then follow!(file.folder(here), rest, links)
+  else
+    path = file.inside(here, part)
+    match file.read_link!(path)
+      Error(_) -> follow!(path, rest, links)
+      Ok(_) if links == 0 -> Error("Too many links")
+      Ok(target) -> follow!(if bytes.starts_with(target, "/") then "/" else here, bytes.split(target, '/') ++ rest, links - 1)

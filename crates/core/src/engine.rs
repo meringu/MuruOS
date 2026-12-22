@@ -13,6 +13,11 @@ pub trait Engine {
         number: &dyn Fn(&str, &str) -> usize,
         most_memory: usize,
     ) -> Result<Box<dyn Instance>, String>;
+
+    /// How many cores run programs
+    fn cores(&self) -> usize {
+        1
+    }
 }
 
 /// One program that runs

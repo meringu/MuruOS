@@ -148,6 +148,10 @@ impl Drop for Running {
 }
 
 impl Engine for Native {
+    fn cores(&self) -> usize {
+        1 + self.cores.map_or(0, Cores::count)
+    }
+
     fn load(
         &self,
         wasm: &[u8],

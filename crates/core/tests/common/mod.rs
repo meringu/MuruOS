@@ -79,6 +79,9 @@ static UNUSED: Mutex<Vec<&'static Cores>> = Mutex::new(Vec::new());
 struct Borrowed(Native, &'static Cores);
 
 impl Engine for Borrowed {
+    fn cores(&self) -> usize {
+        self.0.cores()
+    }
     fn load(
         &self,
         wasm: &[u8],

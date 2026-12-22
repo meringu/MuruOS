@@ -118,6 +118,7 @@ impl Kernel {
         let mut sys = System::new(fs, host);
         sys.open_net();
         let engine = sys.host.engine();
+        sys.cores = engine.cores();
         Kernel { sys, engine, calls: Calls::new(), programs: Vec::new(), next_id: 1, answer: None }
     }
 

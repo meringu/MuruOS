@@ -141,7 +141,7 @@ or_empty(Error(_)) = ""
 # A small file from a server
 read! : (bytes, i64) -> Result(bytes)
 read!(address, most) =
-  name = "/tmp/pkg-" ++ bytes.from_int(i64(system.own_number!))
+  name = "/tmp/pkg-" ++ bytes.from_int(i64(system.own_id!))
   result = match download.get!(address, most, () => file.create!(name))
     Ok(_) -> file.read!(name)
     Error(why) -> Error(why)

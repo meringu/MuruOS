@@ -1,8 +1,8 @@
 # printf FORMAT [ARG...]: prints arguments in the places that the format has for them
 #
 # %s is a text, %d a number, %x one in hexadecimal digits and %% a %. %5d is at least 5 wide, %-5s has the spaces after it,
-# and %05d zeros before it. \n, \t and \\ are an end of line, a tab and a backslash. The format starts again if there are
-# more arguments.
+# and %05d zeros before it. \n, \t, \r, \e and \\ are an end of line, a tab, the start of the line, ESC and a backslash, and
+# \101 is the byte with this octal number. The format starts again if there are more arguments.
 
 import "lib/tool.muru"
 import std/bytes
@@ -22,7 +22,12 @@ once : (bytes, [bytes], bytes) -> (bytes, [bytes])
 once("", args, out) = (out, args)
 once("\\n" ++ rest, args, out) = once(rest, args, out ++ "\n")
 once("\\t" ++ rest, args, out) = once(rest, args, out ++ "\t")
+once("\\r" ++ rest, args, out) = once(rest, args, out ++ "\r")
+once("\\e" ++ rest, args, out) = once(rest, args, out ++ "\x1b")
 once("\\\\" ++ rest, args, out) = once(rest, args, out ++ "\\")
+once(['\\', d, ..rest], args, out) if d >= '0' and d <= '7' =
+  (n, left) = octal(rest, d - '0', 2)
+  once(left, args, out ++ byte(n & 255))
 once("%%" ++ rest, args, out) = once(rest, args, out ++ "%")
 once("%" ++ rest, args, out) =
   left = slice(rest, 0, 1) == "-"
@@ -47,6 +52,11 @@ once("%" ++ rest, args, out) =
         else bytes.repeat(if zeros then "0" else " ", padding) ++ text
       once(slice(rest, end + 1, len(rest)), slice(args, 1, len(args)), out ++ wide)
 once([b, ..rest], args, out) = once(rest, args, out ++ byte(b))
+
+# A number with at most so many more digits, and what follows it
+octal : (bytes, i32, i32) -> (i32, bytes)
+octal([d, ..rest], n, more) if more > 0 and d >= '0' and d <= '7' = octal(rest, n * 8 + d - '0', more - 1)
+octal(rest, n, _) = (n, rest)
 
 digits : (bytes, i32) -> i32
 digits(text, at) = if at < len(text) and bytes.is_digit(text[at]) then digits(text, at + 1) else at

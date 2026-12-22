@@ -1,0 +1,7 @@
+# nproc: how many cores of the processor run programs
+
+import "lib/system.muru"
+import std/bytes
+import std/io
+
+main! = io.print!(bytes.from_int(i64(system.cores!)) ++ "\n")

@@ -1,0 +1,13 @@
+# shuf [-n COUNT] [FILE...]: the lines in random order, or only so many of them
+
+import "lib/tool.muru"
+import std/list
+import std/random
+
+main!(args) =
+  (count, names) = tool.count_option(args, 2147483647)
+  (status, lines) = tool.all_lines!("shuf", names)
+  # Each line gets a random number, and they are sorted by it.
+  pairs = list.sort(list.map!(lines, line => (random.below!(2147483647), line)), ((a, _), (b, _)) => a < b)
+  tool.print_lines!(list.map(slice(pairs, 0, max(0, min(count, len(pairs)))), ((_, line)) => line))
+  status

@@ -1,0 +1,32 @@
+# comm [-123] FILE FILE: compares two sorted files. The first column has the lines that only the first file has, the second
+# those that only the second has, and the third those in both. -1, -2 and -3 leave a column out.
+
+import "lib/tool.muru"
+
+usage = "comm [-123] FILE FILE"
+
+main!(args) =
+  match tool.options!(args, "123", usage)
+    (letters, [first, second]) ->
+      (failed, a) = tool.all_lines!("comm", [first])
+      (also, b) = tool.all_lines!("comm", [second])
+      # Where each column starts, or nothing if it is left out
+      one = if tool.has(letters, '1') then None else Some("")
+      two = if tool.has(letters, '2') then None else Some(if one == None then "" else "\t")
+      three =
+        if tool.has(letters, '3') then None
+        else Some((if one == None then "" else "\t") ++ (if two == None then "" else "\t"))
+      if failed == 0 and also == 0 then tool.print_lines!(merged(a, 0, b, 0, (one, two, three), [])) else ()
+      max(failed, also)
+    _ -> tool.usage!(usage)
+
+merged : ([bytes], i32, [bytes], i32, (Option(bytes), Option(bytes), Option(bytes)), [bytes]) -> [bytes]
+merged(a, i, b, j, (one, two, three), out) =
+  if i == len(a) and j == len(b) then out
+  else if j == len(b) or i < len(a) and a[i] < b[j] then merged(a, i + 1, b, j, (one, two, three), added(out, one, a[i]))
+  else if i == len(a) or b[j] < a[i] then merged(a, i, b, j + 1, (one, two, three), added(out, two, b[j]))
+  else merged(a, i + 1, b, j + 1, (one, two, three), added(out, three, a[i]))
+
+added : ([bytes], Option(bytes), bytes) -> [bytes]
+added(out, None, _) = out
+added(out, Some(start), line) = out ++ [start ++ line]

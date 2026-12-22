@@ -1,0 +1,28 @@
+# fold [-s] [-w WIDTH] [FILE...]: breaks lines that are longer than 80 letters, or another width. -s breaks them at spaces.
+
+import "lib/tool.muru"
+import std/bytes
+
+main!(args) = options!(args, false, 80, [])
+
+options! : ([bytes], bool, i32, [bytes]) -> i32
+options!(["-s", ..rest], _, width, names) = options!(rest, true, width, names)
+options!(["-w", n, ..rest], spaces, _, names) if tool.whole(n, 0) > 0 = options!(rest, spaces, tool.whole(n, 0), names)
+options!([name, ..rest], spaces, width, names) =
+  if len(name) > 1 and name[0] == '-' then tool.usage!("fold [-s] [-w WIDTH] [FILE...]")
+  else options!(rest, spaces, width, names ++ [name])
+options!([], spaces, width, names) =
+  (status, _) = tool.lines!("fold", names, (), (_, line) => ((), broken(bytes.characters(line), spaces, width, "")))
+  status
+
+broken : ([bytes], bool, i32, bytes) -> bytes
+broken(letters, spaces, width, out) =
+  if len(letters) <= width then
+    out ++ bytes.join(letters, "") ++ "\n"
+  else
+    space = if spaces then last_space(letters, width - 1) else -1
+    end = if space < 0 then width else space + 1
+    broken(slice(letters, end, len(letters)), spaces, width, out ++ bytes.join(slice(letters, 0, end), "") ++ "\n")
+
+last_space : ([bytes], i32) -> i32
+last_space(letters, at) = if at < 0 or letters[at] == " " then at else last_space(letters, at - 1)

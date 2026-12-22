@@ -6,30 +6,31 @@ import "lib/tree.muru"
 import std/file
 import std/io
 
-main!(args) = options!(args, [], "*", "")
+main!(args) = options!(args, [], "*", "", "\n")
 
-options! : ([bytes], [bytes], bytes, bytes) -> i32
-options!([], paths, name, kind) = each!(if paths == [] then ["."] else paths, name, kind, 0)
-options!(["-name", name, ..rest], paths, _, kind) = options!(rest, paths, name, kind)
-options!(["-type", kind, ..rest], paths, name, _) if kind == "f" or kind == "d" or kind == "l" = options!(rest, paths, name, kind)
-options!(["-" ++ _, ..], _, _, _) = tool.usage!("find [PATH...] [-name PATTERN] [-type f|d|l]")
-options!([path, ..rest], paths, name, kind) = options!(rest, paths ++ [path], name, kind)
+options! : ([bytes], [bytes], bytes, bytes, bytes) -> i32
+options!([], paths, name, kind, end) = each!(if paths == [] then ["."] else paths, name, kind, end, 0)
+options!(["-name", name, ..rest], paths, _, kind, end) = options!(rest, paths, name, kind, end)
+options!(["-type", kind, ..rest], paths, name, _, end) if kind == "f" or kind == "d" or kind == "l" = options!(rest, paths, name, kind, end)
+options!(["-print0", ..rest], paths, name, kind, _) = options!(rest, paths, name, kind, "\0")
+options!(["-" ++ _, ..], _, _, _, _) = tool.usage!("find [PATH...] [-name PATTERN] [-type f|d|l] [-print0]")
+options!([path, ..rest], paths, name, kind, end) = options!(rest, paths ++ [path], name, kind, end)
 
-each!([], _, _, status) = status
-each!([path, ..rest], name, wanted, status) =
+each!([], _, _, _, status) = status
+each!([path, ..rest], name, wanted, end, status) =
   match file.stat!(path)
     Ok((kind, _)) ->
-      show!(path, kind, name, wanted)
-      if kind == file.Folder then tree.walk!(path, (), (_, inner, k) => show!(inner, k, name, wanted)) else ()
-      each!(rest, name, wanted, status)
-    Error(why) -> each!(rest, name, wanted, tool.fail!("find", path, why))
+      show!(path, kind, name, wanted, end)
+      if kind == file.Folder then tree.walk!(path, (), (_, inner, k) => show!(inner, k, name, wanted, end)) else ()
+      each!(rest, name, wanted, end, status)
+    Error(why) -> each!(rest, name, wanted, end, tool.fail!("find", path, why))
 
-show! : (bytes, file.Kind, bytes, bytes) -> ()
-show!(path, kind, name, wanted) =
+show! : (bytes, file.Kind, bytes, bytes, bytes) -> ()
+show!(path, kind, name, wanted, end) =
   right =
     match kind
       _ if wanted == "" -> true
       file.Folder -> wanted == "d"
       file.Link -> wanted == "l"
       _ -> wanted == "f"
-  if right and pattern.name_fits(name, file.name(path)) then io.print!(path ++ "\n") else ()
+  if right and pattern.name_fits(name, file.name(path)) then io.print!(path ++ end) else ()

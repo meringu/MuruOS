@@ -1,0 +1,33 @@
+# timeout SECONDS COMMAND...: ends a command that takes longer. The status is 124 then, and otherwise that of the command.
+
+import "lib/run.muru"
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/process
+import std/time
+
+main!([seconds, name, ..args]) =
+  match bytes.to_float(seconds)
+    Some(n) if n >= 0 ->
+      match run.start!([name] ++ args, process.environment!)
+        Error(why) ->
+          _ = tool.fail!("timeout", name, why)
+          127
+        Ok(id) -> wait!(id, time.timer! + i64(n * 1000000000), false)
+    _ -> tool.usage!("timeout SECONDS COMMAND...")
+main!(_) = tool.usage!("timeout SECONDS COMMAND...")
+
+# It is asked to end, and a second later it has to.
+wait! : (i32, i64, bool) -> i32
+wait!(id, until, was_asked) =
+  match system.look!(id)
+    system.Ended(status) -> if was_asked then 124 else status
+    _ ->
+      if time.timer! >= until then
+        _ = system.send!(id, if was_asked then 9 else 15)
+        time.sleep!(5000000)
+        wait!(id, until + 1000000000, true)
+      else
+        time.sleep!(max(1000000, min(20000000, until - time.timer!)))
+        wait!(id, until, was_asked)

@@ -1,0 +1,27 @@
+# paste [-s] [-d CHAR] [FILE...]: puts the lines of files next to each other, with a tab between them. With -s, all lines of
+# a file become one.
+
+import "lib/tool.muru"
+import std/bytes
+import std/list
+
+main!(args) = options!(args, false, "\t", [])
+
+options! : ([bytes], bool, bytes, [bytes]) -> i32
+options!(["-s", ..rest], _, between, names) = options!(rest, true, between, names)
+options!(["-s" ++ more, ..rest], _, between, names) if more != "" = options!(["-" ++ more] ++ rest, true, between, names)
+options!(["-d", between, ..rest], single, _, names) = options!(rest, single, between, names)
+options!(["-d" ++ between, ..rest], single, _, names) = options!(rest, single, between, names)
+options!([name, ..rest], single, between, names) =
+  if len(name) > 1 and name[0] == '-' then tool.usage!("paste [-s] [-d CHAR] [FILE...]")
+  else options!(rest, single, between, names ++ [name])
+options!([], single, between, names) =
+  files = list.map!(if names == [] then ["-"] else names, name => tool.all_lines!("paste", [name]))
+  all = list.map(files, ((_, lines)) => lines)
+  tool.print_lines!(if single then list.map(all, lines => bytes.join(lines, between)) else rows(all, 0, between, []))
+  list.fold(files, 0, (worst, (status, _)) => max(worst, status))
+
+rows : ([[bytes]], i32, bytes, [bytes]) -> [bytes]
+rows(all, n, between, out) =
+  if list.all(all, lines => n >= len(lines)) then out
+  else rows(all, n + 1, between, out ++ [bytes.join(list.map(all, lines => if n < len(lines) then lines[n] else ""), between)])

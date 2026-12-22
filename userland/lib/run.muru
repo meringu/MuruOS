@@ -1,0 +1,43 @@
+# Starting other programs by their name
+
+import "system.muru"
+import "tree.muru"
+import std/bytes
+import std/file
+import std/io
+import std/process
+
+# Where a program is: at its path, or in one of the folders in `$PATH`
+export find! : bytes -> Option(bytes)
+find!(name) =
+  if bytes.contains(name, "/") then
+    if is_file!(name) then Some(tree.absolute!(name)) else None
+  else
+    match process.env!("PATH")
+      Some(folders) -> first!(bytes.split(folders, ':'), name)
+      None -> first!(["/bin"], name)
+
+first! : ([bytes], bytes) -> Option(bytes)
+first!([], _) = None
+first!([folder, ..rest], name) =
+  path = file.inside(folder, name)
+  if name != "" and is_file!(path) then Some(path) else first!(rest, name)
+
+is_file! : bytes -> bool
+is_file!(path) = file.exists!(path) and not file.is_folder!(path)
+
+# Starts a program with a list of its name and its arguments. It has the input and the outputs of this one.
+export start! : ([bytes], [bytes]) -> Result(i32)
+start!(words, environment) =
+  match find!(words[0])
+    None -> Error("No such program")
+    Some(path) -> system.start!(path, words, environment, (io.stdin, io.stdout, io.stderr))
+
+# Starts one and waits for its end. If it can't be started, the status is 127.
+export run! : (bytes, [bytes], [bytes]) -> i32
+run!(tool, words, environment) =
+  match start!(words, environment)
+    Ok(id) -> system.finish!(id)
+    Error(why) ->
+      io.warn!(tool ++ ": " ++ words[0] ++ ": " ++ why)
+      127

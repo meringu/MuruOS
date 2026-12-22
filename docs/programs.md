@@ -102,6 +102,7 @@ done
 | `lib/tree.muru` | paths, and going through folders |
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
 | `lib/copy.muru`, `lib/dates.muru` | copying files with their times, and writing dates |
+| `lib/run.muru` | starting a program by its name, as `xargs` and `timeout` do |
 | `lib/system.muru` | starting programs, pipes, connections to other computers, single keys, power off |
 | `lib/download.muru` | getting files from web servers |
 | `lib/http.muru` | the headers and contents of HTTP messages, and the types of files |
@@ -201,6 +202,7 @@ is the main program to use them.
 | `network() -> i32` | gives a descriptor to read the addresses, ports and connections of this computer from |
 | `raw(on)` | keys come one at a time as they are pressed, without being shown |
 | `ask_storage(arguments) -> i32` | a command for the file system, as `/bin/fs` has them, with a zero byte after every argument. Gives a descriptor to read the answer from or, for `receive`, to write the stream to, which `fd_sync` ends |
+| `core_count() -> i32` | how many cores of the processor run programs |
 | `checksum() -> i32` | gives a descriptor that takes data. Reading it gives the SHA-256 checksum of that in hexadecimal digits |
 | `is_signed(text, signature, key) -> i32` | 1 if the owner of an Ed25519 key signed the text, otherwise 0. The signature has 64 bytes, and the public key 32 |
 | `poweroff()` | turns the computer off |

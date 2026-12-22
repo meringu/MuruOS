@@ -20,8 +20,8 @@ two
 
 - **Shell:** `mush` has pipes, redirects, variables, `$(...)`, `*` and `?`, `;`, `&&` and `||`, `if`, `case`,
   `for` and `while`, functions, arithmetic, jobs in the background, scripts, history, and completion with tab.
-- **Programs:** `cat cp cut date diff du find grep head less ls mkdir mv printf ps rm sed sort tail tee test tr uniq wc
-  xxd` and more, one small `.wasm` file each.
+- **Programs:** `cat cp cut date diff du find grep head less ls mkdir mv printf ps rm sed sort split tail tee test timeout
+  tr uniq wc xargs xxd` and more, one small `.wasm` file each.
 - **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
   the others are in `/usr/src`.
 - **Network:** IPv4 and IPv6, TCP and UDP. `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`.

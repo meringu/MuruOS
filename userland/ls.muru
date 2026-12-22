@@ -1,6 +1,7 @@
-# ls [-1ahl] [PATH...]: what is in a folder
+# ls [-1adhl] [PATH...]: what is in a folder
 #
 # -a names that start with a dot too   -l with modes, owners, sizes and times   -h sizes such as 1.5K   -1 one name on each line
+# -d folders themselves, not what is in them
 
 import "lib/tool.muru"
 import "lib/tree.muru"
@@ -14,10 +15,10 @@ import std/list
 import std/process
 
 usage : bytes
-usage = "ls [-1ahl] [PATH...]"
+usage = "ls [-1adhl] [PATH...]"
 
 main!(args) =
-  (letters, paths) = tool.options!(args, "1ahl", usage)
+  (letters, paths) = tool.options!(args, "1adhl", usage)
   single = tool.has(letters, '1') or not io.is_terminal!(io.stdout)
   width =
     match process.env!("COLUMNS")
@@ -28,7 +29,7 @@ main!(args) =
 each! : ([bytes], bytes, i32, bool, bool, i32) -> i32
 each!([], _, _, _, _, status) = status
 each!([path, ..rest], letters, width, many, first, status) =
-  match entries!(path, tool.has(letters, 'a'))
+  match entries!(path, letters)
     Error(why) -> each!(rest, letters, width, many, first, tool.fail!("ls", path, why))
     Ok((folder, entries)) ->
       title = if many and folder then (if first then "" else "\n") ++ path ++ ":\n" else ""
@@ -46,14 +47,14 @@ each!([path, ..rest], letters, width, many, first, status) =
       each!(rest, letters, width, many, false, status)
 
 # Whether it is a folder, and what to show for it
-entries! : (bytes, bool) -> Result((bool, [(bytes, file.Kind)]))
-entries!(path, hidden) =
+entries! : (bytes, bytes) -> Result((bool, [(bytes, file.Kind)]))
+entries!(path, letters) =
   match file.stat!(path)
     Error(why) -> Error(why)
-    Ok((file.Folder, _)) ->
+    Ok((file.Folder, _)) if not tool.has(letters, 'd') ->
       match tree.sorted!(path)
         Error(why) -> Error(why)
-        Ok(all) -> Ok((true, if hidden then all else list.filter(all, ((name, _)) => name[0] != '.')))
+        Ok(all) -> Ok((true, if tool.has(letters, 'a') then all else list.filter(all, ((name, _)) => name[0] != '.')))
     Ok((kind, _)) -> Ok((false, [(path, kind)]))
 
 long! : (bytes, bytes, file.Kind, bytes, [users.User]) -> bytes

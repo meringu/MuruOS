@@ -1,0 +1,65 @@
+# base64 [-d] [FILE]: writes any data in 64 letters that text can have, 76 in a line. -d turns that back into the data.
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+
+letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+main!(args) =
+  (options, names) = tool.options!(args, "d", "base64 [-d] [FILE]")
+  back = tool.has(options, 'd')
+  if len(names) > 1 then
+    tool.usage!("base64 [-d] [FILE]")
+  else
+    # What is left from one piece goes in front of the next one.
+    (status, left) = tool.files!("base64", names, "", (stream, _, before) =>
+      tool.pieces!(stream, before, (rest, piece) =>
+        text = rest ++ (if back then without_ends(piece, 0, "") else piece)
+        size = len(text) - len(text) % (if back then 4 else 57)
+        io.print!(if back then decoded(slice(text, 0, size), 0, "") else lines(slice(text, 0, size), 0, ""))
+        slice(text, size, len(text))))
+    if back and left != "" then
+      tool.fail!("base64", if names == [] then "standard input" else names[0], "This isn't base64, or its end is missing")
+    else
+      io.print!(if back then "" else lines(left, 0, ""))
+      status
+
+lines : (bytes, i32, bytes) -> bytes
+lines(data, at, out) =
+  if at >= len(data) then out
+  else lines(data, at + 57, encoded(slice(data, at, min(at + 57, len(data))), 0, out) ++ "\n")
+
+encoded : (bytes, i32, bytes) -> bytes
+encoded(data, at, out) =
+  n = len(data) - at
+  if n <= 0 then
+    out
+  else
+    bits = data[at] << 16 | (if n > 1 then data[at + 1] << 8 else 0) | (if n > 2 then data[at + 2] else 0)
+    more = letter(bits >> 18) ++ letter(bits >> 12) ++ (if n > 1 then letter(bits >> 6) else "=")
+    encoded(data, at + 3, out ++ more ++ (if n > 2 then letter(bits) else "="))
+
+letter : i32 -> bytes
+letter(n) = byte(letters[n & 63])
+
+without_ends : (bytes, i32, bytes) -> bytes
+without_ends(text, at, out) =
+  if at == len(text) then out
+  else without_ends(text, at + 1, if bytes.is_space(text[at]) then out else out ++ byte(text[at]))
+
+# Other letters count as `A`.
+decoded : (bytes, i32, bytes) -> bytes
+decoded(text, at, out) =
+  if at >= len(text) then
+    out
+  else
+    bits = value(text[at]) << 18 | value(text[at + 1]) << 12 | value(text[at + 2]) << 6 | value(text[at + 3])
+    three = byte(bits >> 16 & 255) ++ byte(bits >> 8 & 255) ++ byte(bits & 255)
+    decoded(text, at + 4, out ++ slice(three, 0, if text[at + 2] == '=' then 1 else if text[at + 3] == '=' then 2 else 3))
+
+value : i32 -> i32
+value(c) =
+  match bytes.find(letters, c)
+    Some(n) -> n
+    None -> 0

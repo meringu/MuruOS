@@ -1,0 +1,42 @@
+# mktemp [-d] [NAME]: makes an empty file with a new name in /tmp and prints it, or a folder with -d. In NAME, the X at the
+# end become random letters: `mktemp log.XXXXXX`.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+import std/random
+
+usage = "mktemp [-d] [NAME]"
+
+main!(args) =
+  match tool.options!(args, "d", usage)
+    (letters, []) -> make!("/tmp/tmp.XXXXXXXX", tool.has(letters, 'd'), 20)
+    (letters, [name]) if bytes.ends_with(name, "XXX") -> make!(name, tool.has(letters, 'd'), 20)
+    (_, [name]) -> tool.fail!("mktemp", name, "The name has to end with at least three X")
+    _ -> tool.usage!(usage)
+
+make! : (bytes, bool, i32) -> i32
+make!(pattern, is_folder, tries) =
+  name = filled!(pattern, len(pattern))
+  if file.exists!(name) and tries > 0 then
+    make!(pattern, is_folder, tries - 1)
+  else
+    result = if is_folder then file.make_folder!(name) else file.write!(name, "")
+    match result
+      # Nobody else can read it.
+      Ok(_) ->
+        _ = system.change_mode!(name, if is_folder then 448 else 384)
+        io.print!(name ++ "\n")
+      _ -> ()
+    tool.check!(result, "mktemp", name)
+
+filled! : (bytes, i32) -> bytes
+filled!(name, end) =
+  if end > 0 and name[end - 1] == 'X' then
+    letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    c = byte(letters[random.below!(36)])
+    filled!(slice(name, 0, end - 1) ++ c ++ slice(name, end, len(name)), end - 1)
+  else
+    name

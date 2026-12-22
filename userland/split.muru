@@ -1,0 +1,49 @@
+# split [-l LINES | -b SIZE] [FILE [START]]: cuts a file into several, of 1000 lines, or another number of lines or bytes.
+# Their names are START and two letters: `xaa`, `xab` and so on. A size can end with K or M.
+
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+
+usage = "split [-l LINES | -b SIZE] [FILE [START]]"
+
+main!(["-l", n, ..rest]) if tool.whole(n, 0) > 0 = files!(rest, tool.whole(n, 0), 0)
+main!(["-b", n, ..rest]) if size(n) > 0 = files!(rest, 0, size(n))
+main!(rest) = files!(rest, 1000, 0)
+
+size : bytes -> i32
+size(text) =
+  n = len(text)
+  if bytes.ends_with(text, "K") then tool.whole(slice(text, 0, n - 1), 0) * 1024
+  else if bytes.ends_with(text, "M") then tool.whole(slice(text, 0, n - 1), 0) * 1048576
+  else tool.whole(text, 0)
+
+files! : ([bytes], i32, i32) -> i32
+files!([], lines, most) = files!(["-", "x"], lines, most)
+files!([name], lines, most) = files!([name, "x"], lines, most)
+files!([name, start], lines, most) if name == "-" or name[0] != '-' =
+  (status, (rest, n, problem)) = tool.files!("split", [name], ("", 0, 0), (stream, _, state) =>
+    tool.pieces!(stream, state, ((before, n, problem), piece) => cut!(before ++ piece, n, problem, start, lines, most)))
+  last = if rest == "" or problem != 0 then problem else save!(rest, n, start)
+  max(status, last)
+files!(_, _, _) = tool.usage!(usage)
+
+# Writes as many whole files as there are. Gives what is left, and the number of the next file.
+cut! : (bytes, i32, i32, bytes, i32, i32) -> (bytes, i32, i32)
+cut!(text, n, problem, start, lines, most) =
+  end = if most > 0 then most else after(text, 0, lines)
+  if problem != 0 then ("", n, problem)
+  else if end > len(text) then (text, n, 0)
+  else cut!(slice(text, end, len(text)), n + 1, save!(slice(text, 0, end), n, start), start, lines, most)
+
+# Where so many lines end, or more than there is
+after : (bytes, i32, i32) -> i32
+after(text, at, 0) = at
+after(text, at, lines) =
+  if at >= len(text) then len(text) + 1 else after(text, at + 1, if text[at] == '\n' then lines - 1 else lines)
+
+save! : (bytes, i32, bytes) -> i32
+save!(text, n, start) =
+  name = start ++ byte('a' + n / 26) ++ byte('a' + n % 26)
+  if n >= 676 then tool.fail!("split", name, "There can't be more than 676 files") else tool.check!(file.write!(name, text), "split", name)

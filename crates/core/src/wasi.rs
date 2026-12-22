@@ -146,6 +146,8 @@ pub struct System {
     next_remote: u32,
     /// When the next password of one of them can be compared
     next_password: u64,
+    /// How many cores run programs
+    pub cores: usize,
     /// The disk failed, and the user knows.
     failed: bool,
 }
@@ -161,6 +163,7 @@ impl System {
             remotes: Vec::new(),
             next_remote: 1,
             next_password: 0,
+            cores: 1,
             failed: false,
         }
     }
@@ -1583,6 +1586,7 @@ fn define(l: &mut Calls) {
             Some(p.answer_with(&format!("{}\n{}\n", key.line(), key.fingerprint())))
         }))
     });
+    l.add(MURUOS, "core_count", |c: C| -> i32 { c.data().sys.cores as i32 });
     l.add(MURUOS, "checksum", |mut c: C| -> i32 { c.data_mut().alloc_fd(Fd::Checksum(Rc::default())) });
     l.add(MURUOS, "is_signed", |mut c: C, data: i32, n: i32, signature: i32, ns: i32, key: i32, nk: i32| -> i32 {
         ret(with(&mut c, |m, _| Some(sign::is_signed(m.get(data, n)?, m.get(signature, ns)?, m.get(key, nk)?) as i32)))
