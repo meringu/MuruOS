@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod programs;
+mod screen;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -113,9 +114,17 @@ impl Serial {
     }
 }
 
-impl Write for Serial {
+/// Output to both the serial port and the screen
+fn console_write(data: &[u8]) {
+    Serial::write(data);
+    screen::write(data);
+}
+
+struct Out;
+
+impl Write for Out {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        Serial::write(text.as_bytes());
+        console_write(text.as_bytes());
         Ok(())
     }
 }
@@ -131,10 +140,13 @@ struct RiscvHost {
 
 impl Host for RiscvHost {
     fn console_write(&mut self, data: &[u8]) {
-        Serial::write(data);
+        console_write(data);
     }
     fn console_poll(&mut self) -> Option<u8> {
         Serial::read()
+    }
+    fn size(&self) -> (usize, usize) {
+        screen::size().unwrap_or((80, 25))
     }
     fn monotonic_ns(&mut self) -> u64 {
         time() * STEP
@@ -186,7 +198,10 @@ fn heap() -> usize {
 extern "C" fn main() -> ! {
     Serial::start();
     unsafe { ALLOCATOR.lock().init(heap() as *mut u8, END - heap()) };
-    let _ = writeln!(Serial, "MuruOS 0.3 on riscv64: {} MiB heap", (END - heap()) >> 20);
+    if programs::has_mode() {
+        screen::start();
+    }
+    let _ = writeln!(Out, "MuruOS 0.3 on riscv64: {} MiB heap", (END - heap()) >> 20);
     let date = unsafe {
         let low = read_volatile(DATE) as u64;
         low | (read_volatile(DATE.add(1)) as u64) << 32
@@ -197,13 +212,13 @@ extern "C" fn main() -> ! {
 
 #[unsafe(no_mangle)]
 extern "C" fn trapped(cause: usize, at: usize, value: usize) -> ! {
-    let _ = writeln!(Serial, "\nEXCEPTION mcause={cause:#x} mepc={at:#x} mtval={value:#x}");
+    let _ = writeln!(Out, "\nEXCEPTION mcause={cause:#x} mepc={at:#x} mtval={value:#x}");
     stop()
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    let _ = writeln!(Serial, "\nKERNEL PANIC: {info}");
+    let _ = writeln!(Out, "\nKERNEL PANIC: {info}");
     stop()
 }
 

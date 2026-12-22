@@ -52,6 +52,9 @@ devices at the same addresses. `cargo xtask run-riscv64` starts it.
   Writing 0x5555 to 0x100000 turns the machine off.
 - If bit 23 of `misa` is set, the processor has the WebAssembly mode of [Circuits](https://github.com/meringu/circuits),
   and programs run in it. Otherwise wasmi runs them, as in QEMU.
+- With that mode, the kernel also reads the size of the screen at 0x11000000. If it isn't 0, the console is shown there as well as
+  on the serial port. The kernel writes the address of the picture to 0x11000008, 4 bytes for each pixel with blue first. To
+  scroll, it writes the address of a row further down, in a buffer of four pictures.
 
 ## Tooling
 
