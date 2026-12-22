@@ -163,7 +163,9 @@ impl Files {
         let kept = pool.is_some();
         let pool = pool.unwrap_or_else(|| {
             let disk = Memory::new((memory / 2).max(16 << 20));
-            muru_fs::format(alloc::vec![Box::new(disk)], id, now, cache).expect("memory doesn't fail")
+            let mut pool = muru_fs::format(alloc::vec![Box::new(disk)], id, now, cache).expect("memory doesn't fail");
+            pool.dont_compress();
+            pool
         });
         let mut inner = Inner {
             pool,

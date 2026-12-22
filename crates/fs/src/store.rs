@@ -252,12 +252,14 @@ pub struct Store {
     pub written: u64,
     /// How many bad copies were replaced by good ones
     pub repaired: u64,
+    /// Whether to compress what is written
+    pub compress: bool,
 }
 
 impl Store {
     pub fn new(raw: Raw, space: Space, commit: u64, cache: usize) -> Store {
         let cache = Cache { blocks: BTreeMap::new(), uses: BTreeMap::new(), clock: 0, size: 0, room: cache };
-        Store { raw, space, cache, keys: BTreeMap::new(), commit, written: 0, repaired: 0 }
+        Store { raw, space, cache, keys: BTreeMap::new(), commit, written: 0, repaired: 0, compress: true }
     }
 
     pub fn read(&mut self, ptr: &Ptr) -> Result<Rc<[u8]>> {
@@ -358,8 +360,8 @@ impl Store {
 
     /// Writes a part of a file, or a node that isn't encrypted, to a free place.
     pub fn write(&mut self, data: &[u8], key: u32) -> Result<Ptr> {
-        let packed = if data.len() > UNIT { lz4_flex::block::compress(data) } else { Vec::new() };
-        let compressed = data.len() > UNIT && (packed.len() + 4).div_ceil(UNIT) < data.len().div_ceil(UNIT);
+        let packed = if data.len() > UNIT && self.compress { lz4_flex::block::compress(data) } else { Vec::new() };
+        let compressed = !packed.is_empty() && (packed.len() + 4).div_ceil(UNIT) < data.len().div_ceil(UNIT);
         let mut block = Vec::new();
         if compressed {
             block.u32(packed.len() as u32);

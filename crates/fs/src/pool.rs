@@ -294,6 +294,11 @@ impl Pool {
         self.catch_up(&had)
     }
 
+    /// Writes new blocks as they are from now on. In memory, compressing takes longer than it is worth.
+    pub fn dont_compress(&mut self) {
+        self.store.compress = false;
+    }
+
     /// For each disk, whether it can be used. One that couldn't be written has to be opened again.
     pub fn disks(&self) -> Vec<bool> {
         self.store.raw.behind.iter().map(|b| !b).collect()
