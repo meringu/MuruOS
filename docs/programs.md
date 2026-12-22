@@ -47,6 +47,7 @@ A program that starts with the line `#!/bin/muru` can be started by its name: `.
 - **Files, arguments, clocks and random numbers** come through WASI preview 1, which the standard library of Murulang uses.
   Programs in other languages work as well: put a `wasm32-wasip1` command in `rootfs/bin/`. A call that MuruOS lacks gives
   the error `ENOSYS`.
+- **What stays:** files in `/home`, if there is a disk; `docs/design.md`.
 - **The current folder** is `$PWD`. WASI has none, so a program adds it to relative paths itself, and Murulang's
   `std/file` does. The one folder that is open at the start is `/`.
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more

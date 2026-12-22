@@ -1,5 +1,6 @@
 //! WASI preview 1 on top of wasmi, backed by the in-memory [`Vfs`].
 
+use crate::disk::Home;
 use crate::host::{Host, NoHost};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
 use crate::tty::Tty;
@@ -73,11 +74,21 @@ pub struct System {
     pub tty: Tty,
     /// Ctrl-C was pressed, and hasn't ended anything yet.
     pub interrupting: bool,
+    home: Home,
 }
 
 impl System {
     pub fn new(fs: Vfs, host: Box<dyn Host>) -> Self {
-        System { fs, host, tty: Tty::default(), interrupting: false }
+        System { fs, host, tty: Tty::default(), interrupting: false, home: Home::default() }
+    }
+
+    /// Takes `/home` from the disk, if there is one.
+    pub fn open_home(&mut self) {
+        self.home.open(&mut self.fs, &mut *self.host);
+    }
+
+    pub fn save_home(&mut self, at_once: bool) {
+        self.home.save(&mut self.fs, &mut *self.host, at_once);
     }
 
     /// What a program has while another one runs.
@@ -615,9 +626,10 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         sys.interrupting |= sys.tty.set_single_keys(on != 0, &mut *sys.host);
     })?;
     l.func_wrap(MURUOS, "poweroff", |mut c: C| -> () {
-        let host = &mut c.data_mut().sys.host;
-        host.console_write(b"Powering off.\n");
-        host.shutdown()
+        let sys = &mut c.data_mut().sys;
+        sys.save_home(true);
+        sys.host.console_write(b"Powering off.\n");
+        sys.host.shutdown()
     })?;
     l.func_wrap(MURUOS, "wait", |c: C, id: i32| ask(c, Request::Wait { id }))?;
     l.func_wrap(

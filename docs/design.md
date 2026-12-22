@@ -9,7 +9,7 @@ another one or of the kernel.
 
 | Folder | |
 |---|---|
-| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), `/home` on a disk (`disk`), IDE disks (`ata`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
 | `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
@@ -20,7 +20,7 @@ another one or of the kernel.
 | `web` | the page of muruos.henare.dev |
 | `xtask` | `cargo xtask ...`: builds, images, QEMU, boot tests, the website |
 
-A kernel crate implements the trait `Host` (console, clock, random numbers, idling, power off), unpacks the files and calls
+A kernel crate implements the trait `Host` (console, clock, random numbers, a disk, idling, power off), unpacks the files and calls
 `Kernel::run_shell`. A new board is one more such crate.
 
 ## How programs run
@@ -48,10 +48,25 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, idli
 - **Memory.** On x86 the kernel uses the largest free region that the boot loader reports. On aarch64 it is always the
   256 MB after the kernel.
 
+## The disk
+
+All files are in memory. If there is a disk for MuruOS, the kernel fills `/home` from it when it starts. After a change in
+`/home`, it writes the whole folder as soon as all programs wait, every two seconds while one runs without a pause, and
+before it powers off. Everything outside `/home` is as in the image again after a restart.
+
+- **Which disk.** The first sector has to start with `MURUOS DISK` and a byte 1; `cargo xtask disk FILE` makes such an
+  image. The kernel doesn't write to any other disk.
+- **Format.** The rest of the disk is two halves, which are written in turns. Each has a number that goes up, a length, a
+  checksum, and then all files. At the start, the half with the higher number and a right checksum is read, so if the
+  power fails during a write, the copy before it is used. `/home` can take half of the disk.
+- **Drivers.** `ata` in `crates/core` for the IDE ports of PCs, which QEMU and v86 have, and `virtio` in the aarch64 kernel
+  for QEMU `virt`.
+- **The website** gives v86 a disk of 8 MB and stores it in the browser's IndexedDB after each write. A second tab gets an
+  empty disk that isn't stored.
+
 ## Missing
 
-1. **Disks.** All files are in memory and gone after power off. First virtio-blk with FAT32, then SD cards on the Pi, and
-   NVMe and AHCI on PCs.
+1. **More disks.** SD cards on the Pi, NVMe and AHCI on PCs. FAT32, to exchange files with other systems.
 2. **Network.** virtio-net with smoltcp first. The Pi 3 needs USB for it, the Pi 4 a driver of its own.
 3. **USB keyboards.** PCs read PS/2, which many BIOS machines also imitate for USB. A Pi has only the serial port.
 4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.

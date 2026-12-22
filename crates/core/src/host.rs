@@ -1,5 +1,7 @@
 //! What the architecture-specific kernel provides to the portable core.
 
+use crate::disk::Disk;
+
 /// Hardware services.
 pub trait Host {
     /// Write bytes to the console (screen and/or serial).
@@ -22,6 +24,10 @@ pub trait Host {
     }
     /// Fill with random bytes.
     fn random(&mut self, buf: &mut [u8]);
+    /// The disk that `/home` is kept on, if there is one.
+    fn disk(&mut self) -> Option<&mut dyn Disk> {
+        None
+    }
     /// Power off or halt. Never returns.
     fn shutdown(&mut self) -> !;
 }

@@ -1,4 +1,5 @@
-Welcome to MuruOS. Files are kept in memory, and are gone after power off.
+Welcome to MuruOS. Files in /home are kept on the disk. Without a disk,
+and in all other folders, changes are gone after a restart.
 
 Try:
   ls /bin | wc -l

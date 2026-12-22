@@ -60,8 +60,8 @@
   <h1>MuruOS</h1>
   <p>A small operating system. Its shell and programs are written in
     <a href="https://murulang.henare.dev">Murulang</a> and compiled to WebAssembly.</p>
-  <p>It runs in your browser, on an emulated PC. The commands you type and the files you make stay in the memory of this tab.
-    They aren't sent to a server, and they are gone when you close or reload the page.</p>
+  <p>It runs in your browser, on an emulated PC. Files in <code>/home</code> are stored in this browser, on this device, and are
+    there again when you come back. Your commands and files aren't sent to a server.</p>
   <div id="computer">
     <div id="screen"><div></div><canvas></canvas>
     <textarea id="keys" class="phone_keyboard" aria-label="Keyboard of MuruOS" aria-describedby="leave" autocapitalize="off"
@@ -82,6 +82,7 @@
   <div id="bar">
     <p id="status">Starting <progress aria-label="Starting MuruOS"></progress></p>
     <button id="restart" type="button" disabled>Restart</button>
+    <button id="erase" type="button" disabled>Delete my files</button>
   </div>
   <h2>Commands to try</h2>
   <ul id="try" role="list">
@@ -108,19 +109,59 @@
 <script src="libv86.js"></script>
 <script>
   const find = (id) => document.getElementById(id);
-  const status = find("status"), keys = find("keys"), restart = find("restart");
+  const status = find("status"), keys = find("keys"), restart = find("restart"), erase = find("erase");
   const commands = document.querySelectorAll("#try button"), more = document.querySelectorAll("#more button");
 
   function say(text) {
     status.textContent = text;
   }
 
-  try {
+  // The hard disk of the PC, which holds /home. MuruOS writes only to a disk that starts with the mark.
+  const MARK = "MURUOS DISK\x01", SIZE = 8 * 1024 * 1024;
+  const settled = (request) => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+
+  function clear(disk) {
+    const bytes = new Uint8Array(disk);
+    bytes.fill(0);
+    bytes.set(new TextEncoder().encode(MARK));
+  }
+
+  // Gives the disk, and a function that stores it. That is null if this tab can't.
+  async function openDisk() {
+    const fresh = new ArrayBuffer(SIZE);
+    clear(fresh);
+    // Two tabs with the same disk would overwrite each other's files, so the first one has it until it is closed.
+    const mine = await new Promise((resolve, reject) => {
+      navigator.locks.request("muruos-disk", { ifAvailable: true }, (lock) => {
+        resolve(lock !== null);
+        return lock && new Promise(() => {});
+      }).catch(reject);
+    });
+    if (!mine) return { disk: fresh, store: null, why: "MuruOS is open in another tab, so files made in this one are gone when you close it." };
+    const opening = indexedDB.open("muruos", 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore("disks");
+    const db = await settled(opening);
+    const disks = (mode) => db.transaction("disks", mode).objectStore("disks");
+    const old = await settled(disks("readonly").get("home"));
+    const disk = old?.byteLength === SIZE ? old : fresh;
+    return { disk, store: () => settled(disks("readwrite").put(disk, "home")) };
+  }
+
+  async function start() {
+    const { disk, store, why } = await openDisk().catch(() => {
+      const disk = new ArrayBuffer(SIZE);
+      clear(disk);
+      return { disk, store: null, why: "This browser doesn't let the page store files, so they are gone when you close it." };
+    });
     const pc = new V86({
       wasm_path: "v86.wasm",
       bios: { url: "seabios.bin" },
       vga_bios: { url: "vgabios.bin" },
       multiboot: { url: "muruos-i686.elf" },
+      hda: { buffer: disk },
       memory_size: 256 * 1024 * 1024,
       vga_memory_size: 8 * 1024 * 1024,
       screen_container: find("screen"),
@@ -132,10 +173,30 @@
       // Only while the screen has the focus, so that the keys work as usual on the rest of the page
       pc.keyboard_set_enabled(document.activeElement === keys);
       status.innerHTML = 'Click the screen to type. <span id="leave">Press Shift+Tab to leave it.</span>';
-      restart.disabled = false;
+      if (why) status.append(" " + why);
+      restart.disabled = erase.disabled = false;
       for (const button of [...commands, ...more]) button.disabled = false;
     });
     pc.add_listener("download-error", () => say("A file couldn't be loaded. Reload the page to try again."));
+
+    let waiting;
+    const write = () => {
+      clearTimeout(waiting);
+      waiting = undefined;
+      return store?.().catch((error) => say("Your files couldn't be stored: " + error.message));
+    };
+    // MuruOS writes several times for one change.
+    pc.add_listener("ide-write-end", () => waiting ??= setTimeout(write, 200));
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && waiting) write();
+    });
+    erase.addEventListener("click", async () => {
+      if (!confirm("Delete everything in /home and restart MuruOS? The files that come with MuruOS will be back afterwards.")) return;
+      clear(disk);
+      await write();
+      pc.restart();
+      keys.focus();
+    });
 
     keys.addEventListener("focus", () => pc.keyboard_set_enabled(true));
     keys.addEventListener("blur", () => {
@@ -162,9 +223,8 @@
         pc.keyboard_send_text(button.textContent + "\n");
       });
     }
-  } catch (error) {
-    say("MuruOS couldn't start: " + error.message);
   }
+  start().catch((error) => say("MuruOS couldn't start: " + error.message));
 </script>
 </body>
 </html>

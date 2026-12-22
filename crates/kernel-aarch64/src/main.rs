@@ -10,6 +10,8 @@ mod mmu;
 mod platform;
 mod time;
 mod uart;
+#[cfg(feature = "virt")]
+mod virtio;
 
 use alloc::boxed::Box;
 use core::fmt::{self, Write};
@@ -51,6 +53,8 @@ macro_rules! println {
 
 struct Aarch64Host {
     rng: u64,
+    #[cfg(feature = "virt")]
+    disk: Option<virtio::Virtio>,
 }
 
 impl Host for Aarch64Host {
@@ -74,6 +78,10 @@ impl Host for Aarch64Host {
             self.rng ^= time::count();
             *b = (self.rng >> 24) as u8;
         }
+    }
+    #[cfg(feature = "virt")]
+    fn disk(&mut self) -> Option<&mut dyn muru_core::disk::Disk> {
+        self.disk.as_mut().map(|d| d as _)
     }
     fn shutdown(&mut self) -> ! {
         console_write(b"\nPowering off.\n");
@@ -141,7 +149,11 @@ extern "C" fn kmain(_dtb: usize) -> ! {
     if let Err(e) = fs.load_tar(INITRAMFS) {
         println!("initramfs: {e:?}");
     }
-    let host = Box::new(Aarch64Host { rng: 0x9E37_79B9_7F4A_7C15 ^ time::count() });
+    let host = Box::new(Aarch64Host {
+        rng: 0x9E37_79B9_7F4A_7C15 ^ time::count(),
+        #[cfg(feature = "virt")]
+        disk: virtio::find(),
+    });
     Kernel::new(fs, host).run_shell()
 }
 

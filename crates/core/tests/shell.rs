@@ -1,6 +1,7 @@
 //! Runs the real shell and the real programs on the host, with a scripted console.
 
 use muru_core::console::{Console, Screen, Style};
+use muru_core::disk::{Disk, DiskError, MARK, SECTOR};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
 use muru_core::vfs::{Vfs, ROOT};
@@ -18,6 +19,30 @@ struct TestHost {
     early: bool,
     t: u64,
     idle: u32,
+    disk: Option<TestDisk>,
+}
+
+/// The same disk can be put into the next machine.
+#[derive(Clone)]
+struct TestDisk(Rc<RefCell<Vec<u8>>>);
+
+impl Disk for TestDisk {
+    fn sectors(&self) -> u64 {
+        (self.0.borrow().len() / SECTOR) as u64
+    }
+    fn read(&mut self, sector: u64, data: &mut [u8]) -> Result<(), DiskError> {
+        let at = sector as usize * SECTOR;
+        data.copy_from_slice(&self.0.borrow()[at..at + data.len()]);
+        Ok(())
+    }
+    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), DiskError> {
+        let at = sector as usize * SECTOR;
+        self.0.borrow_mut()[at..at + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        Ok(())
+    }
 }
 
 impl Host for TestHost {
@@ -47,6 +72,9 @@ impl Host for TestHost {
     fn random(&mut self, buf: &mut [u8]) {
         buf.fill(4);
     }
+    fn disk(&mut self) -> Option<&mut dyn Disk> {
+        self.disk.as_mut().map(|d| d as _)
+    }
     fn shutdown(&mut self) -> ! {
         panic!("shutdown")
     }
@@ -69,6 +97,16 @@ fn start(args: &[&str], keys: &str, early: bool) -> (String, i32) {
 
 /// With files in `/home` besides. Also gives the files that are there at the end.
 fn start_with(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)]) -> (String, i32, Vfs) {
+    machine(args, keys, early, files, None)
+}
+
+fn machine(
+    args: &[&str],
+    keys: &str,
+    early: bool,
+    files: &[(&str, &str)],
+    disk: Option<TestDisk>,
+) -> (String, i32, Vfs) {
     let out = Rc::new(RefCell::new(Vec::new()));
     let mut fs = Vfs::new();
     for folder in ["/bin", "/tmp", "/home", "/etc"] {
@@ -85,7 +123,7 @@ fn start_with(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)]) ->
         fs.write_file(ROOT, &format!("/home/{name}"), text.as_bytes()).unwrap();
     }
     let input = keys.bytes().collect();
-    let host = TestHost { out: out.clone(), input, next: None, early, t: 0, idle: 0 };
+    let host = TestHost { out: out.clone(), input, next: None, early, t: 0, idle: 0, disk };
     let mut kernel = Kernel::new(fs, Box::new(host));
     let id = kernel.start(args).unwrap();
     let status = kernel.finish(id);
@@ -95,6 +133,22 @@ fn start_with(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)]) ->
 
 fn run(lines: &[&str]) -> String {
     typed(&["/bin/mush", "-c", &lines.join("\n")], "").0
+}
+
+#[test]
+fn home_is_kept_on_the_disk() {
+    let mut data = vec![0; 200 * SECTOR];
+    data[..MARK.len()].copy_from_slice(MARK);
+    let disk = TestDisk(Rc::new(RefCell::new(data)));
+    let run = |line: &str| {
+        machine(&["/bin/mush", "-c", line], "", false, &[("hello", "from the image")], Some(disk.clone())).0
+    };
+    assert_eq!(run("ls; echo one > a; mkdir -p b/c; mv a b/c/d; rm hello; echo no > /tmp/x"), "hello\n");
+    assert_eq!(run("ls; cat b/c/d; ls /tmp; echo two >> b/c/d"), "b/\none\n");
+    assert_eq!(run("cat b/c/d; rm -r /home; mkdir /home; echo three > /home/e"), "one\ntwo\n");
+    let full = "/home needs 576 KB, and the disk has room for 49 KB. The last changes aren't saved.\n";
+    assert_eq!(run("cat e; ls; seq 100000 > e"), format!("three\ne\n{full}"));
+    assert_eq!(run("cat e"), "three\n");
 }
 
 #[test]

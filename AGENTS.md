@@ -13,7 +13,7 @@ works, `docs/programs.md` how to write a program.
 
 Rules for the documentation, the website, messages and comments. Reread every changed sentence against them before a push.
 
-- Write what happens, where, and to what: "Commands and files stay in the memory of this tab, and aren't sent to a server",
+- Write what happens, where, and to what: "Files in /home are stored in this browser, and aren't sent to a server",
   not "nothing you do leaves this page". A reader has to be able to check the sentence, or act on it.
 - Test: if a sentence would fit on the page of any other product, or needs the reader to work out what it refers to, replace
   it with the fact behind it, or remove it.

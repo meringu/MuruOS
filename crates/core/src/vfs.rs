@@ -39,6 +39,9 @@ pub struct Vfs {
     free: Vec<NodeId>,
     /// Removed, but maybe still open somewhere.
     removed: Vec<NodeId>,
+    /// A folder to watch, and how often something in it has changed
+    watched: Option<NodeId>,
+    changes: u64,
 }
 
 impl Default for Vfs {
@@ -59,7 +62,41 @@ impl Vfs {
             nodes: alloc::vec![Node { kind: Kind::Dir(BTreeMap::new()), parent: ROOT, open: Rc::new(()) }],
             free: Vec::new(),
             removed: Vec::new(),
+            watched: None,
+            changes: 0,
         }
+    }
+
+    /// Counts the changes in a folder from now on.
+    pub fn watch(&mut self, folder: Option<NodeId>) {
+        self.watched = folder;
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    fn changed(&mut self, mut id: NodeId) {
+        let Some(watched) = self.watched else { return };
+        while id != ROOT {
+            if id == watched {
+                self.changes += 1;
+                return;
+            }
+            id = self.nodes[id].parent;
+        }
+    }
+
+    /// Removes everything in a folder.
+    pub fn clear(&mut self, folder: NodeId) -> Result<(), FsError> {
+        for (name, id) in self.list(folder)? {
+            let is_folder = self.node_type(id) == NodeType::Dir;
+            if is_folder {
+                self.clear(id)?;
+            }
+            self.remove(folder, &name, is_folder)?;
+        }
+        Ok(())
     }
 
     fn alloc(&mut self, kind: Kind, parent: NodeId) -> NodeId {
@@ -160,6 +197,7 @@ impl Vfs {
         }
         let id = self.alloc(Kind::File(Vec::new()), dir);
         self.entries_mut(dir)?.insert(name.to_string(), id);
+        self.changed(id);
         Ok(id)
     }
 
@@ -169,6 +207,7 @@ impl Vfs {
         }
         let id = self.alloc(Kind::Dir(BTreeMap::new()), dir);
         self.entries_mut(dir)?.insert(name.to_string(), id);
+        self.changed(id);
         Ok(id)
     }
 
@@ -199,6 +238,7 @@ impl Vfs {
         }
         self.entries_mut(dir)?.remove(name);
         self.removed.push(id);
+        self.changed(dir);
         Ok(())
     }
 
@@ -225,6 +265,8 @@ impl Vfs {
         self.entries_mut(from_dir)?.remove(from);
         self.entries_mut(to_dir)?.insert(to.to_string(), id);
         self.nodes[id].parent = to_dir;
+        self.changed(from_dir);
+        self.changed(to_dir);
         Ok(())
     }
 
@@ -241,6 +283,7 @@ impl Vfs {
     }
 
     pub fn write(&mut self, id: NodeId, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.changed(id);
         match &mut self.nodes[id].kind {
             Kind::File(d) => {
                 let off = offset as usize;
@@ -259,6 +302,7 @@ impl Vfs {
     }
 
     pub fn set_len(&mut self, id: NodeId, len: u64) -> Result<(), FsError> {
+        self.changed(id);
         match &mut self.nodes[id].kind {
             Kind::File(d) => {
                 d.resize(len as usize, 0);

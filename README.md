@@ -26,7 +26,8 @@ two
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 
-It keeps files in memory only, and has no network and no driver for USB keyboards. It hasn't been tried on real hardware
+Files in `/home` are kept on an IDE disk or, on ARM, a virtio disk. All others are in memory only and are as before after
+a restart. There is no driver yet for SATA, NVMe, USB or SD cards. It has no network and no driver for USB keyboards. It hasn't been tried on real hardware
 yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
 
 ## Build and run
@@ -45,6 +46,7 @@ cargo xtask test-boot-i686               # the same for the 32-bit kernel
 cargo xtask test-boot-aarch64            # the same for ARM; --platform rpi3 for a Raspberry Pi 3
 cargo xtask image                        # disk images for a USB stick
 cargo xtask pi-image --platform rpi3     # files for the SD card of a Raspberry Pi
+cargo xtask disk home.img                # an empty disk for /home
 cargo xtask web                          # the website, in target/web
 ```
 

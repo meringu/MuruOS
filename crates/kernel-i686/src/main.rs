@@ -13,7 +13,9 @@ use alloc::boxed::Box;
 use core::arch::global_asm;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
+use muru_core::ata::{self, Ata};
 use muru_core::console::Console;
+use muru_core::disk::Disk;
 use muru_core::host::Host;
 use muru_core::process::Kernel;
 use muru_core::vfs::Vfs;
@@ -68,6 +70,7 @@ macro_rules! println {
 
 struct I686Host {
     input: input::Input,
+    disk: Option<Ata>,
 }
 
 impl Host for I686Host {
@@ -85,6 +88,9 @@ impl Host for I686Host {
     }
     fn random(&mut self, buf: &mut [u8]) {
         time::random(buf)
+    }
+    fn disk(&mut self) -> Option<&mut dyn Disk> {
+        self.disk.as_mut().map(|d| d as _)
     }
     fn shutdown(&mut self) -> ! {
         unsafe {
@@ -143,7 +149,7 @@ extern "C" fn kmain(magic: u32, mbi: *const u32) -> ! {
     if let Err(e) = fs.load_tar(INITRAMFS) {
         println!("initramfs: {e:?}");
     }
-    let host = Box::new(I686Host { input: input::Input::new() });
+    let host = Box::new(I686Host { input: input::Input::new(), disk: ata::find() });
     Kernel::new(fs, host).run_shell()
 }
 

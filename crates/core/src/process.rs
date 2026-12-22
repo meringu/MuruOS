@@ -49,7 +49,9 @@ pub struct Kernel {
 
 impl Kernel {
     pub fn new(fs: Vfs, host: Box<dyn Host>) -> Self {
-        Kernel { sys: System::new(fs, host), programs: Vec::new(), next_id: 1 }
+        let mut sys = System::new(fs, host);
+        sys.open_home();
+        Kernel { sys, programs: Vec::new(), next_id: 1 }
     }
 
     /// The files, once nothing runs any more
@@ -112,7 +114,9 @@ impl Kernel {
                 any |= self.turn(i);
                 i += 1;
             }
-            if let Some(status) = self.take_status(id) {
+            let status = self.take_status(id);
+            self.sys.save_home(!any || status.is_some());
+            if let Some(status) = status {
                 return status;
             }
             // Nobody will ask how these ended.
