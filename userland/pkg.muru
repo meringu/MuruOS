@@ -1,0 +1,275 @@
+# pkg [COMMAND]: programs that aren't part of MuruOS, from the places in /etc/packages. `pkg help` shows the commands.
+
+import "lib/download.muru"
+import "lib/http.muru"
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+import std/list
+
+help = bytes.join([
+  "pkg                  the programs that can be installed, and those that are",
+  "pkg install NAME...  installs programs into /usr/bin",
+  "pkg upgrade          installs the newest versions of all that are installed",
+  "pkg remove NAME...   removes them",
+], "\n") ++ "\n"
+
+# Where programs come from: an address, and the key that its list has to be signed with
+type Place = Place(address : bytes, key : bytes)
+
+type Program = Program(name : bytes, version : bytes, file : bytes, size : i64, sum : bytes, about : bytes, address : bytes)
+
+# What is installed: the name, the version, and the checksum
+type Installed = Installed(name : bytes, version : bytes, sum : bytes)
+
+records = "/var/packages/installed"
+dates = "/var/packages/dates"
+target = "/usr/bin"
+
+main!([]) = with_all!(show!)
+main!(["install", first, ..more]) = as_root!(() => with_all!(all => install!([first] ++ more, all, 0)))
+main!(["upgrade"]) = as_root!(() => with_all!(upgrade!))
+main!(["remove", first, ..more]) = as_root!(() => remove!([first] ++ more, 0))
+main!(["help"]) =
+  io.print!(help)
+  0
+main!(_) =
+  io.warn!(bytes.trim(help))
+  2
+
+as_root! : (() ->! i32) -> i32
+as_root!(do!) =
+  if system.user_number! == 0 then do!()
+  else problem!("Only root can do this. `su` starts a shell of root")
+
+problem! : bytes -> i32
+problem!(why) =
+  io.warn!("pkg: " ++ why)
+  1
+
+# --- the lists ---
+
+with_all! : ([Program] ->! i32) -> i32
+with_all!(use!) =
+  match file.read!("/etc/packages")
+    Error(why) -> tool.fail!("pkg", "/etc/packages", why)
+    Ok(text) ->
+      match load!(bytes.lines(text), 0, [])
+        (0, []) -> problem!("/etc/packages has no place with programs")
+        (status, all) -> max(status, use!(all))
+
+# The programs of all places. Of two with the same name, the first one counts.
+load! : ([bytes], i32, [Program]) -> (i32, [Program])
+load!([], status, all) = (status, all)
+load!([line, ..rest], status, all) =
+  match bytes.words(line)
+    [] -> load!(rest, status, all)
+    [first, .._] if first[0] == '#' -> load!(rest, status, all)
+    [address, key] ->
+      match programs!(Place(address, key))
+        Error(why) -> load!(rest, problem!(why), all)
+        Ok(more) -> load!(rest, status, all ++ list.filter(more, p => find(all, p.name) == None))
+    _ -> load!(rest, problem!("/etc/packages: A line has to have an address and a key"), all)
+
+programs! : Place -> Result([Program])
+programs!(place) =
+  match (read!(place.address ++ "/index", 1048576), read!(place.address ++ "/index.signature", 64), from_hex(place.key))
+    (Error(why), _, _) -> Error(why)
+    (_, Error(why), _) -> Error(why)
+    (Ok(text), Ok(signature), key) ->
+      if not system.signed!(text, signature, key) then
+        Error(place.address ++ ": The list isn't signed with the key in /etc/packages")
+      else
+        match bytes.lines(text)
+          [first, ..rest] if bytes.starts_with(first, "MuruOS packages 1 ") ->
+            match fresh!(place.address, slice(first, 18, len(first)))
+              Error(why) -> Error(why)
+              Ok(_) -> Ok(entries(rest, place.address, []))
+          _ -> Error(place.address ++ ": The list is for another version of MuruOS")
+
+entries : ([bytes], bytes, [Program]) -> [Program]
+entries([], _, all) = all
+entries([line, ..rest], address, all) =
+  match bytes.split(line, '\t')
+    [name, version, path, size, sum, about] if is_name(name) and is_name(path) ->
+      match bytes.to_int(size)
+        Some(n) -> entries(rest, address, all ++ [Program(name, version, path, n, sum, about, address)])
+        None -> entries(rest, address, all)
+    _ -> entries(rest, address, all)
+
+# Names become parts of paths, so they can't have a slash or start with a dot.
+is_name : bytes -> bool
+is_name(name) = name != "" and name[0] != '.' and name[0] != '-' and all_letters(name, 0)
+
+all_letters : (bytes, i32) -> bool
+all_letters(name, at) =
+  if at == len(name) then
+    true
+  else
+    c = name[at]
+    small = c | 32
+    (small >= 'a' and small <= 'z' or bytes.is_digit(c) or c == '-' or c == '_' or c == '.') and all_letters(name, at + 1)
+
+# A list that is older than the last one is refused. Otherwise a server could offer a version with a known mistake again.
+fresh! : (bytes, bytes) -> Result(())
+fresh!(address, date) =
+  before = bytes.lines(or_empty(file.read!(dates)))
+  last = date_of(before, address)
+  new = or_zero(bytes.to_int(date))
+  if new < last then Error(address ++ ": The list is older than the last one from there")
+  else if new == last or system.user_number! != 0 then Ok(())
+  else replace!(dates, bytes.join(list.filter(before, line => not is_for(line, address)) ++ [address ++ " " ++ date], "\n") ++ "\n")
+
+is_for : (bytes, bytes) -> bool
+is_for(line, address) = bytes.starts_with(line, address ++ " ")
+
+date_of : ([bytes], bytes) -> i64
+date_of([], _) = 0
+date_of([line, ..rest], address) =
+  if is_for(line, address) then or_zero(bytes.to_int(slice(line, len(address) + 1, len(line)))) else date_of(rest, address)
+
+or_zero : Option(i64) -> i64
+or_zero(Some(n)) = n
+or_zero(None) = 0
+
+or_empty : Result(bytes) -> bytes
+or_empty(Ok(text)) = text
+or_empty(Error(_)) = ""
+
+# A small file from a server
+read! : (bytes, i64) -> Result(bytes)
+read!(address, most) =
+  name = "/tmp/pkg-" ++ bytes.from_int(i64(system.own_number!))
+  result = match download.get!(address, most, () => file.create!(name))
+    Ok(_) -> file.read!(name)
+    Error(why) -> Error(why)
+  _ = file.remove!(name)
+  result
+
+from_hex : bytes -> bytes
+from_hex([a, b, ..rest]) = byte(http.digit_of(a) * 16 + http.digit_of(b)) ++ from_hex(rest)
+from_hex(_) = ""
+
+find : ([Program], bytes) -> Option(Program)
+find(all, name) = list.find(all, p => p.name == name)
+
+# --- what is installed ---
+
+installed! : [Installed]
+installed! = list.map(list.filter(bytes.lines(or_empty(file.read!(records))), line => line != ""), record)
+
+record : bytes -> Installed
+record(line) =
+  match bytes.split(line, '\t')
+    [name, version, sum] -> Installed(name, version, sum)
+    _ -> Installed(line, "", "")
+
+record_of : ([Installed], bytes) -> Option(Installed)
+record_of(all, name) = list.find(all, p => p.name == name)
+
+save! : [Installed] -> Result(())
+save!(all) = replace!(records, bytes.join(list.map(all, p => p.name ++ "\t" ++ p.version ++ "\t" ++ p.sum ++ "\n"), ""))
+
+# Whoever reads the file sees the old or the new contents, also after a power failure.
+replace! : (bytes, bytes) -> Result(())
+replace!(name, text) =
+  _ = file.make_folder!("/var")
+  _ = file.make_folder!("/var/packages")
+  match file.write!(name ++ ".new", text)
+    Error(why) -> Error(name ++ ": " ++ why)
+    Ok(_) -> file.rename!(name ++ ".new", name)
+
+# --- the commands ---
+
+show! : [Program] -> i32
+show!(all) =
+  here = installed!
+  wide = list.fold(all, 0, (n, p) => max(n, len(p.name)))
+  tool.print_lines!(list.map(all, p => line_for(p, record_of(here, p.name), wide)))
+  0
+
+line_for : (Program, Option(Installed), i32) -> bytes
+line_for(p, here, wide) =
+  state = match here
+    None -> ""
+    Some(old) if old.sum == p.sum -> " (installed)"
+    Some(old) -> " (" ++ old.version ++ " is installed)"
+  bytes.pad_right(p.name, wide) ++ "  " ++ p.version ++ "  " ++ tool.human(p.size) ++ "  " ++ p.about ++ state
+
+install! : ([bytes], [Program], i32) -> i32
+install!([], _, status) = status
+install!([name, ..rest], all, status) =
+  result = match find(all, name)
+    None -> Error("It isn't in a list that can be used. `pkg` shows them")
+    Some(p) -> put!(p)
+  match result
+    Ok(_) -> install!(rest, all, status)
+    Error(why) -> install!(rest, all, tool.fail!("pkg", name, why))
+
+# Loads a program under another name first, so that nobody can start it before it is checked.
+put! : Program -> Result(())
+put!(p) =
+  path = file.inside(target, p.name)
+  new = file.inside(target, "." ++ p.name ++ ".new")
+  before = record_of(installed!, p.name)
+  if file.exists!(file.inside("/bin", p.name)) then
+    Error("MuruOS has a program with this name")
+  else if before == None and file.exists!(path) then
+    Error(path ++ " is there already, and wasn't installed by pkg")
+  else if is_same(before, p) and file.exists!(path) then
+    Ok(io.print!(p.name ++ " " ++ p.version ++ " is installed\n"))
+  else
+    _ = file.make_folder!("/usr")
+    _ = file.make_folder!(target)
+    result = match download.get!(p.address ++ "/" ++ p.file, p.size, () => file.create!(new))
+      Error(why) -> Error(why)
+      Ok(_) ->
+        match sum_of!(new)
+          Error(why) -> Error(why)
+          Ok(sum) if sum != p.sum -> Error("What the server sent isn't the program in the signed list")
+          Ok(_) -> finish!(p, new, path)
+    if result == Ok(()) then io.print!(p.name ++ " " ++ p.version ++ " is installed now\n") else ignore!(file.remove!(new))
+    result
+
+is_same : (Option(Installed), Program) -> bool
+is_same(None, _) = false
+is_same(Some(old), p) = old.sum == p.sum
+
+ignore! : Result(()) -> ()
+ignore!(_) = ()
+
+finish! : (Program, bytes, bytes) -> Result(())
+finish!(p, new, path) =
+  match file.rename!(new, path)
+    Error(why) -> Error(why)
+    Ok(_) ->
+      match save!(list.filter(installed!, old => old.name != p.name) ++ [Installed(p.name, p.version, p.sum)])
+        Error(why) -> Error(why)
+        Ok(_) -> io.sync!(io.stdin)
+
+sum_of! : bytes -> Result(bytes)
+sum_of!(name) =
+  match file.open!(name)
+    Error(why) -> Error(why)
+    Ok(stream) ->
+      result = system.sha256!(stream)
+      io.close!(stream)
+      result
+
+upgrade! : [Program] -> i32
+upgrade!(all) = install!(list.map(list.filter(installed!, p => find(all, p.name) != None), p => p.name), all, 0)
+
+remove! : ([bytes], i32) -> i32
+remove!([], status) = status
+remove!([name, ..rest], status) =
+  here = installed!
+  result =
+    if record_of(here, name) == None then Error("It isn't installed")
+    else
+      _ = file.remove!(file.inside(target, name))
+      save!(list.filter(here, p => p.name != name))
+  match result
+    Ok(_) -> remove!(rest, status)
+    Error(why) -> remove!(rest, tool.fail!("pkg", name, why))

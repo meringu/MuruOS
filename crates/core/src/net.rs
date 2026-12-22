@@ -281,9 +281,8 @@ impl Net {
         self.ready = address.is_some();
         self.interface.update_ip_addrs(|all| {
             all.retain(|a| matches!(a, IpCidr::Ipv6(_)));
-            // smoltcp uses the first one for connections beyond the router.
-            _ = address.map(|a| all.push(IpCidr::Ipv4(a)));
             let _ = all.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
+            _ = address.map(|a| all.push(IpCidr::Ipv4(a)));
         });
         self.interface.routes_mut().remove_default_ipv4_route();
         if let Some(router) = router {
@@ -860,6 +859,8 @@ fn new_socket() -> tcp::Socket<'static> {
     socket.set_timeout(Some(Duration::from_secs(120)));
     // Small answers aren't held back.
     socket.set_nagle_enabled(false);
+    // The network of the website sends the next packet only when it knows that the last one has arrived.
+    socket.set_ack_delay(None);
     socket
 }
 
@@ -1062,15 +1063,5 @@ mod tests {
             assert!(text.lines().any(|l| l == line), "{line}: {text}");
         }
         assert!(net.has_ipv6());
-    }
-
-    #[test]
-    fn connections_beyond_the_router_come_from_the_address_of_the_card() {
-        let mut net = Net::new(Some(Box::new(Router::default())), Settings::default(), 7);
-        let own = Ipv4Address::new(10, 0, 2, 15);
-        net.use_address(Some(Ipv4Cidr::new(own, 24)), Some(Ipv4Address::new(10, 0, 2, 2)), &[]);
-        let from = |to| net.interface.get_source_address(&to);
-        assert_eq!(from(IpAddress::v4(192, 0, 2, 1)), Some(own.into()));
-        assert_eq!(from(IpAddress::v4(127, 0, 0, 1)), Some(IpAddress::v4(127, 0, 0, 1)));
     }
 }

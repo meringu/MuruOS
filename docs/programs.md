@@ -103,6 +103,7 @@ done
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
 | `lib/copy.muru`, `lib/dates.muru` | copying files with their times, and writing dates |
 | `lib/system.muru` | starting programs, pipes, connections to other computers, single keys, power off |
+| `lib/download.muru` | getting files from web servers |
 | `lib/http.muru` | the headers and contents of HTTP messages, and the types of files |
 | `lib/web-config.muru` | the settings of the [web server](web.md) |
 | `lib/users.muru` | who can use the computer, and modes as text |
@@ -132,10 +133,20 @@ done
 - **Memory** ends at 64 MB per program.
 - **A file that starts with `#!/bin/mush`** is run by that program. `#!/bin/muru` works the same way.
 - **The screen** has `$COLUMNS` columns and `$LINES` rows, which the shell asks for before each command. It understands
-  these escape sequences: `ESC [ row ; column H` moves the cursor, `ESC [ K` clears the rest of the row, `ESC [ J` that
-  and the rows below, `ESC [ 2 J` everything, and `ESC [ 7 m` starts inverse letters. `ESC [ 30 m` to `37 m` are the
-  colours black, red, green, yellow, blue, magenta, cyan and white, and `90 m` to `97 m` brighter ones. `ESC [ 0 m` ends
-  all of that.
+  these escape sequences:
+
+  | After `ESC [` | |
+  |---|---|
+  | `row ; column H` | moves the cursor |
+  | `n A`, `n B`, `n C`, `n D` | moves it up, down, right and left by `n` |
+  | `column G` | moves it in the row |
+  | `K`, `2 K` | clears the rest of the row, or the whole row |
+  | `J`, `2 J` | clears from the cursor on, or everything |
+  | `30 m` to `37 m` | black, red, green, yellow, blue, magenta, cyan and white letters; `90 m` to `97 m` are brighter |
+  | `40 m` to `47 m` | the same colours behind the letters; `100 m` to `107 m` are brighter |
+  | `38 ; 5 ; n m`, `38 ; 2 ; r ; g ; b m` | the nearest of these 16 colours; with 48 behind the letters |
+  | `7 m` | swaps the colours of the letters and behind them |
+  | `39 m`, `49 m`, `0 m` | the usual colour of letters, behind them, or both |
 
 ## Exit status
 
@@ -190,4 +201,6 @@ is the main program to use them.
 | `network() -> i32` | gives a descriptor to read the addresses, ports and connections of this computer from |
 | `raw(on)` | keys come one at a time as they are pressed, without being shown |
 | `ask_storage(arguments) -> i32` | a command for the file system, as `/bin/fs` has them, with a zero byte after every argument. Gives a descriptor to read the answer from or, for `receive`, to write the stream to, which `fd_sync` ends |
+| `checksum() -> i32` | gives a descriptor that takes data. Reading it gives the SHA-256 checksum of that in hexadecimal digits |
+| `is_signed(text, signature, key) -> i32` | 1 if the owner of an Ed25519 key signed the text, otherwise 0. The signature has 64 bytes, and the public key 32 |
 | `poweroff()` | turns the computer off |

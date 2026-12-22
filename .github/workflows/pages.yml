@@ -19,6 +19,8 @@ jobs:
         run: rustup show
       - name: Build the site (page, 32-bit kernel, v86)
         run: cargo xtask web
+        env:
+          MURUOS_PACKAGE_KEY: ${{ secrets.MURUOS_PACKAGE_KEY }}
       - uses: actions/upload-pages-artifact@v5
         with:
           path: target/web

@@ -1,0 +1,42 @@
+# sha256sum [FILE...]: the SHA-256 checksums of files. With -c the files are lists of these, and what they name is checked.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+
+main!(args) =
+  (letters, names) = tool.options!(args, "c", "sha256sum [-c] [FILE...]")
+  if tool.has(letters, 'c') then
+    (status, lines) = tool.all_lines!("sha256sum", names)
+    max(status, check!(lines, 0))
+  else
+    (status, _) = tool.files!("sha256sum", names, (), print!)
+    status
+
+print! : (io.Stream, bytes, ()) -> Result(())
+print!(stream, name, _) =
+  match system.sha256!(stream)
+    Error(why) -> Error(why)
+    Ok(sum) -> Ok(io.print!(sum ++ "  " ++ name ++ "\n"))
+
+# A line is the checksum, two spaces or a space and a star, and the name.
+check! : ([bytes], i32) -> i32
+check!([], status) = status
+check!([line, ..rest], status) =
+  name = slice(line, 66, len(line))
+  ok = match of!(name)
+    Error(_) -> false
+    Ok(sum) -> sum == bytes.lower(slice(line, 0, 64))
+  io.print!(name ++ (if ok then ": OK\n" else ": FAILED\n"))
+  check!(rest, if ok then status else 1)
+
+of! : bytes -> Result(bytes)
+of!(name) =
+  match file.open!(name)
+    Error(why) -> Error(why)
+    Ok(stream) ->
+      result = system.sha256!(stream)
+      io.close!(stream)
+      result

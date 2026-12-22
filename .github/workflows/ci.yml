@@ -36,8 +36,8 @@ jobs:
         run: cargo xtask test-boot-riscv64
       - name: Boot Raspberry Pi 3 (QEMU raspi3b)
         run: cargo xtask test-boot-aarch64 --platform rpi3
-      - name: Build Raspberry Pi 4
-        run: cargo xtask kernel-aarch64 --platform rpi4
+      - name: Boot Raspberry Pi 4 (QEMU raspi4b)
+        run: cargo xtask test-boot-aarch64 --platform rpi4
   # Compiled programs on a real ARM processor
   test-arm:
     runs-on: ubuntu-24.04-arm

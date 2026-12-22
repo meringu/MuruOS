@@ -42,9 +42,9 @@ impl Screen for Vga {
     }
 
     fn draw(&mut self, col: usize, row: usize, c: char, style: Style) {
-        let colour = swapped(style.colour) as u16;
+        let (front, behind) = style.drawn();
         // A bright background would blink.
-        let colours = if style.inverse { (colour & 7) << 12 } else { colour << 8 };
+        let colours = (swapped(front) as u16) << 8 | (swapped(behind) as u16 & 7) << 12;
         // Other letters aren't where Unicode has them.
         let letter = if c.is_ascii() { c as u16 } else { b'?' as u16 };
         unsafe { BUF.add(row * COLUMNS + col).write_volatile(colours | letter) }

@@ -91,9 +91,10 @@ impl Program {
 
 pub struct Kernel {
     sys: System,
+    /// They end before the engine, whose cores may still run them.
+    programs: Vec<Program>,
     engine: Box<dyn Engine>,
     calls: Calls,
-    programs: Vec<Program>,
     next_id: Id,
     /// The result of a request about other programs, until the one that asked goes on
     answer: Option<i32>,

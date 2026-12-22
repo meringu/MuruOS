@@ -7,4 +7,5 @@ publish = false
 [dependencies]
 muru-core = { path = "../crates/core" }
 userland = { path = "../crates/userland" }
+murulang.workspace = true
 bootloader = "0.11"

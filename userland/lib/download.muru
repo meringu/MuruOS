@@ -1,0 +1,247 @@
+# Gets files from web servers
+
+import "system.muru"
+import "tool.muru"
+import std/bytes
+import std/file
+import std/io
+
+type Place = Place(secure : bool, server : bytes, port : i32, path : bytes)
+
+# What has arrived from a server but isn't used yet
+type Source = Source(stream : io.Stream, waiting : bytes)
+
+type Answer = Answer(status : i32, headers : [bytes], body : Source)
+
+# Loads a file such as `example.com/page` with at most `most` bytes. `open!` gives the stream to write it to, once the
+# server has it. A problem comes with the server or the address in front.
+export get! : (bytes, i64, () ->! Result(io.Stream)) -> Result(())
+get!(address, most, open!) = follow!(address, most, open!, 5)
+
+# `turns` is how many times a server may still send it somewhere else.
+follow! : (bytes, i64, () ->! Result(io.Stream), i32) -> Result(())
+follow!(address, most, open!, turns) =
+  match place(address)
+    Error(why) -> problem(address, why)
+    Ok(to) ->
+      match connect!(to)
+        Error(why) -> problem(to.server, why)
+        Ok(stream) ->
+          (result, next) = take!(address, to, stream, most, open!)
+          io.close!(stream)
+          match next
+            None -> result
+            Some(_) if turns == 0 -> problem(address, "The server sends every request to another address")
+            Some(other) -> follow!(other, most, open!, turns - 1)
+
+problem : (bytes, bytes) -> Result(a)
+problem(what, why) = Error(what ++ ": " ++ why)
+
+# Asks for the file and saves it. Gives the result, or the address to ask instead.
+take! : (bytes, Place, io.Stream, i64, () ->! Result(io.Stream)) -> (Result(()), Option(bytes))
+take!(address, to, stream, most, open!) =
+  match ask!(to, stream)
+    Error(why) -> (problem(to.server, why), None)
+    Ok(answer) ->
+      match (answer.status / 100, header(answer.headers, "location"))
+        (2, _) -> (save!(address, answer, most, open!), None)
+        (3, Some(next)) -> (Ok(()), Some(beside(to, next)))
+        _ -> (problem(address, "The server answered " ++ bytes.from_int(i64(answer.status))), None)
+
+save! : (bytes, Answer, i64, () ->! Result(io.Stream)) -> Result(())
+save!(address, answer, most, open!) =
+  match open!()
+    Error(why) -> problem(address, why)
+    Ok(target) ->
+      result = content!(answer, target, most)
+      io.close!(target)
+      match result
+        # Whoever reads has enough, such as `head`.
+        Error("Broken pipe") -> Ok(())
+        Error(why) -> problem(address, why)
+        Ok(_) -> Ok(())
+
+# Another address on the same server, if it has no server of its own
+beside : (Place, bytes) -> bytes
+beside(to, next) =
+  scheme = if to.secure then "https:" else "http:"
+  if bytes.starts_with(next, "//") then scheme ++ next
+  else if bytes.starts_with(next, "/") then scheme ++ "//" ++ to.server ++ ":" ++ bytes.from_int(i64(to.port)) ++ next
+  else next
+
+place : bytes -> Result(Place)
+place(address) =
+  secure = bytes.starts_with(address, "https://")
+  start = if secure then 8 else if bytes.starts_with(address, "http://") then 7 else 0
+  rest = slice(address, start, len(address))
+  end = otherwise(bytes.find(rest, '/'), len(rest))
+  name = slice(rest, 0, end)
+  path = if end == len(rest) then "/" else slice(rest, end, len(rest))
+  # An IPv6 address has colons too, and is in brackets.
+  after = if name != "" and name[0] == '[' then otherwise(bytes.find(name, ']'), 0) else 0
+  colon = after + otherwise(bytes.find(slice(name, after, len(name)), ':'), len(name) - after)
+  port = tool.whole(slice(name, colon + 1, len(name)), if secure then 443 else 80)
+  if colon == 0 then Error("The address has no name") else Ok(Place(secure, slice(name, 0, colon), port, path))
+
+otherwise : (Option(i32), i32) -> i32
+otherwise(Some(n), _) = n
+otherwise(None, other) = other
+
+# On the website, the browser makes the encrypted connections. The file has the address where it takes requests for them.
+connect! : Place -> Result(io.Stream)
+connect!(to) =
+  match (to.secure, browser!)
+    (true, Some(address)) -> system.connect!(address, 80)
+    (true, None) ->
+      match system.connect!(to.server, to.port)
+        Error(why) -> Error(why)
+        Ok(stream) ->
+          match system.secure!(stream, to.server)
+            Ok(_) -> Ok(stream)
+            Error(why) ->
+              io.close!(stream)
+              Error(why)
+    _ -> system.connect!(to.server, to.port)
+
+browser! : Option(bytes)
+browser! =
+  match file.read!("/etc/web-proxy")
+    Ok(address) -> Some(bytes.trim(address))
+    Error(_) -> None
+
+ask! : (Place, io.Stream) -> Result(Answer)
+ask!(to, stream) =
+  usual = to.port == (if to.secure then 443 else 80)
+  site = if usual then to.server else to.server ++ ":" ++ bytes.from_int(i64(to.port))
+  path = if to.secure and browser! != None then "https://" ++ site ++ to.path else to.path
+  # A server may answer before it has read all of this. Then writing fails, but reading works.
+  _ = io.write!(stream, "GET " ++ path ++ " HTTP/1.1\r\nHost: " ++ site ++ "\r\nUser-Agent: MuruOS\r\nConnection: close\r\n\r\n")
+  match line!(Source(stream, ""))
+    Error(why) -> Error(why)
+    Ok((first, source)) ->
+      if bytes.starts_with(first, "HTTP/") then
+        match headers!(source, [])
+          Error(why) -> Error(why)
+          Ok((all, body)) -> Ok(Answer(tool.whole(slice(first, 9, 12), 0), all, body))
+      else
+        Error("The answer isn't from a web server")
+
+# The lines until an empty one
+headers! : (Source, [bytes]) -> Result(([bytes], Source))
+headers!(source, before) =
+  match line!(source)
+    Error(why) -> Error(why)
+    Ok(("", rest)) -> Ok((before, rest))
+    Ok((text, rest)) ->
+      if len(before) >= 1000 then Error("The answer has too many headers") else headers!(rest, before ++ [text])
+
+# The next line, without its end
+line! : Source -> Result((bytes, Source))
+line!(source) =
+  match bytes.find(source.waiting, '\n')
+    Some(end) ->
+      start = if end > 0 and source.waiting[end - 1] == '\r' then end - 1 else end
+      rest = slice(source.waiting, end + 1, len(source.waiting))
+      Ok((slice(source.waiting, 0, start), Source(source.stream, rest)))
+    None ->
+      if len(source.waiting) > 65536 then
+        Error("The answer isn't from a web server")
+      else
+        match io.read!(source.stream)
+          Ok("") -> Error(if source.waiting == "" then "The server closed the connection" else cut)
+          Ok(piece) -> line!(Source(source.stream, source.waiting ++ piece))
+          Error(why) -> Error(why)
+
+too_large = "The file is too large"
+
+cut = "The connection ended before the whole file had arrived"
+
+# The value of a header, whose name is in small letters
+header : ([bytes], bytes) -> Option(bytes)
+header([], _) = None
+header([line, ..rest], name) =
+  colon = otherwise(bytes.find(line, ':'), 0)
+  if bytes.lower(slice(line, 0, colon)) == name then
+    Some(bytes.trim(slice(line, colon + 1, len(line))))
+  else
+    header(rest, name)
+
+# Writes the file itself to a stream, piece by piece, if it has at most `room` bytes
+content! : (Answer, io.Stream, i64) -> Result(())
+content!(answer, target, room) =
+  chunked = match header(answer.headers, "transfer-encoding")
+    Some(how) -> bytes.lower(how) == "chunked"
+    None -> false
+  if chunked then
+    chunks!(answer.body, target, room)
+  else
+    match header(answer.headers, "content-length")
+      None -> everything!(answer.body, target, room)
+      Some(size) ->
+        match bytes.to_int(size)
+          Some(n) if n > room -> Error(too_large)
+          Some(n) if n >= 0 ->
+            match some!(answer.body, n, target)
+              Ok(_) -> Ok(())
+              Error(why) -> Error(why)
+          _ -> Error("The answer has no valid size")
+
+# All until the server ends the connection
+everything! : (Source, io.Stream, i64) -> Result(())
+everything!(source, target, room) =
+  size = i64(len(source.waiting))
+  match if size > room then Error(too_large) else io.write!(target, source.waiting)
+    Error(why) -> Error(why)
+    Ok(_) ->
+      match io.read!(source.stream)
+        Ok("") -> Ok(())
+        Ok(piece) -> everything!(Source(source.stream, piece), target, room - size)
+        Error("Connection reset by peer") -> Error(cut)
+        Error(why) -> Error(why)
+
+# The next `n` bytes. Gives what follows them.
+some! : (Source, i64, io.Stream) -> Result(Source)
+some!(source, n, target) =
+  size = i32(min(n, i64(len(source.waiting))))
+  match if size == 0 then Ok(()) else io.write!(target, slice(source.waiting, 0, size))
+    Error(why) -> Error(why)
+    Ok(_) ->
+      if i64(size) == n then
+        Ok(Source(source.stream, slice(source.waiting, size, len(source.waiting))))
+      else
+        match io.read!(source.stream)
+          Ok("") -> Error(cut)
+          Ok(piece) -> some!(Source(source.stream, piece), n - i64(size), target)
+          Error("Connection reset by peer") -> Error(cut)
+          Error(why) -> Error(why)
+
+# Pieces that each come after a line with their size in hexadecimal digits. The last one has the size 0.
+chunks! : (Source, io.Stream, i64) -> Result(())
+chunks!(source, target, room) =
+  match line!(source)
+    Error(_) -> Error(cut)
+    Ok((text, rest)) ->
+      match hex(text, 0, 0)
+        (_, 0) -> Error("The answer has no valid size")
+        (0, _) -> Ok(())
+        (size, _) if size > room -> Error(too_large)
+        (size, _) ->
+          match some!(rest, size, target)
+            Error(why) -> Error(why)
+            Ok(after) ->
+              match line!(after)
+                Error(_) -> Error(cut)
+                Ok((_, next)) -> chunks!(next, target, room - size)
+
+# The number at the start of a text, and how many digits it has
+hex : (bytes, i32, i64) -> (i64, i32)
+hex(text, at, n) =
+  digit = if at < len(text) then value(text[at]) else -1
+  if digit < 0 or at > 14 then (n, at) else hex(text, at + 1, n * 16 + i64(digit))
+
+value : i32 -> i32
+value(c) =
+  if c >= '0' and c <= '9' then c - '0'
+  else if c >= 'a' and c <= 'f' then c - 'a' + 10
+  else if c >= 'A' and c <= 'F' then c - 'A' + 10
+  else -1

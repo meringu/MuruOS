@@ -817,6 +817,7 @@ dependencies = [
  "muru-crypto",
  "muru-fs",
  "muru-native",
+ "murulang",
  "noto-sans-mono-bitmap",
  "pc-keyboard",
  "smoltcp",
@@ -1478,6 +1479,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 name = "userland"
 version = "0.3.0"
 dependencies = [
+ "muru-crypto",
  "murulang",
 ]
 
@@ -1765,6 +1767,7 @@ version = "0.3.0"
 dependencies = [
  "bootloader",
  "muru-core",
+ "murulang",
  "userland",
 ]
 

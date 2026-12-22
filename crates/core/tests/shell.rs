@@ -890,6 +890,10 @@ fn programs_work() {
         ("[ a = a ] && echo 1; [ 2 -gt 10 ] || echo 2; test -d /bin && echo 3; [ ! -e /x ] && echo 4; [ 1", "1\n2\n3\n4\n[: missing ]\n"),
         ("echo b > f; cat f f | uniq -c; seq 2 | uniq -d", "      2 b\n"),
         ("echo a b c | wc; echo > e; wc -c e e", "      1       3       6\n      1 e\n      1 e\n      2 total\n"),
+        (
+            "echo -n abc > a; sha256sum a | tee s; sha256sum -c s; echo -n b >> a; sha256sum -c s; echo $?",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a\na: OK\na: FAILED\n1\n",
+        ),
         ("echo Kia ora, world! | xxd", "00000000: 4b69 6120 6f72 612c 2077 6f72 6c64 210a  Kia ora, world!.\n"),
         ("which ls cd nope; sleep 0.01; true; echo $?", "/bin/ls\ncd: a command of the shell\n0\n"),
         ("ps | cut -c1-12,40- | head -1", "   ID PARENTSTATE    COMMAND\n"),
@@ -905,7 +909,7 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 7_000 && all < 750_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 800_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 

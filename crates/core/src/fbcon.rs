@@ -72,17 +72,22 @@ impl Screen for Framebuffer {
 
     fn draw(&mut self, col: usize, row: usize, c: char, style: Style) {
         self.hide_cursor();
-        let [r, g, b] = COLOURS[style.colour as usize & 15];
-        let colour = match self.format {
-            PixelFormat::Rgb => [r, g, b, 0],
-            PixelFormat::Bgr => [b, g, r, 0],
-            PixelFormat::Gray => [((r as u32 * 3 + g as u32 * 6 + b as u32) / 10) as u8; 4],
+        let format = self.format;
+        let pixel = |colour: u8| {
+            let [r, g, b] = COLOURS[colour as usize & 15];
+            match format {
+                PixelFormat::Rgb => [r, g, b, 0],
+                PixelFormat::Bgr => [b, g, r, 0],
+                PixelFormat::Gray => [((r as u32 * 3 + g as u32 * 6 + b as u32) / 10) as u8; 4],
+            }
         };
+        let (front, behind) = style.drawn();
+        let (front, behind) = (pixel(front), pixel(behind));
         let size = self.pixel;
         for y in 0..self.letter.1 {
             for pixel in self.part((col, row), 0, y, self.letter.0).chunks_exact_mut(size) {
-                for (to, from) in pixel.iter_mut().zip(colour) {
-                    *to = if style.inverse { from } else { 0 };
+                for (to, from) in pixel.iter_mut().zip(behind) {
+                    *to = from;
                 }
             }
         }
@@ -92,9 +97,9 @@ impl Screen for Framebuffer {
         let glyph = get_raster(c, FontWeight::Regular, FONT).or_else(|| get_raster('?', FontWeight::Regular, FONT));
         for (y, line) in glyph.iter().flat_map(|g| g.raster().iter().enumerate()) {
             for (x, &v) in line.iter().enumerate() {
-                let v = if style.inverse { 255 - v } else { v } as u16;
-                for (to, from) in self.part((col, row), x, y, 1).iter_mut().zip(colour) {
-                    *to = (from as u16 * v / 255) as u8;
+                let v = v as u16;
+                for (i, to) in self.part((col, row), x, y, 1).iter_mut().enumerate() {
+                    *to = ((front[i] as u16 * v + behind[i] as u16 * (255 - v)) / 255) as u8;
                 }
             }
         }

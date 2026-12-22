@@ -2,7 +2,7 @@
 
 A small operating system whose programs are WebAssembly. The kernel is Rust, and the shell and the programs are written in
 [Murulang](https://murulang.henare.dev). Its compiler is included, so you can write, compile and run programs on
-MuruOS. It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs, 64-bit ARM (QEMU and Raspberry Pi 3) and 64-bit RISC-V
+MuruOS. It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs, 64-bit ARM (QEMU, and Raspberry Pi 3 and 4) and 64-bit RISC-V
 (QEMU).
 
 **Try it in your browser: https://muruos.henare.dev**
@@ -26,13 +26,16 @@ two
   the others are in `/usr/src`.
 - **Network:** IPv4 and IPv6, TCP and UDP. `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`.
   Programs can also wait for connections, in Murulang or in Rust.
+- **More programs:** `pkg install` gets programs from a web server that has them as files. It checks the signature of the
+  list and the checksum of each program. [How to offer some](docs/packages.md)
 - **Web server:** `web` gives out files, passes requests on to several other servers and checks which of them are up,
   keeps answers, and reads new settings without ending a connection. [Its settings](docs/web.md)
 - **Logging in from other computers:** `sshd` lets users in with a password or a key, and `scp` copies files.
 - **Users:** files have owners and modes that the kernel checks, passwords are kept as Argon2id hashes, and each user that
   `user add` makes has a file system of their own.
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
-  compiled from other languages for `wasm32-wasip1` run too.
+  compiled from other languages for `wasm32-wasip1` run too, such as `rg` (ripgrep) and `jaq` without a change to their
+  source. On 64-bit PCs and ARM they use up to 17 cores.
 
 - **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk,
   encrypts what you choose with a passphrase, and sends what changed to another computer. If the power fails, files are
@@ -40,7 +43,7 @@ two
 
 Disks and network cards can be virtio, which virtual machines have, and on PCs also NVMe, SATA and IDE disks and an
 NE2000 card. There is no driver yet for USB or SD cards, USB keyboards or other network cards. It hasn't been tried on
-real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
+real hardware yet, only in emulators.
 
 ## Build and run
 
@@ -68,6 +71,7 @@ Without QEMU on this computer, it runs in a container.
 ## More
 
 - [Writing a program](docs/programs.md)
+- [Packages](docs/packages.md)
 - [The file system](docs/files.md)
 - [Design, and what is missing](docs/design.md)
 - [Starting it on real hardware](docs/hardware.md)

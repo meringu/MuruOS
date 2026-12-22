@@ -1,0 +1,101 @@
+# snake: a game. Arrows or `h j k l` turn the snake, and `q` ends the game.
+
+import "../userland/lib/keys.muru"
+import "../userland/lib/system.muru"
+import "../userland/lib/tool.muru"
+import std/bytes
+import std/io
+import std/list
+import std/process
+import std/random
+import std/time
+
+# The snake is a list of places from its head on. A place is the row and the column.
+type Game = Game(snake : [(i32, i32)], way : (i32, i32), apple : (i32, i32), rows : i32, columns : i32)
+
+main! =
+  if not io.is_terminal!(io.stdout) or not io.is_terminal!(io.stdin) then
+    io.warn!("snake: It needs a terminal")
+    1
+  else
+    rows = min(size!("LINES", 25), 25) - 3
+    columns = min(size!("COLUMNS", 80) / 2 - 1, 30)
+    system.single_keys!(true)
+    (row, column) = (rows / 2, columns / 2)
+    snake = [(row, column), (row, column - 1), (row, column - 2)]
+    game = Game(snake, (0, 1), apple!(snake, rows, columns), rows, columns)
+    io.print!("\x1b[2J" ++ frame(game) ++ list.fold(snake, "", (out, p) => out ++ at(p, green)) ++ at(game.apple, red))
+    points = play!(game, time.timer!)
+    system.single_keys!(false)
+    io.print!("\x1b[" ++ number(rows + 3) ++ ";1H\x1b[K" ++ number(points) ++ " apples\n")
+    0
+
+size! : (bytes, i32) -> i32
+size!(name, default) =
+  match process.env!(name)
+    Some(text) -> tool.whole(text, default)
+    None -> default
+
+number : i32 -> bytes
+number(n) = bytes.from_int(i64(n))
+
+green = "\x1b[42m  \x1b[0m"
+red = "\x1b[41m  \x1b[0m"
+
+# A place is two columns wide, so that it looks like a square.
+at : ((i32, i32), bytes) -> bytes
+at((row, column), text) = "\x1b[" ++ number(row + 2) ++ ";" ++ number(column * 2 + 2) ++ "H" ++ text
+
+frame : Game -> bytes
+frame(game) =
+  line = "+" ++ bytes.repeat("--", game.columns) ++ "+\r\n"
+  "\x1b[H" ++ line ++ bytes.repeat("|" ++ bytes.repeat("  ", game.columns) ++ "|\r\n", game.rows) ++ line
+
+apple! : ([(i32, i32)], i32, i32) -> (i32, i32)
+apple!(snake, rows, columns) =
+  place = (random.below!(rows), random.below!(columns))
+  if list.contains(snake, place) then apple!(snake, rows, columns) else place
+
+# Moves until the game ends, a little faster with every apple. `last` is when it moved.
+play! : (Game, i64) -> i32
+play!(game, last) =
+  points = len(game.snake) - 3
+  next = last + i64(max(60, 160 - points * 4)) * 1000000
+  match turn!(game.way, game.way, next)
+    None -> points
+    Some((down, right)) ->
+      (row, column) = game.snake[0]
+      (new_row, new_column) = (row + down, column + right)
+      head = (new_row, new_column)
+      eats = head == game.apple
+      body = if eats then game.snake else slice(game.snake, 0, len(game.snake) - 1)
+      outside = new_row < 0 or new_column < 0 or new_row >= game.rows or new_column >= game.columns
+      if outside or list.contains(body, head) or len(body) + 1 == game.rows * game.columns then
+        points
+      else
+        snake = [head] ++ body
+        apple = if eats then apple!(snake, game.rows, game.columns) else game.apple
+        end = if eats then at(apple, red) else at(game.snake[len(game.snake) - 1], "  ")
+        io.print!(end ++ at(head, green) ++ "\x1b[H")
+        play!(Game(snake, (down, right), apple, game.rows, game.columns), next)
+
+# Takes keys until the next move. Gives the new way, or nothing to end the game.
+turn! : ((i32, i32), (i32, i32), i64) -> Option((i32, i32))
+turn!(old, way, until) =
+  left = i32((until - time.timer!) / 1000000)
+  if left <= 0 or system.any_ready!([system.Reads(io.stderr)], left) == [] then
+    Some(way)
+  else
+    key = keys.next!
+    match if key == 27 then keys.special!(keys.next!) else key
+      'q' | 3 | -1 -> None
+      'A' | 'k' -> turn!(old, other(old, way, (-1, 0)), until)
+      'B' | 'j' -> turn!(old, other(old, way, (1, 0)), until)
+      'C' | 'l' -> turn!(old, other(old, way, (0, 1)), until)
+      'D' | 'h' -> turn!(old, other(old, way, (0, -1)), until)
+      _ -> turn!(old, way, until)
+
+# It can't turn around on the spot.
+other : ((i32, i32), (i32, i32), (i32, i32)) -> (i32, i32)
+other((down, right), way, (new_down, new_right)) =
+  if new_down + down == 0 and new_right + right == 0 then way else (new_down, new_right)

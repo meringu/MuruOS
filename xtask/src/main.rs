@@ -416,6 +416,130 @@ fn web() -> PathBuf {
         fs::copy(root().join("web").join(f), out.join(f)).unwrap();
     }
     fs::copy(kernel, out.join("muruos-i686.elf")).unwrap();
+    match packages() {
+        Some(folder) => {
+            fs::create_dir_all(out.join("packages")).unwrap();
+            for file in fs::read_dir(folder).unwrap().flatten() {
+                fs::copy(file.path(), out.join("packages").join(file.file_name())).unwrap();
+            }
+        }
+        None => eprintln!("The website has no packages, because {PACKAGE_KEY} isn't set."),
+    }
+    out
+}
+
+// --- packages: programs that `pkg` installs, on the website as files ---
+
+/// The variable with the secret key for the list of packages, 64 hexadecimal digits. `rootfs/etc/packages` has the public one.
+const PACKAGE_KEY: &str = "MURUOS_PACKAGE_KEY";
+
+/// Programs in Rust from crates.io: the program, the crate, its version, and what it does
+const CRATES: &[[&str; 4]] = &[
+    ["jaq", "jaq", "3.2.0", "Finds and changes values in JSON, like jq"],
+    ["rg", "ripgrep", "15.1.0", "Searches all files of a folder for a pattern"],
+];
+
+/// Programs in `packages/`: the name, the version, and what it does
+const PACKAGES: &[[&str; 3]] = &[["snake", "1.0", "A game, played with the arrow keys"]];
+
+/// `None` if there is no key to sign the list with
+fn packages() -> Option<PathBuf> {
+    let key = std::env::var(PACKAGE_KEY).ok().filter(|k| !k.is_empty())?;
+    let digits = |i: usize| u8::from_str_radix(key.trim().get(2 * i..2 * i + 2)?, 16).ok();
+    let key: Vec<u8> = (0..32).map(|i| digits(i).expect("the key has to have 64 hexadecimal digits")).collect();
+    let key: [u8; 32] = key.try_into().unwrap();
+    let public: String = userland::packages::public(&key).iter().map(|b| format!("{b:02x}")).collect();
+    let known = fs::read_to_string(root().join("rootfs/etc/packages")).unwrap();
+    assert!(known.contains(&public), "rootfs/etc/packages has to have the public key {public}");
+
+    let mut all = Vec::new();
+    let mut files = Vec::new();
+    for [name, version, about] in PACKAGES {
+        let folder = root().join("packages");
+        let source = fs::read_to_string(folder.join(format!("{name}.muru"))).unwrap();
+        let wasm = match murulang::compile(&source, &|path| fs::read(folder.join(path)).ok()) {
+            Ok(program) => program.wasm,
+            Err(errors) => {
+                errors.iter().for_each(|e| eprintln!("{}\n", e.render(&format!("packages/{name}.muru"), &source)));
+                std::process::exit(1);
+            }
+        };
+        all.push((name, version, about, wasm));
+    }
+    for [name, from, version, about] in CRATES {
+        let to = root().join("target/packages");
+        // Without its default features, jaq needs no C compiler. ripgrep has none.
+        run(Command::new("cargo")
+            .current_dir(root())
+            .args(["install", from, "--version", version, "--locked", "--no-default-features"])
+            .args(["--target", "wasm32-wasip1", "--root"])
+            .arg(&to)
+            .env("CARGO_TARGET_DIR", to.join("build"))
+            .env("CARGO_PROFILE_RELEASE_STRIP", "true")
+            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
+            .env("CARGO_PROFILE_RELEASE_LTO", "true")
+            .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1"));
+        all.push((name, version, about, fs::read(to.join(format!("bin/{name}.wasm"))).unwrap()));
+        // Some crates don't come with the text of their licence.
+        let own = fs::read_to_string(root().join(format!("packages/{name}.licence.txt"))).unwrap_or_default();
+        files.push((format!("{name}-{version}.licences.txt"), (own + &licences(from, version)).into_bytes()));
+    }
+    let all = all.into_iter().map(|(name, version, about, wasm)| userland::packages::Package {
+        name: name.to_string(),
+        version: version.to_string(),
+        about: about.to_string(),
+        wasm,
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    files.extend(userland::packages::list(all.collect(), now, &key));
+
+    let out = root().join("target/packages/site");
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(&out).unwrap();
+    for (name, data) in files {
+        fs::write(out.join(name), data).unwrap();
+    }
+    Some(out)
+}
+
+/// The licences of a crate that is installed, and of all that it uses
+fn licences(name: &str, version: &str) -> String {
+    let home = std::env::var("CARGO_HOME").unwrap_or_else(|_| std::env::var("HOME").unwrap() + "/.cargo");
+    let sources = fs::read_dir(Path::new(&home).join("registry/src")).unwrap().flatten();
+    let manifest = sources
+        .map(|e| e.path().join(format!("{name}-{version}/Cargo.toml")))
+        .find(|p| p.exists())
+        .expect("cargo install leaves the sources");
+    let tree = Command::new("cargo")
+        .current_dir(root())
+        .args(["tree", "--locked", "--no-default-features", "--edges", "normal", "--target", "wasm32-wasip1"])
+        .args(["--prefix", "none", "--format", "{p}\t{l}\t{r}", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(tree.status.success(), "{}", String::from_utf8_lossy(&tree.stderr));
+    let lines = String::from_utf8(tree.stdout).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = String::new();
+    for line in lines.lines() {
+        // Such as `memchr v2.7.6<tab>MIT OR Apache-2.0<tab>https://...`. A repeated one ends with ` (*)`.
+        let mut parts = line.trim_end_matches(" (*)").split('\t');
+        let mut words = parts.next().unwrap().split(' ');
+        let (Some(name), Some(version)) = (words.next(), words.next()) else { continue };
+        let folder = manifest.parent().unwrap().with_file_name(format!("{name}-{}", version.trim_start_matches('v')));
+        if !seen.insert(folder.clone()) {
+            continue;
+        }
+        let licence = parts.next().unwrap_or("");
+        out += &format!("=== {name} {version}: {licence}, {} ===\n\n", parts.next().unwrap_or(""));
+        let is_licence = |name: &str| {
+            ["LICEN", "COPYING", "UNLICENSE", "NOTICE"].iter().any(|start| name.to_uppercase().starts_with(start))
+        };
+        let mut texts: Vec<_> = fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).collect();
+        texts.retain(|p| p.is_file() && is_licence(&p.file_name().unwrap().to_string_lossy()));
+        texts.sort();
+        texts.iter().for_each(|p| out += &(String::from_utf8_lossy(&fs::read(p).unwrap()).into_owned() + "\n"));
+    }
     out
 }
 
@@ -660,6 +784,13 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        Some("packages") => match packages() {
+            Some(folder) => println!("{}", folder.display()),
+            None => {
+                eprintln!("{PACKAGE_KEY} has to be the secret key.");
+                std::process::exit(1);
+            }
+        },
         Some("web") => println!("{}", web().display()),
         Some("kernel-aarch64") => println!("{}", kernel_aarch64(&platform).display()),
         Some("pi-image") => println!("{}", pi_image(&platform).display()),
@@ -679,7 +810,7 @@ fn main() {
         }
         Some("test-boot-riscv64") => test_boot_riscv64(),
         _ => {
-            eprintln!("usage: cargo xtask <userland|initramfs|kernel|image|run|test-boot> [--bios]\n       cargo xtask <kernel-aarch64|pi-image|run-aarch64|test-boot-aarch64> [--platform virt|rpi3|rpi4]\n       cargo xtask <kernel-riscv64|run-riscv64|test-boot-riscv64>\n       cargo xtask <test-boot-i686|web>\n       cargo xtask disk FILE");
+            eprintln!("usage: cargo xtask <userland|initramfs|kernel|image|run|test-boot> [--bios]\n       cargo xtask <kernel-aarch64|pi-image|run-aarch64|test-boot-aarch64> [--platform virt|rpi3|rpi4]\n       cargo xtask <kernel-riscv64|run-riscv64|test-boot-riscv64>\n       cargo xtask <test-boot-i686|web|packages>\n       cargo xtask disk FILE");
             std::process::exit(2);
         }
     }

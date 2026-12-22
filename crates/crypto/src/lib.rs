@@ -1,4 +1,4 @@
-//! Random numbers, encryption of blocks, TLS and SSH for the kernel of MuruOS
+//! Random numbers, encryption of blocks, signatures, TLS and SSH for the kernel of MuruOS
 //!
 //! The arithmetic is from the RustCrypto and dalek crates, in the versions that need no special instructions of the
 //! processor: the kernels don't save the registers of those. The protocol is `rustls`.
@@ -10,5 +10,6 @@ extern crate alloc;
 mod arithmetic;
 pub mod random;
 pub mod seal;
+pub mod sign;
 pub mod ssh;
 pub mod tls;

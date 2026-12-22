@@ -19,6 +19,7 @@ neither is needed: it runs WebAssembly itself, and makes the same checks.
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
 | `crates/kernel-riscv64` | QEMU `virt`; [hardware.md](hardware.md) lists what it needs |
 | `userland` | the programs and the shell, in Murulang; `docs/programs.md` |
+| `packages` | programs that aren't part of MuruOS; [packages.md](packages.md) |
 | `crates/muru` | `/bin/muru`, the Murulang compiler: the one program in Rust |
 | `crates/userland` | builds both |
 | `rootfs` | the other files that are there after starting |

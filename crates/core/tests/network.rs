@@ -18,6 +18,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use userland::packages::{list, public, Package};
 
 /// A cable to one other computer. It loses one of so many frames, if that isn't 0.
 struct Cable {
@@ -129,8 +130,39 @@ fn image() -> &'static [u8] {
         pack(&mut image, "home/echo.muru", &std::fs::read(here.join("tests/network/echo.muru")).unwrap());
         pack(&mut image, "home/serve.muru", &std::fs::read(here.join("tests/network/serve.muru")).unwrap());
         pack(&mut image, "bin/serve-rust", &rust_server(here));
+        packages(&mut image);
         image
     })
+}
+
+/// Folders with packages: a list, a newer one, and some with something wrong
+fn packages(image: &mut Vec<u8>) {
+    let program = |text: &str| {
+        let source = format!("import std/io\nmain! = io.print!(\"{text}\\n\")\n");
+        murulang::compile(&source, &|_| None).ok().unwrap().wasm
+    };
+    let (old, new) = (program("Kia ora"), program("Kia ora koutou"));
+    let package = |version, wasm: &[u8]| Package {
+        name: "greet".into(),
+        version,
+        about: "Says hello".into(),
+        wasm: wasm.to_vec(),
+    };
+    let key = [7; 32];
+    let mut add = |folder: &str, files: Vec<(String, Vec<u8>)>| {
+        files.iter().for_each(|(name, data)| pack(image, &format!("srv/{folder}/{name}"), data));
+    };
+    add("one", list(vec![package("1.0".into(), &old)], 100, &key));
+    add("two", list(vec![package("1.1".into(), &new)], 200, &key));
+    add("other-key", list(vec![package("1.2".into(), &old)], 300, &[8; 32]));
+    let mut changed = list(vec![package("1.3".into(), &old)], 400, &key);
+    changed.iter_mut().filter(|f| f.0.ends_with(".wasm")).for_each(|f| f.1[20] ^= 1);
+    add("changed", changed);
+    let mut longer = list(vec![package("1.4".into(), &old)], 500, &key);
+    longer.iter_mut().filter(|f| f.0.ends_with(".wasm")).for_each(|f| f.1.push(0));
+    add("longer", longer);
+    let shell = Package { name: "ls".into(), version: "1".into(), about: String::new(), wasm: old.clone() };
+    add("shell", list(vec![shell], 600, &key));
 }
 
 fn rust_server(here: &Path) -> Vec<u8> {
@@ -229,7 +261,7 @@ fn over_ipv6() {
                   fetch one6:81; net one6; net | grep address";
     let (_, text, _) = two(30, &server, client);
     let expected = "100000\n 100000\n1\nfetch: one6: The connection was refused\nfd00::1\naddress     ::1/128\n\
-                    address     fe80::ff:fe00:2/64\naddress     fd00::2/64\naddress     10.0.0.2/24\naddress     127.0.0.1/8\n";
+                    address     fe80::ff:fe00:2/64\naddress     fd00::2/64\naddress     127.0.0.1/8\naddress     10.0.0.2/24\n";
     assert_eq!(text, expected);
 }
 
@@ -273,6 +305,56 @@ fn a_computer_connects_to_itself() {
     let script = format!("{BUILD} echo '{client}' > client; ./serve.wasm 80 2 big | mush client");
     let (text, _) = computer(None, Output::default(), Arc::default(), &script);
     assert_eq!(text, "ready\n100000\n 100000\n");
+}
+
+#[test]
+fn packages_are_installed() {
+    let server = "for f in one two other-key changed longer shell; do echo files /$f /srv/$f >> s; done; \
+                  echo listen 80 >> s; web s & echo ready";
+    // `use` makes an address the one that packages come from. The first one stands for all of them, as after a change on
+    // the server.
+    let client = "use() { echo one/$1 KEY > /etc/packages; }; try() { use $1; pkg install greet; echo $?; greet; }; \
+                  use one; pkg; pkg install greet nothing; echo $?; greet; pkg; pkg install greet; \
+                  use two; pkg; pkg upgrade; greet; try other-key; try changed; try longer; \
+                  use shell; pkg install ls; ls /usr/bin; \
+                  echo one/one 1 > /var/packages/dates; use one; pkg > /dev/null; cat /var/packages/dates; \
+                  echo one/one 101 > /var/packages/dates; pkg install greet; \
+                  pkg remove greet; echo $?; ls /usr/bin; pkg remove greet; \
+echo one/one KEY > /etc/packages; rm /var/packages/dates; su muru pkg install greet; su muru pkg";
+    let key: String = public(&[7; 32]).iter().map(|b| format!("{b:02x}")).collect();
+    let (_, text, _) = two(0, server, &client.replace("KEY", &key));
+    let expected = "\
+greet  1.0  1.6K  Says hello
+greet 1.0 is installed now
+pkg: nothing: It isn't in a list that can be used. `pkg` shows them
+1
+Kia ora
+greet  1.0  1.6K  Says hello (installed)
+greet 1.0 is installed
+greet  1.1  1.7K  Says hello (1.0 is installed)
+greet 1.1 is installed now
+Kia ora koutou
+pkg: one/other-key: The list isn't signed with the key in /etc/packages
+pkg: greet: It isn't in a list that can be used. `pkg` shows them
+1
+Kia ora koutou
+pkg: greet: What the server sent isn't the program in the signed list
+1
+Kia ora koutou
+pkg: greet: one/longer/greet-1.4.wasm: The file is too large
+1
+Kia ora koutou
+pkg: ls: MuruOS has a program with this name
+greet
+one/one 100
+pkg: one/one: The list is older than the last one from there
+pkg: greet: It isn't in a list that can be used. `pkg` shows them
+0
+pkg: greet: It isn't installed
+pkg: Only root can do this. `su` starts a shell of root
+greet  1.0  1.6K  Says hello
+";
+    assert_eq!(text, expected);
 }
 
 // --- logging in -----------------------------------------------------------

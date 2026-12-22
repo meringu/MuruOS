@@ -79,6 +79,10 @@ host host_key! : bytes -> i32 from "muruos"
 # The columns of the terminal, times 65536, and its rows
 host size! : i32 from "muruos"
 host poweroff! : () from "muruos"
+# A stream that takes data. Reading it gives the SHA-256 checksum of that, in 64 hexadecimal digits.
+host checksum! : i32 from "muruos"
+# Whether somebody signed a text: the text, the 64 bytes of the signature, and the 32 bytes of their public key
+host is_signed! : (bytes, bytes, bytes) -> i32 from "muruos"
 # Asks something of the storage: a command and its arguments, with a `\0` after each. Gives the number of a stream with
 # the answer, or below 0 that of a problem.
 host ask_storage! : bytes -> i32 from "muruos"
@@ -475,6 +479,34 @@ public_key!(key) =
   match text
     Ok(lines) -> lines
     Error(_) -> ""
+
+# The SHA-256 checksum of what a stream still has
+export sha256! : io.Stream -> Result(bytes)
+sha256!(stream) =
+  sum = io.Stream(checksum!)
+  result = match copy_all!(stream, sum)
+    Error(why) -> Error(why)
+    Ok(_) -> io.read!(sum)
+  io.close!(sum)
+  result
+
+copy_all! : (io.Stream, io.Stream) -> Result(())
+copy_all!(from, to) =
+  match io.read!(from)
+    Ok("") -> Ok(())
+    Error(why) -> Error(why)
+    Ok(piece) ->
+      match io.write!(to, piece)
+        Ok(_) -> copy_all!(from, to)
+        Error(why) -> Error(why)
+
+# The number of this program, which no other one has at the same time
+export own_number! : i32
+own_number! = id!
+
+# Whether the owner of a public key signed a text with Ed25519
+export signed! : (bytes, bytes, bytes) -> bool
+signed!(text, signature, key) = is_signed!(text, signature, key) == 1
 
 # The columns and rows of the terminal
 export terminal_size! : (i32, i32)

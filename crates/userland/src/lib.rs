@@ -1,5 +1,7 @@
 //! Makes the programs of MuruOS: those in `userland/`, which are written in Murulang, and the compiler, `crates/muru`.
 
+pub mod packages;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

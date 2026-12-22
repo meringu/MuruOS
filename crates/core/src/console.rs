@@ -5,8 +5,21 @@
 pub struct Style {
     /// Black, red, green, yellow, blue, magenta, cyan and white, and from 8 on the same but brighter
     pub colour: u8,
+    /// The same for the background
+    pub behind: u8,
     /// Swaps the colours of the letter and the background.
     pub inverse: bool,
+}
+
+impl Style {
+    /// The numbers of the colours of the letter and of the background, as they are drawn
+    pub fn drawn(self) -> (u8, u8) {
+        if self.inverse {
+            (self.behind, self.colour)
+        } else {
+            (self.colour, self.behind)
+        }
+    }
 }
 
 /// Red, green and blue of the colours in a `Style`
@@ -29,7 +42,7 @@ pub const COLOURS: [[u8; 3]; 16] = [
     [255, 255, 255],
 ];
 
-pub const PLAIN: Style = Style { colour: 7, inverse: false };
+pub const PLAIN: Style = Style { colour: 7, behind: 0, inverse: false };
 
 /// A grid of letters.
 pub trait Screen {
@@ -58,7 +71,7 @@ pub struct Console<S> {
     row: usize,
     style: Style,
     state: State,
-    args: [usize; 4],
+    args: [usize; 16],
     arg: usize,
     /// The bytes so far of a letter that has several, and how many are missing.
     letter: u32,
@@ -73,7 +86,7 @@ impl<S: Screen> Console<S> {
             row: 0,
             style: PLAIN,
             state: State::Text,
-            args: [0; 4],
+            args: [0; 16],
             arg: 0,
             letter: 0,
             missing: 0,
@@ -96,7 +109,7 @@ impl<S: Screen> Console<S> {
                 State::Text => self.byte(b),
                 State::Escape => {
                     self.state = if b == b'[' { State::Sequence } else { State::Text };
-                    (self.args, self.arg) = ([0; 4], 0);
+                    (self.args, self.arg) = ([0; 16], 0);
                 }
                 State::Sequence => self.sequence(b),
             }
@@ -122,8 +135,14 @@ impl<S: Screen> Console<S> {
 
     fn command(&mut self, command: u8) {
         let (cols, rows) = self.size();
+        let n = self.args[0].max(1);
         match (command, self.args[0]) {
-            (b'H', row) => {
+            (b'A', _) => self.row = self.row.saturating_sub(n),
+            (b'B', _) => self.row = self.row.saturating_add(n).min(rows - 1),
+            (b'C', _) => self.col = self.col.saturating_add(n).min(cols - 1),
+            (b'D', _) => self.col = self.col.min(cols - 1).saturating_sub(n),
+            (b'G', _) => self.col = n.min(cols) - 1,
+            (b'H' | b'f', row) => {
                 self.row = row.max(1).min(rows) - 1;
                 self.col = self.args[1].max(1).min(cols) - 1;
             }
@@ -136,9 +155,18 @@ impl<S: Screen> Console<S> {
                 (self.col, self.row) = (0, 0);
             }
             (b'K', 0) => self.erase(self.col, self.row),
+            (b'K', 2) => self.erase(0, self.row),
             (b'm', _) => {
-                for n in 0..=self.arg.min(self.args.len() - 1) {
-                    self.look(self.args[n]);
+                let args = self.args;
+                let mut args = args[..=self.arg.min(args.len() - 1)].iter().copied();
+                while let Some(code) = args.next() {
+                    match code {
+                        38 | 48 => {
+                            let Some(colour) = any_colour(&mut args) else { break };
+                            *(if code == 38 { &mut self.style.colour } else { &mut self.style.behind }) = colour;
+                        }
+                        _ => self.look(code),
+                    }
                 }
             }
             // What else a terminal can do
@@ -153,6 +181,9 @@ impl<S: Screen> Console<S> {
             27 => self.style.inverse = false,
             30..=37 => self.style.colour = code as u8 - 30,
             39 => self.style.colour = PLAIN.colour,
+            40..=47 => self.style.behind = code as u8 - 40,
+            49 => self.style.behind = PLAIN.behind,
+            100..=107 => self.style.behind = code as u8 - 100 + 8,
             90..=97 => self.style.colour = code as u8 - 90 + 8,
             _ => {}
         }
@@ -211,13 +242,29 @@ impl<S: Screen> Console<S> {
     }
 }
 
+/// What comes after 38 or 48: `5 ; N` is one of 256 colours, and `2 ; R ; G ; B` any. Gives the nearest one in `COLOURS`.
+fn any_colour(args: &mut impl Iterator<Item = usize>) -> Option<u8> {
+    let wanted = match args.next()? {
+        2 => [args.next()?, args.next()?, args.next()?],
+        5 => match args.next()? {
+            n @ 0..=15 => return Some(n as u8),
+            // A cube with 6 steps for each of red, green and blue, and 24 greys
+            n @ 16..=231 => [36, 6, 1].map(|size| [0, 95, 135, 175, 215, 255][(n - 16) / size % 6]),
+            n => [8 + 10 * (n.min(255) - 232); 3],
+        },
+        _ => return None,
+    };
+    let far = |c: &[u8; 3]| (0..3).map(|i| (c[i] as usize).abs_diff(wanted[i].min(255)).pow(2)).sum::<usize>();
+    (0..COLOURS.len()).min_by_key(|&i| far(&COLOURS[i])).map(|i| i as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::string::String;
     use std::vec::Vec;
 
-    /// Upper case for inverse, and `*` for red
+    /// Upper case for inverse, `*` for red, and `#` for a red background
     struct Grid(Vec<Vec<char>>, (usize, usize));
 
     impl Screen for Grid {
@@ -226,6 +273,7 @@ mod tests {
         }
         fn draw(&mut self, col: usize, row: usize, c: char, style: Style) {
             let c = if style.colour == 1 { '*' } else { c };
+            let c = if style.behind == 1 { '#' } else { c };
             self.0[row][col] = if style.inverse { c.to_ascii_uppercase() } else { c };
         }
         fn scroll(&mut self) {
@@ -264,6 +312,16 @@ mod tests {
         assert_eq!(shown(&[b"abc\x1b[Hx\x1b[", b"K"]), ("x     |      |      ".into(), (1, 0)));
         assert_eq!(shown(&[b"\x1b[1mab\x1b[7mcd\x1b[0me\x1b[99;99H!"]), ("abCDe |      |     !".into(), (5, 2)));
         assert_eq!(shown(&[b"\x1b[31ma\x1b[39mb\x1b[7;31mc\x1b[32md\x1b[me"]).0, "*b*De |      |      ");
+        assert_eq!(shown(&[b"\x1b[41ma \x1b[49mb\x1b[1;31;41mc\x1b[0md"]).0, "##b#d |      |      ");
+        assert_eq!(
+            shown(&[b"\x1b[38;5;1ma\x1b[38;5;250;48;5;1mb\x1b[38;2;210;50;50;49mc\x1b[0md\x1b[38me"]).0,
+            "*#*de |      |      "
+        );
+        assert_eq!(
+            shown(&[b"abc\x1b[2Dx\x1b[By\x1b[2Az\x1b[1Gw\x1b[9B\x1b[9C!"]),
+            ("wxcz  |  y   |     !".into(), (5, 2))
+        );
+        assert_eq!(shown(&[b"abc\nabc\x1b[2K"]), ("abc   |      |      ".into(), (3, 1)));
         assert_eq!(shown(&[b"abc\x1b[2J"]), ("      |      |      ".into(), (0, 0)));
         assert_eq!(shown(&[b"\x1b[99999999999999999999;1;1;1Ha"]).0, "      |      |a     ");
     }

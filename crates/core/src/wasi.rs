@@ -19,6 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use muru_crypto::random;
+use muru_crypto::sign::{self, Checksum};
 use muru_crypto::ssh::{HostKey, Run};
 use muru_crypto::tls::{self, Identity, Session};
 
@@ -115,6 +116,8 @@ pub enum Fd {
     Receive(Rc<RefCell<Option<Box<Receiver>>>>),
     /// The signals that the program got, a byte each
     Signals(Signals),
+    /// Takes data, and gives its checksum when it is read
+    Checksum(Rc<RefCell<Checksum>>),
 }
 
 pub type Signals = Rc<RefCell<VecDeque<u8>>>;
@@ -458,6 +461,10 @@ impl Proc {
                 }
                 result.map(|_| data.len()).map_err(|e| errno(e).into())
             }
+            Fd::Checksum(sum) => {
+                sum.borrow_mut().add(data);
+                Ok(data.len())
+            }
             Fd::PipeRead(_) | Fd::Text(..) | Fd::Send(_) | Fd::Port(_) | Fd::Signals(_) => Err(BADF.into()),
             Fd::Dir { .. } => Err(ISDIR.into()),
         }
@@ -494,6 +501,12 @@ impl Proc {
                 let n = rest.len().min(buf.len());
                 buf[..n].copy_from_slice(&rest[..n]);
                 at.set(at.get() + n);
+                Ok(n)
+            }
+            Fd::Checksum(sum) => {
+                let text = sum.borrow().text();
+                let n = text.len().min(buf.len());
+                buf[..n].copy_from_slice(&text.as_bytes()[..n]);
                 Ok(n)
             }
             Fd::Signals(all) => {
@@ -1569,6 +1582,10 @@ fn define(l: &mut Calls) {
             let key = HostKey::new(key);
             Some(p.answer_with(&format!("{}\n{}\n", key.line(), key.fingerprint())))
         }))
+    });
+    l.add(MURUOS, "checksum", |mut c: C| -> i32 { c.data_mut().alloc_fd(Fd::Checksum(Rc::default())) });
+    l.add(MURUOS, "is_signed", |mut c: C, data: i32, n: i32, signature: i32, ns: i32, key: i32, nk: i32| -> i32 {
+        ret(with(&mut c, |m, _| Some(sign::is_signed(m.get(data, n)?, m.get(signature, ns)?, m.get(key, nk)?) as i32)))
     });
     l.add(MURUOS, "poweroff", |mut c: C| -> () {
         let sys = &mut c.data_mut().sys;

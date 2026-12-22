@@ -6,3 +6,4 @@ description = "Compiles the Murulang programs in userland/ for the image and the
 
 [dependencies]
 murulang.workspace = true
+muru-crypto = { path = "../crypto" }

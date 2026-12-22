@@ -31,3 +31,4 @@ muru-native = { path = "../native" }
 wat = "1"
 muru-core = { path = ".", features = ["native"] }
 userland = { path = "../userland" }
+murulang.workspace = true

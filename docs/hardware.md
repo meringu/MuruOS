@@ -1,7 +1,7 @@
 # Starting MuruOS on hardware
 
 **It hasn't been tried on real hardware yet.** GitHub Actions starts it in QEMU as a BIOS PC, a UEFI PC, a 32-bit PC, ARM
-and RISC-V `virt` machines and a Raspberry Pi 3. Have a serial cable ready for the first try.
+and RISC-V `virt` machines and a Raspberry Pi 3 and 4. Have a serial cable ready for the first try.
 
 ## x86_64 PC
 
@@ -33,7 +33,7 @@ GPIO 14 (TXD, pin 8) / 15 (RXD, pin 10) / GND, 115200 8N1. HDMI shows output too
 yet, so type on the serial console.
 
 - Pi 3 is also emulated: `cargo xtask test-boot-aarch64 --platform rpi3` (QEMU `raspi3b`).
-- Pi 4 builds but QEMU 7.2 has no `raspi4b`; it needs QEMU 9+, so it is untested even in emulation.
+- Pi 4 as well, with `--platform rpi4` (QEMU `raspi4b`, from version 9 on).
 - Pi 5 is not supported (different UART, RP1 chip).
 
 ## QEMU aarch64

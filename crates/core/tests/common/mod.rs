@@ -1,10 +1,11 @@
 //! What runs the programs of the tests
 
 use muru_core::cores::Cores;
-use muru_core::engine::Engine;
+use muru_core::engine::{Engine, Instance};
 use muru_core::interpreter::Interpreter;
 use muru_core::native::{Code, Native};
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 unsafe extern "C" {
     fn mmap(at: *mut c_void, size: usize, access: i32, flags: i32, file: i32, offset: i64) -> *mut c_void;
@@ -62,5 +63,34 @@ pub fn engine_with(count: usize) -> Box<dyn Engine> {
     if std::env::var("MURU_ENGINE").is_ok_and(|e| e == "interpreter") {
         return Box::new(Interpreter);
     }
-    Box::new(Native::new(place).with_cores(cores(count)))
+    if count == 0 {
+        return Box::new(Native::new(place));
+    }
+    let mut unused = UNUSED.lock().unwrap();
+    let used = unused.iter().position(|c| c.count() == count).map(|i| unused.swap_remove(i));
+    drop(unused);
+    let cores = used.unwrap_or_else(|| cores(count));
+    Box::new(Borrowed(Native::new(place).with_cores(cores), cores))
+}
+
+/// Cores whose computer has ended. The next one gets them, because their threads don't end.
+static UNUSED: Mutex<Vec<&'static Cores>> = Mutex::new(Vec::new());
+
+struct Borrowed(Native, &'static Cores);
+
+impl Engine for Borrowed {
+    fn load(
+        &self,
+        wasm: &[u8],
+        number: &dyn Fn(&str, &str) -> usize,
+        most: usize,
+    ) -> Result<Box<dyn Instance>, String> {
+        self.0.load(wasm, number, most)
+    }
+}
+
+impl Drop for Borrowed {
+    fn drop(&mut self) {
+        UNUSED.lock().unwrap().push(self.1);
+    }
 }
