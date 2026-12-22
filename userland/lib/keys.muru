@@ -1,0 +1,44 @@
+# Keys as they arrive, a byte at a time, after `system.single_keys!(true)`
+
+import std/bytes
+import std/io
+
+# The next byte, or -1 if there are no more
+export next! : i32
+next! =
+  match io.read!(io.stdin)
+    Ok([b, ..]) -> b
+    _ -> -1
+
+# Which key a sequence such as `ESC [ A` or `ESC [ 3 ~` stands for. `first` is what came after ESC. The arrows are A up,
+# B down, C right and D left. H is home, F end, 3 delete, 5 page up and 6 page down. Anything else gives 0.
+export special! : i32 -> i32
+special!(first) =
+  if first != '[' and first != 'O' then
+    0
+  else
+    match next!
+      '1' | '7' -> ended!('H')
+      '4' | '8' -> ended!('F')
+      b if b == '3' or b == '5' or b == '6' -> ended!(b)
+      b if bytes.is_digit(b) -> ended!(0)
+      b -> b
+
+# With ctrl or shift, the letter of the key comes last: `ESC [ 1 ; 5 C`.
+ended! : i32 -> i32
+ended!(result) =
+  match next!
+    '~' | -1 -> result
+    b if b >= 0x40 and b <= 0x7e -> b
+    _ -> ended!(result)
+
+# The whole letter that starts with a byte. Letters outside of English are several bytes.
+export letter! : i32 -> bytes
+letter!(b) =
+  byte(b) ++ (if b < 0xc0 then "" else if b < 0xe0 then more!(1) else if b < 0xf0 then more!(2) else more!(3))
+
+more! : i32 -> bytes
+more!(0) = ""
+more!(n) =
+  b = byte(next!)
+  b ++ more!(n - 1)

@@ -1,0 +1,10 @@
+#!/bin/muru
+# Greets everyone who is named, as in `muru run hello.muru Aroha Wiremu`
+
+import std/io
+import std/list
+
+main!(names) = list.each!(if names == [] then ["world"] else names, greet!)
+
+greet! : bytes -> ()
+greet!(name) = io.print!("Kia ora, " ++ name ++ "!\n")

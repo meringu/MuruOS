@@ -1,12 +1,25 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/userland", "xtask"]
+members = ["crates/core", "crates/muru", "crates/userland", "xtask"]
 # xtask builds the kernels for other targets, so they aren't members and have their own target dirs.
 exclude = ["crates/kernel-x86_64", "crates/kernel-aarch64", "crates/kernel-i686"]
 
 [workspace.package]
 edition = "2021"
 version = "0.3.0"
+
+[workspace.dependencies]
+murulang = { git = "https://github.com/meringu/murulang", rev = "7dde7392ff9d2ff16a58d629c5b4222a928c2ed8" }
+
+# For crates/muru, which goes into the image
+[profile.small]
+inherits = "release"
+# Compiles about a third faster than with "s", and is 100 KB larger
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [profile.dev.package.murulang]
 opt-level = 2

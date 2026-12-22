@@ -1,7 +1,7 @@
 //! Build and run tooling: `cargo xtask <command>`.
 //!
 //!   userland            compile the Murulang programs in userland/ to target/userland
-//!   initramfs           pack rootfs/ and the programs, as /bin, into target/initramfs.tar
+//!   initramfs           pack rootfs/, the programs and their sources into target/initramfs.tar
 //!   kernel              build the x86_64 kernel
 //!   image               build UEFI and BIOS disk images in target/images/
 //!   run [--bios]        boot in QEMU (window + serial on the terminal)
@@ -95,6 +95,9 @@ fn initramfs() -> PathBuf {
     pack(&mut tar, &root().join("rootfs"), "");
     tar_entry(&mut tar, "bin", &[], true);
     pack(&mut tar, &programs, "bin");
+    // `muru` can compile them there.
+    tar_entry(&mut tar, "usr/src", &[], true);
+    pack(&mut tar, &root().join("userland"), "usr/src");
     tar.extend_from_slice(&[0u8; 1024]);
     let out = root().join("target/initramfs.tar");
     fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -387,6 +390,7 @@ fn drive(mut cmd: Command, what: &str) {
         ("yes | head -2 | nl\r", "     2\ty"),
         // More than a pipe holds
         ("seq 20000 | sort -rn | tail -1; echo sorted\r", "\nsorted"),
+        ("cd; muru build hello.muru; ./hello.wasm Pi\r", "Kia ora, Pi!"),
         ("sleep 1000\r", "sleep 1000"),
         ("\x03", "^C"),
         ("ls /bin | wc -l; echo $?\r", &count),

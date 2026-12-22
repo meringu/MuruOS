@@ -1,0 +1,307 @@
+# edit FILE: a text editor that fills the screen
+
+import "lib/keys.muru"
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+import std/process
+
+# The name of the file, and how many columns of text and rows fit on the screen. Two rows below are for the editor.
+type Setting = Setting(bytes, i32, i32)
+
+# The lines; the cursor, as a line and a position in it; and the column that the arrows up and down try to go back to,
+# or -1.
+type Text = Text([bytes], i32, i32, i32)
+
+# The text and whether it was changed; the lines from ctrl-K, and whether the last key was that one
+type State = State(Text, bool, [bytes], bool)
+
+# The first line and column on the screen, and what is in its rows
+type View = View(i32, i32, [bytes])
+
+type Key = Letter(bytes) | Control(i32) | Special(i32) | Nothing
+
+main!(args) =
+  match args
+    [name] if len(name) > 0 and name[0] != '-' -> open!(Setting(name, size!("COLUMNS", 80), size!("LINES", 25) - 2))
+    _ -> tool.usage!("edit FILE")
+
+size! : (bytes, i32) -> i32
+size!(name, default) =
+  match process.env!(name)
+    Some(n) -> max(10, tool.whole(n, default))
+    None -> default
+
+open! : Setting -> i32
+open!(setting) =
+  Setting(name, _, _) = setting
+  if not io.is_terminal!(io.stdin) or not io.is_terminal!(io.stdout) then
+    tool.fail!("edit", name, "It can only be edited from the keyboard")
+  else if not file.exists!(name) then
+    start!(setting, [""], "A new file. " ++ keys_help)
+  else
+    match file.read!(name)
+      Ok(text) -> start!(setting, without_end(bytes.split(text, '\n')), keys_help)
+      Error(why) -> tool.fail!("edit", name, why)
+
+keys_help : bytes
+keys_help = "Ctrl-S save, Ctrl-X exit, Ctrl-F find, Ctrl-K cut, Ctrl-U paste"
+
+# Nothing follows the end of the last line.
+without_end : [bytes] -> [bytes]
+without_end(lines) =
+  n = len(lines)
+  if n > 1 and lines[n - 1] == "" then slice(lines, 0, n - 1) else lines
+
+start! : (Setting, [bytes], bytes) -> i32
+start!(setting, lines, message) =
+  system.single_keys!(true)
+  io.print!("\x1b[2J")
+  edit!(setting, State(Text(lines, 0, 0, -1), false, [], false), View(0, 0, []), message, "")
+  system.single_keys!(false)
+  io.print!("\x1b[2J\x1b[H")
+  0
+
+# Shows the text and handles a key, again and again. `wanted` is what was searched for last.
+edit! : (Setting, State, View, bytes, bytes) -> ()
+edit!(setting, state, view, message, wanted) =
+  State(text, changed, cut, _) = state
+  Setting(_, _, rows) = setting
+  seen = draw!(setting, state, view, message)
+  match key!
+    Nothing -> ()
+    # Ctrl-X
+    Control(24) ->
+      if not changed then
+        ()
+      else
+        asked = draw!(setting, state, seen, "Save the changes? Y to save, N to throw them away, another key to go on")
+        match key!
+          Letter("y") | Letter("Y") ->
+            (after, said) = save!(setting, state)
+            State(_, unsaved, _, _) = after
+            if unsaved then edit!(setting, after, asked, said, wanted) else ()
+          Letter("n") | Letter("N") | Nothing -> ()
+          _ -> edit!(setting, state, asked, "", wanted)
+    # Ctrl-S and ctrl-O
+    Control(19) | Control(15) ->
+      (after, said) = save!(setting, state)
+      edit!(setting, after, seen, said, wanted)
+    # Ctrl-F
+    Control(6) ->
+      match ask!(setting, state, seen, if wanted == "" then "Find: " else "Find (Enter for " ++ wanted ++ "): ", "")
+        (asked, None) -> edit!(setting, state, asked, "", wanted)
+        (asked, Some(typed)) ->
+          what = if typed == "" then wanted else typed
+          match find(text, what)
+            Some(found) -> edit!(setting, State(found, changed, cut, false), asked, "", what)
+            None -> edit!(setting, state, asked, "It isn't in the text", what)
+    # Ctrl-C
+    Control(3) -> edit!(setting, state, seen, keys_help, wanted)
+    key -> edit!(setting, press(state, key, rows), seen, "", wanted)
+
+save! : (Setting, State) -> (State, bytes)
+save!(Setting(name, _, _), State(text, changed, cut, _)) =
+  Text(lines, _, _, _) = text
+  n = len(lines)
+  match file.write!(name, bytes.join(lines, "\n") ++ "\n")
+    Ok(_) -> (State(text, false, cut, false), "Saved " ++ number(n) ++ (if n == 1 then " line" else " lines"))
+    Error(why) -> (State(text, changed, cut, false), "Can't save " ++ name ++ ": " ++ why)
+
+number : i32 -> bytes
+number(n) = bytes.from_int(i64(n))
+
+key! : Key
+key! = key_from!(keys.next!)
+
+key_from! : i32 -> Key
+key_from!(-1) = Nothing
+key_from!(0x1b) =
+  next = keys.next!
+  # The escape key alone does nothing.
+  if next == '[' or next == 'O' then Special(keys.special!(next)) else key_from!(next)
+key_from!(b) = if b < 32 or b == 127 then Control(b) else Letter(keys.letter!(b))
+
+# A line of input below the text. None if it was given up with ctrl-C or ctrl-X.
+ask! : (Setting, State, View, bytes, bytes) -> (View, Option(bytes))
+ask!(setting, state, view, question, typed) =
+  seen = draw!(setting, state, view, question ++ typed)
+  match key!
+    Letter(letter) -> ask!(setting, state, seen, question, typed ++ letter)
+    Control(8) | Control(127) -> ask!(setting, state, seen, question, slice(typed, 0, before(typed, len(typed))))
+    Control('\r') | Control('\n') -> (seen, Some(typed))
+    Control(_) | Nothing -> (seen, None)
+    Special(_) -> ask!(setting, state, seen, question, typed)
+
+# What a key does to the text. `rows` is how far the page keys go.
+press : (State, Key, i32) -> State
+press(state, key, rows) =
+  State(Text(lines, y, x, goal), changed, cut, cutting) = state
+  line = lines[y]
+  end = len(line)
+  match key
+    Letter(letter) -> put(state, letter)
+    Control('\t') -> put(state, if width(line, x) % 2 == 0 then "  " else " ")
+    # The new line starts below the first letter of this one.
+    Control('\r') | Control('\n') ->
+      indent = slice(line, 0, spaces(line, 0, x))
+      both = [slice(line, 0, x), indent ++ slice(line, x, end)]
+      edited(state, replaced(lines, y, 1, both), y + 1, len(indent))
+    Control(8) | Control(127) ->
+      if x > 0 then
+        from = before(line, x)
+        edited(state, replaced(lines, y, 1, [slice(line, 0, from) ++ slice(line, x, end)]), y, from)
+      else if y > 0 then
+        above = lines[y - 1]
+        edited(state, replaced(lines, y - 1, 2, [above ++ line]), y - 1, len(above))
+      else
+        moved(state, y, x)
+    # Delete and ctrl-D
+    Special('3') | Control(4) ->
+      if x < end then
+        edited(state, replaced(lines, y, 1, [slice(line, 0, x) ++ slice(line, after(line, x), end)]), y, x)
+      else if y + 1 < len(lines) then
+        edited(state, replaced(lines, y, 2, [line ++ lines[y + 1]]), y, x)
+      else
+        moved(state, y, x)
+    # Ctrl-K takes a line out, and more of them after each other. Ctrl-U puts them in.
+    Control(11) ->
+      left = replaced(lines, y, 1, [])
+      kept = if left == [] then [""] else left
+      State(Text(kept, min(y, len(kept) - 1), 0, -1), true, (if cutting then cut else []) ++ [line], true)
+    Control(21) -> if cut == [] then moved(state, y, x) else edited(state, replaced(lines, y, 0, cut), y + len(cut), x)
+    Special('D') if x > 0 -> moved(state, y, before(line, x))
+    Special('D') if y > 0 -> moved(state, y - 1, len(lines[y - 1]))
+    Special('C') if x < end -> moved(state, y, after(line, x))
+    Special('C') if y + 1 < len(lines) -> moved(state, y + 1, 0)
+    Special('A') -> to_line(state, y - 1)
+    Special('B') -> to_line(state, y + 1)
+    Special('5') -> to_line(state, y - rows)
+    Special('6') -> to_line(state, y + rows)
+    Special('H') | Control(1) -> moved(state, y, 0)
+    Special('F') | Control(5) -> moved(state, y, end)
+    _ -> State(Text(lines, y, x, goal), changed, cut, false)
+
+put : (State, bytes) -> State
+put(state, new) =
+  State(Text(lines, y, x, _), _, _, _) = state
+  line = lines[y]
+  edited(state, replaced(lines, y, 1, [slice(line, 0, x) ++ new ++ slice(line, x, len(line))]), y, x + len(new))
+
+edited : (State, [bytes], i32, i32) -> State
+edited(State(_, _, cut, _), lines, y, x) = State(Text(lines, y, x, -1), true, cut, false)
+
+moved : (State, i32, i32) -> State
+moved(State(Text(lines, _, _, _), changed, cut, _), y, x) = State(Text(lines, y, x, -1), changed, cut, false)
+
+# Another line, in the same column if it is long enough
+to_line : (State, i32) -> State
+to_line(State(Text(lines, y, x, goal), changed, cut, _), to) =
+  column = if goal >= 0 then goal else width(lines[y], x)
+  next = max(0, min(to, len(lines) - 1))
+  State(Text(lines, next, at_column(lines[next], column, 0, 0), column), changed, cut, false)
+
+# The list with some items from a position on replaced
+replaced : ([bytes], i32, i32, [bytes]) -> [bytes]
+replaced(lines, at, count, new) = slice(lines, 0, at) ++ new ++ slice(lines, at + count, len(lines))
+
+# How many spaces there are from a position on
+spaces : (bytes, i32, i32) -> i32
+spaces(line, at, end) = if at < end and line[at] == ' ' then spaces(line, at + 1, end) else at
+
+# Where the letter before a position starts, and where the one at it ends. Letters can be several bytes.
+before : (bytes, i32) -> i32
+before(_, 0) = 0
+before(line, x) = if inside(line, x - 1) then before(line, x - 1) else x - 1
+
+after : (bytes, i32) -> i32
+after(line, x) = if inside(line, x + 1) then after(line, x + 1) else x + 1
+
+inside : (bytes, i32) -> bool
+inside(line, x) = x > 0 and x < len(line) and line[x] & 0xc0 == 0x80
+
+# The next place that contains some text: after the cursor, and then from the start
+find : (Text, bytes) -> Option(Text)
+find(_, "") = None
+find(Text(lines, y, x, _), what) =
+  line = lines[y]
+  match in_line(line, what, x + 1)
+    Some(at) -> Some(Text(lines, y, at, -1))
+    None -> in_lines(lines, what, y, 1)
+
+in_lines : ([bytes], bytes, i32, i32) -> Option(Text)
+in_lines(lines, what, y, n) =
+  at = (y + n) % len(lines)
+  match in_line(lines[at], what, 0)
+    Some(x) -> Some(Text(lines, at, x, -1))
+    None -> if n < len(lines) then in_lines(lines, what, y, n + 1) else None
+
+in_line : (bytes, bytes, i32) -> Option(i32)
+in_line(line, what, at) =
+  if at + len(what) > len(line) then None
+  else if line[at] == what[0] and slice(line, at, at + len(what)) == what then Some(at)
+  else in_line(line, what, at + 1)
+
+# The column of a position, and the position of a column. A tab goes to the next multiple of 8.
+width : (bytes, i32) -> i32
+width(line, x) = width_from(line, x, 0, 0)
+
+width_from : (bytes, i32, i32, i32) -> i32
+width_from(line, x, at, column) = if at >= x then column else width_from(line, x, at + 1, next_column(line[at], column))
+
+next_column : (i32, i32) -> i32
+next_column('\t', column) = (column / 8 + 1) * 8
+next_column(b, column) = if b & 0xc0 == 0x80 then column else column + 1
+
+at_column : (bytes, i32, i32, i32) -> i32
+at_column(line, wanted, at, column) =
+  if at >= len(line) then
+    at
+  else
+    next = next_column(line[at], column)
+    if next > wanted then at else at_column(line, wanted, at + 1, next)
+
+# Prints the rows that changed, and gives what the screen shows now
+draw! : (Setting, State, View, bytes) -> View
+draw!(Setting(name, columns, rows), State(Text(lines, y, x, _), changed, _, _), View(top_before, left_before, shown), message) =
+  column = width(lines[y], x)
+  top = max(y - rows + 1, min(y, top_before))
+  left = if column >= left_before and column < left_before + columns then left_before else max(0, column - columns / 2)
+  place = "Line " ++ number(y + 1) ++ " of " ++ number(len(lines)) ++ ", column " ++ number(column + 1) ++ " "
+  title = " " ++ name ++ (if changed then " (not saved)" else "")
+  room = max(0, columns - len(place))
+  bar = "\x1b[7m" ++ bytes.pad_right(part(title, 0, 0, 0, room, ""), room) ++ place ++ "\x1b[0m"
+  now = text_rows(lines, top, left, columns, rows, []) ++ [bar, part(message, 0, 0, 0, columns, "")]
+  cursor = go(y - top + 1, column - left + 1)
+  io.print!(changes(shown, now, 0, "") ++ cursor)
+  View(top, left, now)
+
+text_rows : ([bytes], i32, i32, i32, i32, [bytes]) -> [bytes]
+text_rows(lines, at, left, columns, rows, out) =
+  if len(out) == rows then out
+  else text_rows(lines, at + 1, left, columns, rows, out ++ [if at < len(lines) then part(lines[at], 0, 0, left, left + columns, "") else "~"])
+
+changes : ([bytes], [bytes], i32, bytes) -> bytes
+changes(shown, now, at, out) =
+  if at == len(now) then out
+  else if at < len(shown) and shown[at] == now[at] then changes(shown, now, at + 1, out)
+  else changes(shown, now, at + 1, out ++ go(at + 1, 1) ++ "\x1b[K" ++ now[at])
+
+go : (i32, i32) -> bytes
+go(row, column) = "\x1b[" ++ number(row) ++ ";" ++ number(column) ++ "H"
+
+# What a line shows between two columns
+part : (bytes, i32, i32, i32, i32, bytes) -> bytes
+part(line, at, column, from, to, out) =
+  if at >= len(line) then
+    out
+  else
+    b = line[at]
+    next = next_column(b, column)
+    if next > to then out
+    # The rest of a letter that is left of the first column is skipped too.
+    else if column < from and next <= from or out == "" and b & 0xc0 == 0x80 then part(line, at + 1, next, from, to, out)
+    else if b == '\t' then part(line, at + 1, next, from, to, out ++ bytes.repeat(" ", next - max(column, from)))
+    else part(line, at + 1, next, from, to, out ++ byte(if b < 32 or b == 127 then '?' else b))

@@ -52,6 +52,11 @@ impl Kernel {
         Kernel { sys: System::new(fs, host), programs: Vec::new(), next_id: 1 }
     }
 
+    /// The files, once nothing runs any more
+    pub fn into_files(self) -> Vfs {
+        self.sys.fs
+    }
+
     /// Runs the shell for as long as the machine is on.
     pub fn run_shell(&mut self) -> ! {
         loop {
@@ -76,9 +81,11 @@ impl Kernel {
 
     /// Starts a program on the console.
     pub fn start(&mut self, args: &[&str]) -> Result<Id, String> {
+        let (columns, rows) = self.sys.host.size();
         let env = [
-            format!("COLUMNS={}", self.sys.host.columns()),
+            format!("COLUMNS={columns}"),
             "HOME=/home".into(),
+            format!("LINES={rows}"),
             "PATH=/bin:/usr/bin".into(),
             "PWD=/home".into(),
             "TERM=ansi".into(),

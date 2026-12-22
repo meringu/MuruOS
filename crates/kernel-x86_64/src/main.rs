@@ -15,6 +15,8 @@ use bootloader_api::info::MemoryRegionKind;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
+use muru_core::console::Console;
+use muru_core::fbcon::{Framebuffer, PixelFormat};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
 use muru_core::vfs::Vfs;
@@ -35,7 +37,7 @@ entry_point!(kmain, config = &BOOTLOADER_CONFIG);
 
 static INITRAMFS: &[u8] = include_bytes!("../../../target/initramfs.tar");
 
-static FB: Mutex<Option<muru_core::fbcon::Console>> = Mutex::new(None);
+static FB: Mutex<Option<Console<Framebuffer>>> = Mutex::new(None);
 
 /// Output to both the serial port and the screen.
 pub fn console_write(data: &[u8]) {
@@ -68,8 +70,8 @@ impl Host for X86Host {
     fn console_poll(&mut self) -> Option<u8> {
         self.input.poll()
     }
-    fn columns(&self) -> usize {
-        FB.lock().as_ref().map_or(80, |c| c.columns())
+    fn size(&self) -> (usize, usize) {
+        FB.lock().as_ref().map_or((80, 25), |c| c.size())
     }
     fn monotonic_ns(&mut self) -> u64 {
         time::monotonic_ns()
@@ -99,7 +101,6 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
     if let Some(fb) = boot_info.framebuffer.as_mut() {
         // The console keeps the buffer for the rest of the kernel's life.
         use bootloader_api::info::PixelFormat as P;
-        use muru_core::fbcon::{Console, PixelFormat};
         let fb: &'static mut bootloader_api::info::FrameBuffer = unsafe { &mut *(fb as *mut _) };
         let i = fb.info();
         let format = match i.pixel_format {
@@ -107,7 +108,8 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
             P::U8 => PixelFormat::Gray,
             _ => PixelFormat::Rgb,
         };
-        *FB.lock() = Some(Console::new(fb.buffer_mut(), i.width, i.height, i.stride, i.bytes_per_pixel, format));
+        let screen = Framebuffer::new(fb.buffer_mut(), i.width, i.height, i.stride, i.bytes_per_pixel, format);
+        *FB.lock() = Some(Console::new(screen));
     }
 
     // Use the biggest usable region above 1 MiB as the heap, through the bootloader's physical mapping.

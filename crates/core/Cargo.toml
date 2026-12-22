@@ -9,6 +9,7 @@ description = "Architecture-independent parts of MuruOS: VFS, WASI host, process
 # tail calls. That isn't certain, and a long loop then runs out of stack.
 wasmi = { version = "2", default-features = false, features = ["portable-dispatch", "validate"] }
 noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
+pc-keyboard = "0.8"
 
 [dev-dependencies]
 userland = { path = "../userland" }

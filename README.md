@@ -1,8 +1,8 @@
 # MuruOS
 
-A small operating system whose programs are WebAssembly. The kernel is Rust, and the shell and all the programs are written
-in [Murulang](https://murulang.henare.dev). It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs and 64-bit ARM (QEMU and
-Raspberry Pi 3).
+A small operating system whose programs are WebAssembly. The kernel is Rust, and the shell and the programs are written in
+[Murulang](https://murulang.henare.dev). Its compiler is included, so you can write, compile and run programs on
+MuruOS. It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs and 64-bit ARM (QEMU and Raspberry Pi 3).
 
 **Try it in your browser: https://muruos.henare.dev**
 
@@ -21,6 +21,8 @@ two
   tab.
 - **Programs:** `cat cp cut date du find grep head ls mkdir mv rm sort tail tee test tr uniq wc xxd` and more,
   one small `.wasm` file each.
+- **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
+  the others are in `/usr/src`.
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 

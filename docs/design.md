@@ -9,12 +9,13 @@ another one or of the kernel.
 
 | Folder | |
 |---|---|
-| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), text on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
 | `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
 | `userland` | the programs and the shell, in Murulang; `docs/programs.md` |
-| `crates/userland` | compiles them |
+| `crates/muru` | `/bin/muru`, the Murulang compiler: the one program in Rust |
+| `crates/userland` | builds both |
 | `rootfs` | the other files that are there after starting |
 | `web` | the page of muruos.henare.dev |
 | `xtask` | `cargo xtask ...`: builds, images, QEMU, boot tests, the website |
@@ -36,7 +37,11 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, idli
 
 - **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
 - **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
-- **One small file per program.** All of them together take less than 300 KB, so they don't need to share one binary.
+- **One file per program.** Those in Murulang take 340 KB together at most, which a test checks, so they don't need to
+  share one binary.
+- **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
+  and has 770 KB. Murulang would need records and a table that finds things by name before it could compile itself. On the
+  32-bit kernel in v86, `muru run hello.muru` takes 2 to 3 seconds, and compiling the editor takes 11.
 - **The shell is an ordinary program.** It needs `spawn`, `wait` and `pipe`, which WASI lacks, so those are in a module of
   our own, `muruos`.
 - **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C and ctrl-D), so that it is the same for every
@@ -53,6 +58,4 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, idli
 4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.
 5. **Raspberry Pi 5**, and asking a Pi how much memory it has.
 6. **Jobs in the background** (`&`) in the shell.
-7. **Compiling on MuruOS.** The Murulang compiler is written in Rust. Built for `wasm32-wasip1` it is 670 KB and runs on
-   the kernel, but MuruOS doesn't include it yet.
-8. **A text editor.** Files are written with `echo` and `>`, or `cat` and `>`.
+7. **A Murulang compiler in Murulang.**

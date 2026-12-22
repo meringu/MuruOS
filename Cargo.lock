@@ -246,10 +246,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "muru"
+version = "0.3.0"
+dependencies = [
+ "murulang",
+]
+
+[[package]]
 name = "muru-core"
 version = "0.3.0"
 dependencies = [
  "noto-sans-mono-bitmap",
+ "pc-keyboard",
  "userland",
  "wasmi",
 ]
@@ -257,7 +265,7 @@ dependencies = [
 [[package]]
 name = "murulang"
 version = "0.3.0"
-source = "git+https://github.com/meringu/murulang?rev=71c3b1165ef034da02e17eb0f845acd5b13d5847#71c3b1165ef034da02e17eb0f845acd5b13d5847"
+source = "git+https://github.com/meringu/murulang?rev=7dde7392ff9d2ff16a58d629c5b4222a928c2ed8#7dde7392ff9d2ff16a58d629c5b4222a928c2ed8"
 
 [[package]]
 name = "noto-sans-mono-bitmap"
@@ -270,6 +278,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "pc-keyboard"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0ca629cbb3f0d5b699c338f0129ff78c9bfd7ea8b1258ad529bff490dc8ed5a"
 
 [[package]]
 name = "pin-project-lite"

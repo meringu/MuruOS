@@ -261,6 +261,7 @@ help : bytes
 help =
   "The shell itself: cd, exit, export, help, history, set, source, unset, which.\n"
     ++ "Everything else is a program in /bin: try `ls /bin`.\n"
+    ++ "`edit FILE` changes a file, and `muru run FILE.muru` compiles and starts a program.\n"
     ++ "Quotes, $NAME, NAME=value, * and ?, |, < > >> 2>, ; && || work as in other shells.\n"
     ++ "Tab completes, the arrows bring back earlier lines, ctrl-C stops a program.\n"
 

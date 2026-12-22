@@ -48,6 +48,10 @@
   }
   #bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-block: 0.75rem; }
   #status { flex: 1 1 20rem; min-inline-size: 0; margin: 0; color: var(--soft); }
+  /* What the keyboard of a phone lacks */
+  #more { display: none; flex-wrap: wrap; gap: 0.5rem; margin-block: 0.75rem; }
+  @media (pointer: coarse) { #more { display: flex; } }
+  #more button { min-inline-size: var(--target); }
   #try { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0; padding: 0; list-style: none; }
 </style>
 </head>
@@ -63,6 +67,16 @@
     <textarea id="keys" class="phone_keyboard" aria-label="Keyboard of MuruOS" aria-describedby="leave" autocapitalize="off"
       autocomplete="off" autocorrect="off" spellcheck="false"></textarea></div>
   </div>
+  <div id="more" role="group" aria-label="More keys">
+    <button type="button" data-codes="1d 1f 9f 9d" disabled>Ctrl-S</button>
+    <button type="button" data-codes="1d 2d ad 9d" disabled>Ctrl-X</button>
+    <button type="button" data-codes="1d 2e ae 9d" disabled>Ctrl-C</button>
+    <button type="button" data-codes="0f 8f" disabled>Tab</button>
+    <button type="button" data-codes="e0 4b e0 cb" aria-label="Left" disabled>←</button>
+    <button type="button" data-codes="e0 48 e0 c8" aria-label="Up" disabled>↑</button>
+    <button type="button" data-codes="e0 50 e0 d0" aria-label="Down" disabled>↓</button>
+    <button type="button" data-codes="e0 4d e0 cd" aria-label="Right" disabled>→</button>
+  </div>
   <div id="bar">
     <p id="status">Starting <progress aria-label="Starting MuruOS"></progress></p>
     <button id="restart" type="button" disabled>Restart</button>
@@ -71,13 +85,20 @@
   <ul id="try" role="list">
     <li><button type="button" disabled>help</button></li>
     <li><button type="button" disabled>ls /bin</button></li>
+    <li><button type="button" disabled>edit hello.muru</button></li>
+    <li><button type="button" disabled>muru run hello.muru</button></li>
     <li><button type="button" disabled>seq 1 100000 | grep 77 | head -n 5</button></li>
     <li><button type="button" disabled>echo one two three | tr ' ' '\n' | sort</button></li>
     <li><button type="button" disabled>yes | head -n 3 | nl</button></li>
     <li><button type="button" disabled>find / -name '*.txt'</button></li>
   </ul>
+  <h2>Write a program</h2>
+  <p>The Murulang compiler and a text editor are part of MuruOS. <code>edit hello.muru</code> opens an example that is already
+    there: change it, save it with Ctrl-S and leave with Ctrl-X. <code>muru run hello.muru</code> compiles and starts it,
+    which takes a few seconds in the emulator. The sources of the shell and the other programs are in
+    <code>/usr/src</code>, and <code>muru build</code> compiles them too.</p>
   <h2>How it works</h2>
-  <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a small <code>.wasm</code> file with memory
+  <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a <code>.wasm</code> file with memory
     of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator
     <a href="https://github.com/copy/v86">v86</a>. There are also versions for 64-bit PCs and for ARM.</p>
   <p><a href="https://github.com/meringu/MuruOS">Source code and documentation</a></p>
@@ -86,7 +107,7 @@
 <script>
   const find = (id) => document.getElementById(id);
   const status = find("status"), keys = find("keys"), restart = find("restart");
-  const commands = document.querySelectorAll("#try button");
+  const commands = document.querySelectorAll("#try button"), more = document.querySelectorAll("#more button");
 
   function say(text) {
     status.textContent = text;
@@ -110,7 +131,7 @@
       pc.keyboard_set_enabled(document.activeElement === keys);
       status.innerHTML = 'Click the screen to type. <span id="leave">Press Shift+Tab to leave it.</span>';
       restart.disabled = false;
-      for (const button of commands) button.disabled = false;
+      for (const button of [...commands, ...more]) button.disabled = false;
     });
     pc.add_listener("download-error", () => say("A file couldn't be loaded. Reload the page to try again."));
 
@@ -126,6 +147,13 @@
       pc.restart();
       keys.focus();
     });
+    for (const button of more) {
+      // The screen keeps the focus, and a phone its keyboard.
+      button.addEventListener("pointerdown", (event) => event.preventDefault());
+      button.addEventListener("click", () => {
+        pc.keyboard_send_scancodes(button.dataset.codes.split(" ").map((code) => parseInt(code, 16)));
+      });
+    }
     for (const button of commands) {
       button.addEventListener("click", () => {
         keys.focus();

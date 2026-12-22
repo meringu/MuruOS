@@ -13,6 +13,7 @@ use alloc::boxed::Box;
 use core::arch::global_asm;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
+use muru_core::console::Console;
 use muru_core::host::Host;
 use muru_core::process::Kernel;
 use muru_core::vfs::Vfs;
@@ -23,7 +24,7 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 static INITRAMFS: &[u8] = include_bytes!("../../../target/initramfs.tar");
 
-static SCREEN: Mutex<Option<vga::Vga>> = Mutex::new(None);
+static SCREEN: Mutex<Option<Console<vga::Vga>>> = Mutex::new(None);
 
 // Multiboot 1 header: magic, flags (page-align modules + memory info), checksum.
 global_asm!(
@@ -101,7 +102,7 @@ impl Host for I686Host {
 #[no_mangle]
 extern "C" fn kmain(magic: u32, mbi: *const u32) -> ! {
     serial::init();
-    *SCREEN.lock() = Some(vga::Vga::new());
+    *SCREEN.lock() = Some(Console::new(vga::Vga));
 
     unsafe extern "C" {
         static __kernel_end: u8;

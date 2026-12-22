@@ -16,7 +16,19 @@ main!(args) =
 ```
 
 `cargo test -p muru-core` compiles every program and runs it. The compiler is a library that Cargo fetches at the commit in
-`crates/userland/Cargo.toml`. Its warnings fail the build too.
+`Cargo.toml`. Its warnings fail the build too.
+
+The sources are also on MuruOS, in `/usr/src`. There, `muru build /usr/src/ls.muru -o /bin/ls` replaces `ls` until the
+next start.
+
+| Command on MuruOS | |
+|---|---|
+| `edit FILE` | the text editor. Ctrl-S saves, ctrl-X exits, ctrl-F finds, ctrl-K cuts lines and ctrl-U pastes them |
+| `muru run FILE.muru [ARGS...]` | compiles a program and starts it |
+| `muru build FILE.muru [-o OUT.wasm]` | compiles it to a file |
+| `muru check FILE.muru` | only looks for errors |
+
+A program that starts with the line `#!/bin/muru` can be started by its name: `./hello.muru`.
 
 ## What the programs share
 
@@ -26,6 +38,7 @@ main!(args) =
 | `lib/tree.muru` | paths, and going through folders |
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
 | `lib/system.muru` | starting programs, pipes, single keys, power off |
+| `lib/keys.muru` | what a pressed key is |
 | `lib/syntax.muru`, `lib/editor.muru` | the commands and the line editor of the shell |
 
 ## What the kernel provides
@@ -38,7 +51,10 @@ main!(args) =
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more
   is an error, which is how `yes | head` ends.
 - **Memory** ends at 64 MB per program.
-- **A file that starts with `#!/bin/mush`** is run by that program.
+- **A file that starts with `#!/bin/mush`** is run by that program. `#!/bin/muru` works the same way.
+- **The screen** has `$COLUMNS` columns and `$LINES` rows. It understands these escape sequences: `ESC [ row ; column H`
+  moves the cursor, `ESC [ K` clears the rest of the row, `ESC [ J` that and the rows below, `ESC [ 2 J` everything, and
+  `ESC [ 7 m` and `ESC [ 0 m` start and end inverse letters.
 
 ## Exit status
 

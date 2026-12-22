@@ -5,4 +5,4 @@ version.workspace = true
 description = "Compiles the Murulang programs in userland/ for the image and the tests."
 
 [dependencies]
-murulang = { git = "https://github.com/meringu/murulang", rev = "71c3b1165ef034da02e17eb0f845acd5b13d5847" }
+murulang.workspace = true

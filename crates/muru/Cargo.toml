@@ -1,0 +1,8 @@
+[package]
+name = "muru"
+edition.workspace = true
+version.workspace = true
+description = "The Murulang compiler as a program for MuruOS."
+
+[dependencies]
+murulang.workspace = true

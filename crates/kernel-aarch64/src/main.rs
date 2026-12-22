@@ -14,7 +14,8 @@ mod uart;
 use alloc::boxed::Box;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
-use muru_core::fbcon::{Console, PixelFormat};
+use muru_core::console::Console;
+use muru_core::fbcon::{Framebuffer, PixelFormat};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
 use muru_core::vfs::Vfs;
@@ -26,7 +27,7 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 static INITRAMFS: &[u8] = include_bytes!("../../../target/initramfs.tar");
 
-static FB: Mutex<Option<Console>> = Mutex::new(None);
+static FB: Mutex<Option<Console<Framebuffer>>> = Mutex::new(None);
 
 const HEAP_SIZE: usize = 256 << 20;
 
@@ -59,8 +60,8 @@ impl Host for Aarch64Host {
     fn console_poll(&mut self) -> Option<u8> {
         uart::try_read()
     }
-    fn columns(&self) -> usize {
-        FB.lock().as_ref().map_or(80, |c| c.columns())
+    fn size(&self) -> (usize, usize) {
+        FB.lock().as_ref().map_or((80, 25), |c| c.size())
     }
     fn monotonic_ns(&mut self) -> u64 {
         time::monotonic_ns()
@@ -131,7 +132,7 @@ extern "C" fn kmain(_dtb: usize) -> ! {
     if let Some((addr, size, w, h, pitch, rgb)) = fb_info {
         let buf = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, size) };
         let format = if rgb { PixelFormat::Rgb } else { PixelFormat::Bgr };
-        *FB.lock() = Some(Console::new(buf, w, h, pitch / 4, 4, format));
+        *FB.lock() = Some(Console::new(Framebuffer::new(buf, w, h, pitch / 4, 4, format)));
     }
 
     println!("MuruOS 0.3 on aarch64 ({}): {} MiB heap at {:#x}", p::NAME, HEAP_SIZE >> 20, heap_start);

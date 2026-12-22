@@ -1,5 +1,6 @@
 //! Runs the real shell and the real programs on the host, with a scripted console.
 
+use muru_core::console::{Console, Screen};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
 use muru_core::vfs::{Vfs, ROOT};
@@ -62,6 +63,12 @@ fn typed(args: &[&str], keys: &str) -> (String, i32) {
 }
 
 fn start(args: &[&str], keys: &str, early: bool) -> (String, i32) {
+    let (out, status, _) = start_with(args, keys, early, &[]);
+    (out, status)
+}
+
+/// With files in `/home` besides. Also gives the files that are there at the end.
+fn start_with(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)]) -> (String, i32, Vfs) {
     let out = Rc::new(RefCell::new(Vec::new()));
     let mut fs = Vfs::new();
     for folder in ["/bin", "/tmp", "/home", "/etc"] {
@@ -71,13 +78,19 @@ fn start(args: &[&str], keys: &str, early: bool) -> (String, i32) {
         fs.write_file(ROOT, &format!("/bin/{name}"), wasm).unwrap();
     }
     fs.write_file(ROOT, "/etc/hostname", b"muruos\n").unwrap();
+    for (name, text) in files {
+        if let Some((folder, _)) = name.rsplit_once('/') {
+            fs.mkdir_p(ROOT, &format!("/home/{folder}")).unwrap();
+        }
+        fs.write_file(ROOT, &format!("/home/{name}"), text.as_bytes()).unwrap();
+    }
     let input = keys.bytes().collect();
     let host = TestHost { out: out.clone(), input, next: None, early, t: 0, idle: 0 };
     let mut kernel = Kernel::new(fs, Box::new(host));
     let id = kernel.start(args).unwrap();
     let status = kernel.finish(id);
     let text = String::from_utf8(out.borrow().clone()).unwrap();
-    (text, status)
+    (text, status, kernel.into_files())
 }
 
 fn run(lines: &[&str]) -> String {
@@ -264,6 +277,110 @@ fn completing() {
     assert_eq!(o, "muru:~$ touch aa1 aa2\nmuru:~$ echo aa\naa1  aa2\nmuru:~$ echo aa1\naa1\n");
 }
 
+/// 80 columns and 25 rows, as on the screen of a PC
+struct Grid(Rc<RefCell<Shown>>);
+
+/// The letters, and the column and row of the cursor
+type Shown = (Vec<Vec<char>>, (usize, usize));
+
+impl Screen for Grid {
+    fn size(&self) -> (usize, usize) {
+        (80, 25)
+    }
+    fn draw(&mut self, col: usize, row: usize, c: char, _: bool) {
+        self.0.borrow_mut().0[row][col] = c;
+    }
+    fn scroll(&mut self) {
+        self.0.borrow_mut().0.rotate_left(1);
+        self.0.borrow_mut().0[24] = vec![' '; 80];
+    }
+    fn cursor(&mut self, col: usize, row: usize) {
+        self.0.borrow_mut().1 = (col, row);
+    }
+}
+
+const SAVE: &str = "\x13";
+const EXIT: &str = "\x18";
+
+/// Edits a file. Gives the file after that, and the screen before the last key, with the row and column of the cursor.
+fn edited(text: &str, keys: &str) -> (String, Vec<String>, (usize, usize)) {
+    let (out, status, fs) = start_with(&["/bin/edit", "f"], &format!("{keys}{EXIT}"), false, &[("f", text)]);
+    assert_eq!(status, 0, "{out}");
+    let grid = Rc::new(RefCell::new((vec![vec![' '; 80]; 25], (0, 0))));
+    let mut console = Console::new(Grid(grid.clone()));
+    console.write(out.strip_suffix("\x1b[2J\x1b[H").expect("it clears the screen at the end").as_bytes());
+    let (rows, (col, row)) = &*grid.borrow();
+    let rows = rows.iter().map(|r| r.iter().collect::<String>().trim_end().to_string()).collect();
+    let file = fs.resolve(ROOT, "/home/f").and_then(|n| fs.read_all(n)).unwrap();
+    (String::from_utf8(file.to_vec()).unwrap(), rows, (*row, *col))
+}
+
+#[test]
+fn editing_a_file() {
+    let (left, right, up, down, home, end) = ("\x1b[D", "\x1b[C", "\x1b[A", "\x1b[B", "\x1b[H", "\x1b[F");
+    let (delete, page_up, page_down) = ("\x1b[3~", "\x1b[5~", "\x1b[6~");
+    let saved = |text: &str, keys: &[&str]| edited(text, &(keys.concat() + SAVE)).0;
+
+    let (file, rows, cursor) = edited("one\ntwo\n", "");
+    assert_eq!(
+        (file.as_str(), &rows[..3], cursor),
+        ("one\ntwo\n", &["one".into(), "two".into(), "~".into()][..], (0, 0))
+    );
+    assert_eq!(rows[23], format!(" f{:>77}", "Line 1 of 2, column 1"));
+    assert!(rows[24].starts_with("Ctrl-S save, Ctrl-X exit"));
+
+    // Typing, and the changes at the ends of lines
+    assert_eq!(saved("one\ntwo\n", &["a", down, "b", end, "c"]), "aone\ntbwoc\n");
+    assert_eq!(saved("one\ntwo", &[end, "\r", "x", down, home, "\x7f"]), "one\nxtwo\n");
+    assert_eq!(saved("one\ntwo\n", &[delete, end, delete, right, "\x08"]), "newo\n");
+    assert_eq!(saved("one\ntwo\n", &[down, left, "!", right, home, "-"]), "one!\n-two\n");
+    // Letters of several bytes, and the column kept over a shorter line
+    assert_eq!(
+        saved("kōwhai\n\nāāāāā\n", &[right, right, right, down, down, "x", up, up, "\x7f"]),
+        "kōwai\n\nāāāxāā\n"
+    );
+    assert_eq!(saved("ā\n", &[end, "\x7f", "ē"]), "ē\n");
+    // Indentation
+    assert_eq!(saved("", &["main =\r\tif\r\tthen\r\x7f\x7felse"]), "main =\n  if\n    then\n  else\n");
+    // Cutting and pasting
+    assert_eq!(saved("1\n2\n3\n4\n", &["\x0b\x0b", down, "\x15\x15"]), "3\n1\n2\n1\n2\n4\n");
+    assert_eq!(saved("1\n", &["\x0b\x0bx"]), "x\n");
+    // Pages
+    let long: String = (1..=100).map(|n| format!("{n}\n")).collect();
+    let (_, rows, cursor) = edited(&long, &[page_down, page_down].concat());
+    assert_eq!((rows[0].as_str(), rows[22].as_str(), cursor), ("25", "47", (22, 0)));
+    assert_eq!(edited(&long, &[page_down, page_down, page_up, up].concat()).1[0], "23");
+
+    // Exiting with changes
+    let (file, rows, _) = edited("a\n", &format!("b{EXIT}n"));
+    assert_eq!((file.as_str(), &rows[23][..15]), ("a\n", " f (not saved) "));
+    assert!(rows[24].starts_with("Save the changes?"));
+    assert_eq!(edited("a\n", &format!("b{EXIT}y")).0, "ba\n");
+    let (file, rows, _) = edited("a\n", &format!("b{EXIT} c{SAVE}"));
+    assert_eq!((file.as_str(), rows[24].as_str()), ("bca\n", "Saved 1 line"));
+    // Finding, from the cursor on and then from the start; again with Enter; and not at all
+    let (_, _, cursor) = edited("a b a\nb\n", "\x06b\r");
+    assert_eq!(cursor, (0, 2));
+    assert_eq!(edited("a b a\nb\n", "\x06b\r\x06\r").2, (1, 0));
+    assert_eq!(edited("a b a\nb\n", "\x06b\r\x06\r\x06\r").2, (0, 2));
+    assert_eq!(edited("a\n", "\x06nope\r").1[24], "It isn't in the text");
+    // Long lines, tabs and what isn't text
+    let (_, rows, cursor) = edited(&format!("\ta\x1b\u{1}b\n{}end\n", "ā".repeat(100)), &[down, end].concat());
+    assert_eq!((rows[0].as_str(), rows[1].len(), cursor), ("", "ā".len() * 37 + 3, (1, 40)));
+    assert_eq!(edited("\ta\x1b\u{1}b\n", right).1[0], "        a??b");
+}
+
+#[test]
+fn what_edit_refuses() {
+    assert_eq!(run(&["edit; echo a > f; echo x | edit f; edit f | cat; cat f; echo $?"]), "usage: edit FILE\nedit: f: It can only be edited from the keyboard\nedit: f: It can only be edited from the keyboard\na\n0\n");
+    // A new file, in a folder that isn't there
+    let (out, _) = typed(&["/bin/edit", "no/f"], &format!("a{SAVE}{EXIT}n"));
+    assert!(out.contains("Can't save no/f: No such file or directory"), "{out}");
+    // The shell goes on as before.
+    let o = typed(&["/bin/mush"], &format!("edit new\nhi{SAVE}{EXIT}cat new\nexit\n")).0;
+    assert!(screen(&o).contains("cat new\nhi\n"), "{o:?}");
+}
+
 #[test]
 fn ctrl_c_ends_programs() {
     let o = session("cat | cat\n\x03echo $?");
@@ -331,7 +448,65 @@ fn programs_work() {
 
 #[test]
 fn programs_are_small() {
-    let all: usize = programs().iter().map(|p| p.1.len()).sum();
-    let cat = programs().iter().find(|p| p.0 == "cat").unwrap().1.len();
-    assert!(cat < 6_000 && all < 320_000, "cat has {cat} bytes, all programs together {all}");
+    let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
+    let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
+    let (cat, muru) = (size("cat"), size("muru"));
+    assert!(cat < 6_000 && all < 340_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(muru < 900_000, "muru has {muru} bytes");
+}
+
+/// The Murulang compiler, which runs on MuruOS like the other programs
+#[test]
+fn compiling() {
+    let source = |name: &str| std::fs::read_to_string(format!("{}/../../{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let hello = source("rootfs/home/hello.muru");
+    let mush = |line: &str, files: &[(&str, &str)]| start_with(&["/bin/mush", "-c", line], "", false, files).0;
+
+    let o = mush(
+        "muru run hello.muru a b; ./hello.muru; muru build hello.muru; ./hello.wasm c; ls /tmp",
+        &[("hello.muru", &hello)],
+    );
+    let (before, after) = o.split_once("hello.wasm: ").unwrap();
+    assert_eq!(before, "Kia ora, a!\nKia ora, b!\nKia ora, world!\n");
+    assert_eq!(after.split_once(" bytes\n").unwrap().1, "Kia ora, c!\n");
+
+    // The same file as the compiler makes elsewhere, with imports, and in another folder
+    let files = ["cat.muru", "lib/tool.muru"].map(|f| (f, source(&format!("userland/{f}"))));
+    let files = files.each_ref().map(|(f, s)| (*f, s.as_str()));
+    let (_, status, fs) =
+        start_with(&["/bin/mush", "-c", "cd /tmp; muru build ../home/cat.muru -o cat"], "", false, &files);
+    let made = fs.resolve(ROOT, "/tmp/cat").and_then(|n| fs.read_all(n)).unwrap();
+    assert!(status == 0 && made == programs().iter().find(|p| p.0 == "cat").unwrap().1);
+
+    // Its status is that of the program, and it uses the same pipes.
+    let count = "import std/bytes\nimport std/io\nmain! =\n  io.print!(match io.read_all!(io.stdin)\n    Ok(t) -> bytes.upper(t)\n    _ -> \"\")\n  3\n";
+    assert_eq!(mush("echo ab | muru run up.muru; echo $?", &[("up.muru", count)]), "AB\n3\n");
+
+    let o = mush(
+        "muru check a.muru; echo $?; muru run b.muru; muru run c.muru; muru build no.muru; muru",
+        &[
+            ("a.muru", "main = 1 +\n"),
+            ("b.muru", "main = 1\n"),
+            ("c.muru", "import std/browser\nmain! = browser.clear!\n"),
+        ],
+    );
+    for part in [
+        "a.muru:1",
+        "\n1\n",
+        "b.muru has no `main!`",
+        "from `browser`, which MuruOS doesn't have",
+        "can't read no.muru",
+        "usage: muru run",
+    ] {
+        assert!(o.contains(part), "{part}: {o}");
+    }
+}
+
+/// Write a program, run it, and stop it.
+#[test]
+fn from_the_editor_to_the_program() {
+    let program = "import std/io\n\nmain! =\n\tio.print!(\"it runs\\n\")\n_ = io.read_all!(io.stdin)\n()";
+    let o = session(&format!("edit a.muru\n{program}{SAVE}{EXIT}muru run a.muru\n\x03echo $?"));
+    assert!(o.contains("muru run a.muru\nit runs\n"), "{o}");
+    assert!(o.ends_with("^C\nmuru:~$ echo $?\n130\n"), "{o}");
 }

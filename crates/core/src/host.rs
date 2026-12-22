@@ -6,9 +6,9 @@ pub trait Host {
     fn console_write(&mut self, data: &[u8]);
     /// The next byte from the keyboard or serial port, if there is one. Never waits.
     fn console_poll(&mut self) -> Option<u8>;
-    /// How many characters fit on a line of the console.
-    fn columns(&self) -> usize {
-        80
+    /// The columns and rows of the console.
+    fn size(&self) -> (usize, usize) {
+        (80, 25)
     }
     /// Monotonic nanoseconds since boot.
     fn monotonic_ns(&mut self) -> u64;

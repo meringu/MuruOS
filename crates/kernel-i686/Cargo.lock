@@ -37,6 +37,7 @@ name = "muru-core"
 version = "0.3.0"
 dependencies = [
  "noto-sans-mono-bitmap",
+ "pc-keyboard",
  "wasmi",
 ]
 
@@ -46,7 +47,6 @@ version = "0.3.0"
 dependencies = [
  "linked_list_allocator",
  "muru-core",
- "pc-keyboard",
  "spin",
 ]
 
