@@ -5,8 +5,9 @@ use crate::host::{Host, NoHost};
 use crate::net::{Connection, Net};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
 use crate::tty::Tty;
-use crate::vfs::{FsError, NodeId, NodeType, Vfs};
+use crate::vfs::{FsError, NodeId, NodeType, Vfs, ROOT};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -59,7 +60,7 @@ pub enum Fd {
     /// A directory. `preopen` carries the name WASI libc sees for it.
     Dir {
         node: NodeId,
-        preopen: Option<&'static str>,
+        preopen: Option<Arc<str>>,
     },
 }
 
@@ -156,11 +157,28 @@ impl Proc {
     pub fn new(args: Vec<String>, env: Vec<String>, [stdin, stdout, stderr]: [Option<Fd>; 3]) -> Self {
         Proc {
             sys: System::absent(),
-            fds: alloc::vec![stdin, stdout, stderr, Some(Fd::Dir { node: crate::vfs::ROOT, preopen: Some("/") })],
+            fds: alloc::vec![stdin, stdout, stderr, Some(Fd::Dir { node: ROOT, preopen: Some("/".into()) })],
             args,
             env,
             limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
         }
+    }
+
+    /// Opens the current folder for programs in other languages, whose WASI library knows only the folders that are open at
+    /// the start. It removes the `/` from a path, and looks for a folder whose name the path starts with, from the last
+    /// one to the first. So the folders at the top need their names here, and any other path is in the current folder.
+    pub fn open_folders(&mut self, fs: &Vfs) {
+        let current = self.env.iter().find_map(|e| e.strip_prefix("PWD=")).unwrap_or("/");
+        let Ok(current) = fs.resolve(ROOT, current) else { return };
+        if current == ROOT || fs.node_type(current) != NodeType::Dir {
+            return;
+        }
+        for (name, node) in fs.list(ROOT).unwrap_or_default() {
+            if fs.node_type(node) == NodeType::Dir {
+                self.fds.push(Some(Fd::Dir { node, preopen: Some(format!("/{name}").into()) }));
+            }
+        }
+        self.fds.push(Some(Fd::Dir { node: current, preopen: Some(".".into()) }));
     }
 
     pub fn fd(&self, fd: i32) -> Option<&Fd> {
@@ -852,4 +870,27 @@ pub fn load(engine: &Engine, wasm: &[u8], proc: Proc) -> Result<Loaded, NoProgra
         None => Memory::new(&mut store, MemoryType::new(0, Some(0))).map_err(|e| problem(&e))?,
     };
     Ok((store, start, memory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_for_other_languages() {
+        let mut fs = Vfs::new();
+        fs.mkdir_p(ROOT, "/home/a").unwrap();
+        fs.mkdir_p(ROOT, "/tmp").unwrap();
+        let names = |folder: &str| {
+            let mut proc = Proc::new(Vec::new(), alloc::vec![format!("PWD={folder}")], [None, None, None]);
+            proc.open_folders(&fs);
+            let folders = proc.fds.into_iter().flatten().filter_map(|fd| match fd {
+                Fd::Dir { node, preopen: Some(name) } => Some(format!("{name}={}", fs.path_of(node))),
+                _ => None,
+            });
+            folders.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(names("/home/a"), "/=/ /home=/home /tmp=/tmp .=/home/a");
+        assert_eq!((names("/"), names("/nope")), ("/=/".into(), "/=/".into()));
+    }
 }

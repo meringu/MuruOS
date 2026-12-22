@@ -30,6 +30,24 @@ next start.
 
 A program that starts with the line `#!/bin/muru` can be started by its name: `./hello.muru`.
 
+## Programs in other languages
+
+A command compiled for `wasm32-wasip1` runs if it needs no threads and no other programs. This puts
+[ripgrep](https://github.com/BurntSushi/ripgrep) 16.0.0 on MuruOS, without changes to it:
+
+```sh
+rustup target add wasm32-wasip1
+CARGO_PROFILE_RELEASE_STRIP=true cargo install ripgrep --locked --target wasm32-wasip1 --root out
+cp out/bin/rg.wasm rootfs/bin/rg
+```
+
+Every file in `rootfs/` is part of the next build. On a MuruOS that runs, `fetch -o rg ADDRESS` gets the file from a web
+server, and `./rg` starts it.
+
+The WASI library of C and Rust treats `/x` and `x` as the same path. MuruOS gives it the current folder and the folders in
+`/`, so paths such as `x`, `../x` and `/home/x` work. Two kinds don't: `/` alone means the current folder, and `home/x`
+means `/home/x` even in a folder that has its own `home`.
+
 ## Scripts
 
 A script is a file with commands of the shell, `mush`, which starts with the line `#!/bin/mush`.
@@ -68,11 +86,10 @@ done
 ## What the kernel provides
 
 - **Files, arguments, clocks and random numbers** come through WASI preview 1, which the standard library of Murulang uses.
-  Programs in other languages work as well: put a `wasm32-wasip1` command in `rootfs/bin/`. A call that MuruOS lacks gives
-  the error `ENOSYS`.
+  A call that MuruOS lacks gives the error `ENOSYS`.
 - **What stays:** files in `/home`, if there is a disk; `docs/design.md`.
 - **The current folder** is `$PWD`. WASI has none, so a program adds it to relative paths itself, and Murulang's
-  `std/file` does. The one folder that is open at the start is `/`.
+  `std/file` does. The folder with the number 3 is `/`.
 - **Connections** come from `connect!(name, port)` in `lib/system.muru`, and are read and written like files. There is no
   encryption.
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more

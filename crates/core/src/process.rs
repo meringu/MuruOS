@@ -200,7 +200,9 @@ impl Kernel {
         // What an engine has compiled is only freed with the engine, so each program has its own.
         // A function is checked and translated when it is first called, which skips the ones that aren't.
         let engine = Engine::new(Config::default().compilation_mode(CompilationMode::Lazy).consume_fuel(true));
-        let (store, start, memory) = wasi::load(&engine, &image, Proc::new(args, env, fds))?;
+        let mut proc = Proc::new(args, env, fds);
+        proc.open_folders(&self.sys.fs);
+        let (store, start, memory) = wasi::load(&engine, &image, proc)?;
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         self.programs.push(Program { id, parent, name, state: State::New(start), run: Some((store, memory)) });
