@@ -115,8 +115,12 @@ pub struct Net {
 impl Net {
     /// Without a card, only programs on this computer can connect to each other.
     pub fn new(card: Option<Box<dyn Card>>, settings: Settings, seed: u64) -> Net {
-        let mut wire =
-            Wire { address: card.as_ref().map_or([2, 0, 0, 0, 0, 1], |c| c.address()), card, own: VecDeque::new() };
+        let mut wire = Wire {
+            address: card.as_ref().map_or([2, 0, 0, 0, 0, 1], |c| c.address()),
+            card,
+            own: VecDeque::new(),
+            callers: Vec::new(),
+        };
         let mut config = Config::new(EthernetAddress(wire.address).into());
         config.random_seed = seed;
         let interface = Interface::new(config, &mut wire, Instant::ZERO);
@@ -134,6 +138,15 @@ impl Net {
 
     /// Sends and receives what there is, and goes on with the connections that are being made.
     pub fn poll(&mut self, now: u64) {
+        // The connections that are there, so that `Wire` can tell when one is asked for again
+        self.wire.callers.clear();
+        for (_, socket) in self.sockets.iter() {
+            let smoltcp::socket::Socket::Tcp(socket) = socket else { continue };
+            if let (Some(from), Some(to)) = (socket.remote_endpoint(), socket.local_endpoint()) {
+                let IpAddress::Ipv4(address) = from.addr;
+                self.wire.callers.push((address.octets(), from.port, to.port));
+            }
+        }
         self.interface.poll(Instant::from_micros((now / 1000) as i64), &mut self.wire, &mut self.sockets);
         self.look_for_address();
         self.doors.retain(|door| {
@@ -504,9 +517,32 @@ struct Wire {
     card: Option<Box<dyn Card>>,
     address: [u8; 6],
     own: VecDeque<Vec<u8>>,
+    /// The address and port of the other side of each connection, and the port here
+    callers: Vec<([u8; 4], u16, u16)>,
 }
 
 impl Wire {
+    /// Whether a frame asks for a connection that is there already. The other computer sends that again if it got no answer
+    /// in time. Another socket that waits at the port would take it for a new one, and then get all that belongs to the first.
+    fn asks_again(&mut self, frame: &[u8]) -> bool {
+        if frame.get(12..14) != Some(&[8, 0]) || frame.get(23) != Some(&6) {
+            return false;
+        }
+        let start = 14 + (frame[14] & 15) as usize * 4;
+        let Some(&[a, b, c, d]) = frame.get(start..start + 4) else { return false };
+        // SYN without ACK
+        if frame.get(start + 13).is_none_or(|flags| flags & 0x12 != 2) {
+            return false;
+        }
+        let from = frame[26..30].try_into().unwrap();
+        let caller = (from, u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
+        let again = self.callers.contains(&caller);
+        if !again {
+            self.callers.push(caller);
+        }
+        again
+    }
+
     fn send(&mut self, frame: Vec<u8>) {
         // A question for the address of a computer: ARP, and the IP address at the end is the one asked for.
         let asks = frame.get(12..14) == Some(&[8, 6]) && frame.get(20..22) == Some(&[0, 1]);
@@ -528,10 +564,15 @@ impl Device for Wire {
     type TxToken<'a> = Sending<'a>;
 
     fn receive(&mut self, _: Instant) -> Option<(Received, Sending<'_>)> {
-        let frame = self.own.pop_front().or_else(|| {
-            let mut frame = Vec::new();
-            self.card.as_mut()?.receive(&mut frame).then_some(frame)
-        })?;
+        let frame = loop {
+            let frame = self.own.pop_front().or_else(|| {
+                let mut frame = Vec::new();
+                self.card.as_mut()?.receive(&mut frame).then_some(frame)
+            })?;
+            if !self.asks_again(&frame) {
+                break frame;
+            }
+        };
         Some((Received(frame), Sending(self)))
     }
 

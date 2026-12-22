@@ -19,6 +19,8 @@ struct Cable {
     to: Sender<Vec<u8>>,
     loses: usize,
     sent: usize,
+    /// The start of a connection, which a slow computer sends again although the other one has it
+    again: Vec<(usize, Vec<u8>)>,
 }
 
 impl Card for Cable {
@@ -30,6 +32,12 @@ impl Card for Cable {
     }
     fn send(&mut self, frame: &[u8]) {
         self.sent += 1;
+        if frame.get(47) == Some(&2) && frame[23] == 6 {
+            self.again.push((self.sent + 3, frame.to_vec()));
+        }
+        if let Some(i) = self.again.iter().position(|a| a.0 == self.sent) {
+            let _ = self.to.send(self.again.remove(i).1);
+        }
         if self.loses == 0 || !self.sent.is_multiple_of(self.loses) {
             let _ = self.to.send(frame.to_vec());
         }
@@ -38,7 +46,14 @@ impl Card for Cable {
 
 fn cable(loses: usize) -> [Cable; 2] {
     let ((to_b, from_a), (to_a, from_b)) = (channel(), channel());
-    [(1, from_b, to_b), (2, from_a, to_a)].map(|(address, from, to)| Cable { address, from, to, loses, sent: 0 })
+    [(1, from_b, to_b), (2, from_a, to_a)].map(|(address, from, to)| Cable {
+        address,
+        from,
+        to,
+        loses,
+        sent: 0,
+        again: Vec::new(),
+    })
 }
 
 type Output = Arc<Mutex<Vec<u8>>>;
