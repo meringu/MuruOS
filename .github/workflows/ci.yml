@@ -13,9 +13,9 @@ jobs:
       - name: Toolchain
         run: |
           rustup show
-          rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat wasm32-wasip1
+          rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat riscv64imac-unknown-none-elf wasm32-wasip1
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-misc ovmf
       - name: Format
         run: for w in . crates/kernel-*; do (cd "$w" && cargo fmt --all --check) || exit 1; done
       - name: Clippy
@@ -30,6 +30,8 @@ jobs:
         run: cargo xtask test-boot-i686
       - name: Boot aarch64 virt
         run: cargo xtask test-boot-aarch64 --platform virt
+      - name: Boot riscv64
+        run: cargo xtask test-boot-riscv64
       - name: Boot Raspberry Pi 3 (QEMU raspi3b)
         run: cargo xtask test-boot-aarch64 --platform rpi3
       - name: Build Raspberry Pi 4

@@ -11,8 +11,6 @@ mod platform;
 mod time;
 mod uart;
 #[cfg(feature = "virt")]
-mod virtio;
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
@@ -57,6 +55,9 @@ struct Aarch64Host {
     date: u64,
 }
 
+#[cfg(feature = "virt")]
+const VIRTIO: muru_core::virtio::Bus = muru_core::virtio::Bus::Memory { first: 0x0a00_0000, step: 0x200, places: 32 };
+
 impl Host for Aarch64Host {
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
@@ -77,11 +78,14 @@ impl Host for Aarch64Host {
         time::count()
     }
     fn random(&mut self, out: &mut [u8]) -> bool {
+        #[cfg(feature = "virt")]
+        return time::random(out) || VIRTIO.random(out);
+        #[cfg(not(feature = "virt"))]
         time::random(out)
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         #[cfg(feature = "virt")]
-        return virtio::find_disks();
+        return VIRTIO.disks();
         #[cfg(not(feature = "virt"))]
         Vec::new()
     }
@@ -90,7 +94,7 @@ impl Host for Aarch64Host {
     }
     #[cfg(feature = "virt")]
     fn card(&mut self) -> Option<Box<dyn muru_core::net::Card>> {
-        virtio::find_card().map(|c| Box::new(c) as _)
+        VIRTIO.card()
     }
     fn shutdown(&mut self) -> ! {
         console_write(b"\nPowering off.\n");

@@ -2,7 +2,8 @@
 
 A small operating system whose programs are WebAssembly. The kernel is Rust, and the shell and the programs are written in
 [Murulang](https://murulang.henare.dev). Its compiler is included, so you can write, compile and run programs on
-MuruOS. It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs and 64-bit ARM (QEMU and Raspberry Pi 3).
+MuruOS. It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs, 64-bit ARM (QEMU and Raspberry Pi 3) and 64-bit RISC-V
+(QEMU).
 
 **Try it in your browser: https://muruos.henare.dev**
 
@@ -29,19 +30,18 @@ two
   compiled from other languages for `wasm32-wasip1` run too.
 
 - **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk, encrypts
-  what you choose with a passphrase, and
-  sends what changed to another computer. If the power fails, files are as they were at the last `sync`, which happens
+  what you choose with a passphrase, and sends what changed to another computer. If the power fails, files are as they were at the last `sync`, which happens
   whenever all programs wait. [How it works](docs/files.md)
 
-Disks can be IDE or, on ARM, virtio. The network needs an NE2000 card or, on ARM, a virtio one: those that emulators have. There is no driver yet for
-SATA, NVMe, USB or SD cards, USB keyboards or other network cards. It hasn't been tried on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
+Disks and network cards can be virtio, which virtual machines have, and on PCs also IDE disks and an NE2000 card. There is no
+driver yet for SATA, NVMe, USB or SD cards, USB keyboards or other network cards. It hasn't been tried on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
 
 ## Build and run
 
-`rustup` installs the toolchain in `rust-toolchain.toml`. The kernels need two more targets:
+`rustup` installs the toolchain in `rust-toolchain.toml`. The kernels need three more targets:
 
 ```sh
-rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat
+rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat riscv64imac-unknown-none-elf
 ```
 
 ```sh
@@ -50,6 +50,7 @@ cargo xtask run                          # a PC in a QEMU window
 cargo xtask test-boot                    # start a UEFI PC in QEMU and type commands; --bios for BIOS
 cargo xtask test-boot-i686               # the same for the 32-bit kernel
 cargo xtask test-boot-aarch64            # the same for ARM; --platform rpi3 for a Raspberry Pi 3
+cargo xtask test-boot-riscv64            # the same for RISC-V
 cargo xtask image                        # disk images for a USB stick
 cargo xtask pi-image --platform rpi3     # files for the SD card of a Raspberry Pi
 cargo xtask disk home.img                # an empty disk for MuruOS

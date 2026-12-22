@@ -11,6 +11,8 @@
 //!   web                 build the static site in target/web (page + i686 kernel + v86)
 //!   kernel-aarch64 [--platform virt|rpi3|rpi4]       build the aarch64 kernel
 //!   pi-image --platform rpi3|rpi4                    kernel8.img + config.txt for an SD card
+//!   kernel-riscv64      build the riscv64 kernel, for QEMU's machine `virt`
+//!   run-riscv64 / test-boot-riscv64                  the same as for aarch64
 //!   run-aarch64 / test-boot-aarch64 [--platform ..]  QEMU (virt, or raspi3b for rpi3)
 
 use std::fs;
@@ -130,7 +132,7 @@ fn images() -> (PathBuf, PathBuf) {
 
 // --- QEMU: use a local one if there is one, otherwise a container ---
 
-const QEMU_IMAGE: &str = "muruos-qemu:1";
+const QEMU_IMAGE: &str = "muruos-qemu:2";
 
 fn have(cmd: &str) -> bool {
     Command::new(cmd).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
@@ -223,6 +225,18 @@ fn network(card: &str) -> [String; 4] {
     ["-netdev".into(), format!("user,id=net,{server}"), "-device".into(), format!("{card},netdev=net")]
 }
 
+/// Virtio disks, network card and random numbers. `bus` is "device" for those at fixed addresses, or "pci".
+fn virtio(bus: &str, disks: &[String]) -> Vec<String> {
+    let mut args = network(&format!("virtio-net-{bus}")).to_vec();
+    args.extend(["-device".into(), format!("virtio-rng-{bus}")]);
+    for (n, disk) in disks.iter().enumerate() {
+        args.extend(["-drive".into(), format!("if=none,id=home{n},format=raw,file={disk}")]);
+        args.extend(["-device".into(), format!("virtio-blk-{bus},drive=home{n}")]);
+    }
+    args
+}
+
+/// With a BIOS it is an older computer, with IDE disks and an NE2000. With UEFI it is a virtual machine with virtio.
 fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, disks: &[String]) -> Vec<String> {
     let mut args: Vec<String> = vec!["-m".into(), "512M".into(), "-serial".into(), serial.into(), "-no-reboot".into()];
     if !display {
@@ -231,8 +245,13 @@ fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, disks: &[String]
     if !bios {
         args.extend(["-drive".into(), format!("if=pflash,format=raw,readonly=on,file={fw}")]);
     }
-    args.extend(network("ne2k_pci"));
-    args.extend(drives(disks));
+    if bios {
+        args.extend(network("ne2k_pci"));
+        args.extend(drives(disks));
+    } else {
+        args.extend(drives(&disks[..1]));
+        args.extend(virtio("pci", &disks[1..]));
+    }
     args
 }
 
@@ -253,7 +272,7 @@ fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) ->
             .stdin(Stdio::piped())
             .spawn()
             .expect("docker build");
-        b.stdin.take().unwrap().write_all(b"FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
+        b.stdin.take().unwrap().write_all(b"FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-misc ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
         assert!(b.wait().unwrap().success(), "docker build failed");
     }
     let _ = Command::new("docker").args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -298,12 +317,18 @@ fn qemu_aarch64(elf: &Path, homes: &[&Path], platform: &str, serial: &str) -> Co
         let mut args: Vec<String> = machine.iter().map(|s| s.to_string()).collect();
         args.extend(["-display", "none", "-serial", serial, "-no-reboot", "-kernel", &files[0]].map(String::from));
         if virt {
-            args.extend(network("virtio-net-device"));
+            args.extend(virtio("device", disks));
         }
-        for (n, disk) in disks.iter().enumerate() {
-            args.extend(["-drive".into(), format!("if=none,id=home{n},format=raw,file={disk}")]);
-            args.extend(["-device".into(), format!("virtio-blk-device,drive=home{n}")]);
-        }
+        args
+    })
+}
+
+fn qemu_riscv64(elf: &Path, homes: &[&Path], serial: &str) -> Command {
+    qemu("qemu-system-riscv64", &[(elf, "/kernel.elf")], homes, |files, disks| {
+        let machine = ["-M", "virt", "-bios", "none", "-m", "512M", "-global", "virtio-mmio.force-legacy=false"];
+        let mut args: Vec<String> = machine.map(String::from).into();
+        args.extend(["-display", "none", "-serial", serial, "-no-reboot", "-kernel", &files[0]].map(String::from));
+        args.extend(virtio("device", disks));
         args
     })
 }
@@ -394,6 +419,17 @@ fn kernel_aarch64(platform: &str) -> PathBuf {
     out
 }
 
+fn kernel_riscv64() -> PathBuf {
+    initramfs(false);
+    let dir = root().join("crates/kernel-riscv64");
+    let target = "riscv64imac-unknown-none-elf";
+    run(Command::new("cargo").current_dir(&dir).args(["build", "--release", "--target", target]));
+    let out = root().join("target/images/muruos-riscv64.elf");
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    fs::copy(dir.join("target").join(target).join("release/muruos-riscv64"), &out).unwrap();
+    out
+}
+
 /// Raspberry Pi SD card contents: kernel8.img + config.txt (copy next to the firmware files).
 fn pi_image(platform: &str) -> PathBuf {
     let elf = kernel_aarch64(platform);
@@ -420,6 +456,11 @@ fn test_boot_aarch64(platform: &str) {
     let elf = kernel_aarch64(platform);
     let machine = |disks: &[&Path]| qemu_aarch64(&elf, disks, platform, "stdio");
     drive(&machine, &format!("aarch64 {platform}"), platform == "virt", platform == "virt");
+}
+
+fn test_boot_riscv64() {
+    let elf = kernel_riscv64();
+    drive(&|disks| qemu_riscv64(&elf, disks, "stdio"), "riscv64", true, true);
 }
 
 fn test_boot(bios: bool) {
@@ -600,8 +641,16 @@ fn main() {
             cleanup();
         }
         Some("test-boot-aarch64") => test_boot_aarch64(&platform),
+        Some("kernel-riscv64") => println!("{}", kernel_riscv64().display()),
+        Some("run-riscv64") => {
+            let home = home_disk();
+            run(&mut qemu_riscv64(&kernel_riscv64(), &[&home], "stdio"));
+            keep_disks(&[&home]);
+            cleanup();
+        }
+        Some("test-boot-riscv64") => test_boot_riscv64(),
         _ => {
-            eprintln!("usage: cargo xtask <userland|initramfs|kernel|image|run|test-boot> [--bios]\n       cargo xtask <kernel-aarch64|pi-image|run-aarch64|test-boot-aarch64> [--platform virt|rpi3|rpi4]\n       cargo xtask <test-boot-i686|web>\n       cargo xtask disk FILE");
+            eprintln!("usage: cargo xtask <userland|initramfs|kernel|image|run|test-boot> [--bios]\n       cargo xtask <kernel-aarch64|pi-image|run-aarch64|test-boot-aarch64> [--platform virt|rpi3|rpi4]\n       cargo xtask <kernel-riscv64|run-riscv64|test-boot-riscv64>\n       cargo xtask <test-boot-i686|web>\n       cargo xtask disk FILE");
             std::process::exit(2);
         }
     }

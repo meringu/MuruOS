@@ -9,12 +9,13 @@ another one or of the kernel.
 
 | Folder | |
 |---|---|
-| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), IDE disks (`ata`), the network (`net`) and a card for it (`ne2k`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), the network (`net`), IDE disks (`ata`), a network card (`ne2k`), virtio devices (`virtio`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/fs` | `muru-fs`, the file system; [files.md](files.md) |
 | `crates/crypto` | `muru-crypto`, random numbers and TLS |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
 | `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
+| `crates/kernel-riscv64` | QEMU `virt`; [hardware.md](hardware.md) lists what it needs |
 | `userland` | the programs and the shell, in Murulang; `docs/programs.md` |
 | `crates/muru` | `/bin/muru`, the Murulang compiler: the one program in Rust |
 | `crates/userland` | builds both |
@@ -48,7 +49,7 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, disk
 - **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C and ctrl-D), so that it is the same for every
   program and on every console. The shell asks for single keys and edits its line itself.
 - **Memory.** On x86 the kernel uses the largest free region that the boot loader reports. On aarch64 it is always the
-  256 MB after the kernel.
+  256 MB after the kernel, and on riscv64 the first 256 MB of the machine.
 
 ## The disk
 
@@ -57,8 +58,7 @@ too. The image that the kernel starts with is unpacked onto the disk once for ea
 
 - **Devices.** `/dev` has `null`, `zero`, `random`, `urandom` and `tty`.
 - **Memory.** A cache of 1/16 of the memory, at most 64 MB, has the blocks that were used last.
-- **Drivers.** `ata` in `crates/core` for the IDE ports of PCs, which QEMU and v86 have, and `virtio` in the aarch64 kernel
-  for QEMU `virt`.
+- **Drivers.** `ata` for the IDE ports of PCs, which QEMU and v86 have, and `virtio` for virtual machines.
 - **The website** gives v86 a disk of 1 GB and stores the parts of it that were written in the browser's IndexedDB. A second
   tab gets an empty disk that isn't stored.
 
@@ -71,7 +71,7 @@ Unix. `localhost` is this computer, also without a card. A program calls `dial` 
 gets a descriptor to read from and write to like a pipe. If the other computer can't be found or reached within 15 seconds,
 that is an error. `lib/system.muru` has this as `connect!`, and `/bin/fetch` speaks HTTP over it.
 
-- **Cards.** `ne2k` for NE2000 on PCI, which QEMU and v86 have. On QEMU `virt`, virtio. The kernel looks for frames
+- **Cards.** `ne2k` for NE2000 on PCI, which QEMU and v86 have, and `virtio`. The kernel looks for frames
   whenever it has been through all programs, so there are no interrupts.
 - **The website.** A page can't open TCP connections. v86 answers on port 80 itself, and turns each HTTP request into a
   `fetch` of the browser, which works for servers that send `Access-Control-Allow-Origin`.
@@ -90,8 +90,14 @@ arithmetic slow there. A program calls `encrypt` for a connection that it has, a
   Servers that only have TLS 1.2 are refused.
 - **Certificates** are checked for the name, the time and the signatures, up to the authorities that Mozilla trusts. Files
   `/etc/certificates/*.pem` add others. Revoked certificates aren't noticed.
-- **Random numbers** come from ChaCha20. Its key is mixed from the instruction of the processor for this (RDRAND, RNDR) if
-  there is one, the clocks, the times at which keys are pressed, and `/etc/seed`, which each start replaces.
+- **Random numbers** come from ChaCha20. Its key is mixed from the instruction of the processor for this (RDRAND, RNDR) or a
+  virtio device, the clocks, the times at which keys are pressed, and `/etc/seed`, which each start replaces.
+
+## Virtio
+
+`virtio` in `crates/core` has disks, network cards and random numbers, as virtio 1.0 describes them. On ARM and RISC-V their
+registers are at fixed addresses. On PCs `pci` finds them, also behind bridges, and the registers are reached through the
+configuration of the device, because their memory can be far above 4 GB. The kernel tells the devices not to interrupt it.
 
 ## Missing
 

@@ -1,7 +1,7 @@
 # Starting MuruOS on hardware
 
-**It hasn't been tried on real hardware yet.** GitHub Actions starts it in QEMU as a BIOS PC, a UEFI PC, a 32-bit PC, an ARM
-`virt` machine and a Raspberry Pi 3. Have a serial cable ready for the first try.
+**It hasn't been tried on real hardware yet.** GitHub Actions starts it in QEMU as a BIOS PC, a UEFI PC, a 32-bit PC, ARM
+and RISC-V `virt` machines and a Raspberry Pi 3. Have a serial cable ready for the first try.
 
 ## x86_64 PC
 
@@ -16,6 +16,7 @@ sudo dd if=target/images/muruos-x86_64-uefi.img of=/dev/sdX bs=4M conv=fsync   #
 - Input: PS/2 keyboard, or the serial port. A USB keyboard works only where the firmware emulates PS/2 after boot.
 - Files are kept only on a disk at the old IDE ports, which has to be made for MuruOS: `cargo xtask disk
   home.img`, then `dd` as above. This erases that disk. SATA, NVMe and USB disks have no driver yet.
+  In a virtual machine, use a virtio disk.
 - Try it first in QEMU: `cargo xtask run` (or `--bios`); `cargo xtask test-boot` is the scripted check.
 
 ## Raspberry Pi 3 / Zero 2 W / 4 / 400 / CM4
@@ -38,7 +39,18 @@ yet, so type on the serial console.
 
 `cargo xtask run-aarch64` (QEMU virt) or `--platform rpi3`.
 
+## RISC-V
+
+`cargo xtask kernel-riscv64` writes `target/images/muruos-riscv64.elf`, for QEMU's `virt` machine and others with the same
+devices at the same addresses. `cargo xtask run-riscv64` starts it.
+
+- The kernel is loaded at 0x80000000 and starts there in machine mode, without firmware. It uses the memory up to 0x90000000.
+- It needs the instructions of RV64IMAC, and the control registers `mhartid`, `mtvec` and `mie`, and `mcause`, `mepc` and
+  `mtval` after an error. It uses one processor, and turns interrupts off. The timer (CLINT) wakes it from `wfi`.
+- Serial port: a 16550 at 0x10000000. Clock: goldfish RTC at 0x101000. Virtio 1.0 devices: 0x10001000 to 0x10008000.
+  Writing 0x5555 to 0x100000 turns the machine off.
+
 ## Tooling
 
-`cargo xtask` uses a local `qemu-system-*` if there is one, otherwise a Debian container (`muruos-qemu:1`) built
+`cargo xtask` uses a local `qemu-system-*` if there is one, otherwise a Debian container (`muruos-qemu:2`) built
 on first use. Images are copied into the container with `docker cp`, so it also works with a remote Docker daemon.

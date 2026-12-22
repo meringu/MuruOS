@@ -1,7 +1,8 @@
 //! The network card NE2000 on PCI, which QEMU and v86 have. The kernel asks it for what has arrived.
 
 use crate::net::Card;
-use crate::port::{read32, read8, read_all, write32, write8, write_all};
+use crate::pci;
+use crate::port::{read8, read_all, write8, write_all};
 use alloc::vec::Vec;
 
 const COMMAND: u16 = 0;
@@ -37,28 +38,11 @@ pub struct Ne2k {
     address: [u8; 6],
 }
 
-/// The first card on the PCI bus
+/// The first one
 pub fn find() -> Option<Ne2k> {
-    for slot in 0..32u32 {
-        let place = |at: u32| 0x8000_0000 | slot << 11 | at;
-        let read = |at| {
-            write32(0xcf8, place(at));
-            read32(0xcfc)
-        };
-        if read(0) != 0x8029_10ec {
-            continue;
-        }
-        let port = (read(0x10) & 0xfffc) as u16;
-        if port == 0 {
-            continue;
-        }
-        // Let it answer on its ports.
-        let command = read(4) | 1;
-        write32(0xcf8, place(4));
-        write32(0xcfc, command);
-        return Some(Ne2k::start(port));
-    }
-    None
+    let card = pci::all().into_iter().find(|f| f.get(0) == 0x8029_10ec && f.get(0x10) & 0xfffc != 0)?;
+    card.enable();
+    Some(Ne2k::start((card.get(0x10) & 0xfffc) as u16))
 }
 
 impl Ne2k {

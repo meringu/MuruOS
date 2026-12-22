@@ -21,6 +21,7 @@ use muru_core::ne2k;
 use muru_core::net::Card;
 use muru_core::pc::{self, Clock};
 use muru_core::process::Kernel;
+use muru_core::virtio::Bus;
 use spin::Mutex;
 
 #[global_allocator]
@@ -92,16 +93,18 @@ impl Host for I686Host {
         pc::ticks()
     }
     fn random(&mut self, out: &mut [u8]) -> bool {
-        pc::random(out)
+        pc::random(out) || Bus::Pci.random(out)
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
-        ata::find()
+        let mut disks = ata::find();
+        disks.extend(Bus::Pci.disks());
+        disks
     }
     fn memory(&self) -> usize {
         ALLOCATOR.lock().size()
     }
     fn card(&mut self) -> Option<Box<dyn Card>> {
-        ne2k::find().map(|c| Box::new(c) as _)
+        ne2k::find().map(|c| Box::new(c) as _).or_else(|| Bus::Pci.card())
     }
     fn shutdown(&mut self) -> ! {
         unsafe {

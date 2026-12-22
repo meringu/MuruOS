@@ -15,9 +15,12 @@ pub mod ne2k;
 pub mod net;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod pc;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod pci;
 pub mod pipe;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod port;
 pub mod process;
 pub mod tty;
+pub mod virtio;
 pub mod wasi;

@@ -24,6 +24,7 @@ use muru_core::ne2k;
 use muru_core::net::Card;
 use muru_core::pc::{self, Clock};
 use muru_core::process::Kernel;
+use muru_core::virtio::Bus;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
 
@@ -88,16 +89,18 @@ impl Host for X86Host {
         pc::ticks()
     }
     fn random(&mut self, out: &mut [u8]) -> bool {
-        pc::random(out)
+        pc::random(out) || Bus::Pci.random(out)
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
-        ata::find()
+        let mut disks = ata::find();
+        disks.extend(Bus::Pci.disks());
+        disks
     }
     fn memory(&self) -> usize {
         ALLOCATOR.lock().size()
     }
     fn card(&mut self) -> Option<Box<dyn Card>> {
-        ne2k::find().map(|c| Box::new(c) as _)
+        ne2k::find().map(|c| Box::new(c) as _).or_else(|| Bus::Pci.card())
     }
     fn shutdown(&mut self) -> ! {
         unsafe {
@@ -138,7 +141,9 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
         .max_by_key(|r| r.end - r.start)
         .expect("no usable memory");
     let size = ((region.end - region.start) as usize).min(2 << 30);
-    unsafe { ALLOCATOR.lock().init((offset + region.start) as *mut u8, size) };
+    let start = (offset + region.start) as usize;
+    unsafe { ALLOCATOR.lock().init(start as *mut u8, size) };
+    muru_core::virtio::set_memory(start, size, region.start as usize);
 
     println!("MuruOS 0.3 on x86_64: {} MiB heap", size >> 20);
 
