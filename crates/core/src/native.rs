@@ -10,7 +10,7 @@ use core::cell::RefCell;
 pub use muru_native::Code;
 use muru_native::{Module, Problem, Program, Stop};
 
-/// Memory of the kernel, on processors that don't need to be told about new code
+/// Memory of the kernel
 struct Bytes(Vec<u8>);
 
 impl Code for Bytes {
@@ -21,6 +21,10 @@ impl Code for Bytes {
 
 /// Leaves code where it is. The kernel has to have made all of its memory one where code can run.
 pub fn in_place(code: Vec<u8>) -> Box<dyn Code> {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        muru_native::flush(code.as_ptr() as usize, code.len())
+    };
     Box::new(Bytes(code))
 }
 

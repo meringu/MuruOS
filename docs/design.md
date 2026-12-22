@@ -2,10 +2,10 @@
 
 The user space of MuruOS is WebAssembly. A program is a WASI preview 1 command, and a WASI import is the system call.
 There is no ring 3, no page table per program and no ELF loader. Every memory access is checked, so a program can't read
-or change the memory of another one or of the kernel. On PCs the kernel compiles programs to machine code, with these
-checks in it. The other kernels contain an interpreter, [wasmi](https://github.com/wasmi-labs/wasmi). On the processor
-of [Circuits](https://github.com/meringu/circuits) neither is needed: it runs WebAssembly itself, and makes the same
-checks.
+or change the memory of another one or of the kernel. On 64-bit PCs and on ARM the kernel compiles programs to machine
+code, with these checks in it. The 32-bit kernel and the one for RISC-V contain an interpreter,
+[wasmi](https://github.com/wasmi-labs/wasmi). On the processor of [Circuits](https://github.com/meringu/circuits)
+neither is needed: it runs WebAssembly itself, and makes the same checks.
 
 ## Layout
 
@@ -131,8 +131,9 @@ and write to like a pipe. If the other computer can't be found or reached within
 ### Encryption
 
 `crates/crypto` has TLS 1.3 with [rustls](https://github.com/rustls/rustls) and the ciphers of
-[RustCrypto](https://github.com/RustCrypto). It is in the kernel because most boards interpret programs, which would
-make the arithmetic slow there. A program calls `encrypt` for a connection that it has, and reads and writes as before.
+[RustCrypto](https://github.com/RustCrypto). It is in the kernel because two of the kernels interpret programs, which
+would make the arithmetic slow there. A program calls `encrypt` for a connection that it has, and reads and writes as
+before.
 
 - **Keys** are agreed on with X25519MLKEM768, X25519 or P-256, and the data is encrypted with ChaCha20-Poly1305 or
   AES-GCM. Servers that only have TLS 1.2 are refused.

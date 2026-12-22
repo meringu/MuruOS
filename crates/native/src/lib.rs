@@ -9,9 +9,12 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "aarch64")]
+mod a64;
 mod asm;
 mod compile;
 mod operation;
+#[cfg(target_arch = "x86_64")]
 mod x64;
 
 use alloc::boxed::Box;
@@ -25,11 +28,31 @@ use wasmparser::{
     ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, Operator, Payload, TypeRef, ValidPayload,
 };
 
+#[cfg(target_arch = "x86_64")]
 type Processor = x64::X64;
+#[cfg(target_arch = "aarch64")]
+type Processor = a64::A64;
 
 /// Memory with code that can run. It stays where it is.
 pub trait Code {
     fn address(&self) -> usize;
+}
+
+/// Tells the processor that there is new code. ARM keeps instructions apart from data.
+///
+/// # Safety
+/// The addresses have to belong to memory.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn flush(start: usize, size: usize) {
+    use core::arch::asm;
+    // No processor has shorter lines than this.
+    let lines = || (start & !15..start + size).step_by(16);
+    unsafe {
+        lines().for_each(|at| asm!("dc cvau, {}", in(reg) at));
+        asm!("dsb ish");
+        lines().for_each(|at| asm!("ic ivau, {}", in(reg) at));
+        asm!("dsb ish", "isb");
+    }
 }
 
 /// Puts code into memory where it can run.
@@ -56,8 +79,10 @@ pub enum Stop {
 /// The size of the stack in values, at first and at most
 const STACK: usize = 2048;
 const MOST_STACK: usize = 1 << 20;
-/// Space for return addresses besides one for each value
-const MORE_RETURNS: usize = 8;
+/// The size of the stack of return addresses, for a stack of so many values. Each call needs at least one value.
+const fn returns(values: usize) -> usize {
+    (values * Processor::RETURN).div_ceil(16) + 4
+}
 const PAGE: usize = 65536;
 /// The type of an entry of the table that is empty
 const NOTHING: u64 = u64::MAX;
@@ -86,7 +111,8 @@ pub struct Program {
     shared: Vec<u64>,
     memory: Vec<u8>,
     values: Vec<u64>,
-    returns: Vec<u64>,
+    /// ARM wants it at multiples of 16 bytes.
+    returns: Vec<u128>,
 }
 
 fn wrong(e: impl ToString) -> Problem {
@@ -299,7 +325,7 @@ impl Program {
         block.extend(&module.globals);
         block[shared::TABLE as usize / 8] = module.table.as_ptr() as u64;
         block[shared::TABLE_LENGTH as usize / 8] = module.table.len() as u64;
-        let (values, returns) = (alloc::vec![0; STACK], alloc::vec![0; STACK + MORE_RETURNS]);
+        let (values, returns) = (alloc::vec![0; STACK], alloc::vec![0; returns(STACK)]);
         Some(Program { module, shared: block, memory, values, returns })
     }
 
@@ -319,7 +345,7 @@ impl Program {
         }
         self.values[..params].copy_from_slice(arguments);
         let last = self.returns.len() - 1;
-        self.returns[last] = (self.module.code.address() + self.module.stubs.done) as u64;
+        self.returns[last] = (self.module.code.address() + self.module.stubs.done) as u128;
         self.set(shared::NEXT, (self.module.code.address() + at) as u64);
         self.set(shared::RETURNS, &raw const self.returns[last] as u64);
         self.set(shared::FRAME, self.values.as_ptr() as u64);
@@ -406,18 +432,19 @@ impl Program {
             return false;
         }
         let frame = self.get(shared::FRAME) as usize - self.values.as_ptr() as usize;
-        let used = (self.returns.as_ptr_range().end as usize - self.get(shared::RETURNS) as usize) / 8;
-        let mut returns = Vec::new();
-        if returns.try_reserve_exact(size + MORE_RETURNS).is_err() || self.values.try_reserve_exact(size / 2).is_err() {
+        let used = self.returns.as_ptr_range().end as usize - self.get(shared::RETURNS) as usize;
+        let (mut new, count) = (Vec::new(), returns(size));
+        if new.try_reserve_exact(count).is_err() || self.values.try_reserve_exact(size / 2).is_err() {
             // The values may be somewhere else now, but the program ends.
             return false;
         }
-        returns.resize(size + MORE_RETURNS, 0);
-        let end = returns.len();
-        returns[end - used..].copy_from_slice(&self.returns[self.returns.len() - used..]);
-        self.returns = returns;
+        new.resize(count, 0);
+        // On x86_64 the last one can be half used.
+        let words = used.div_ceil(16);
+        new[count - words..].copy_from_slice(&self.returns[self.returns.len() - words..]);
+        self.returns = new;
         self.values.resize(size, 0);
-        self.set(shared::RETURNS, &raw const self.returns[end - used] as u64);
+        self.set(shared::RETURNS, (self.returns.as_ptr_range().end as usize - used) as u64);
         self.set(shared::FRAME, self.values.as_ptr() as u64 + frame as u64);
         self.set(shared::LIMIT, self.values.as_ptr_range().end as u64);
         true

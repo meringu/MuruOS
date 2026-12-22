@@ -260,6 +260,8 @@ impl Asm for X64 {
     const FLOAT_POOL: &'static [u8] = &[0, 1, 2, 3, 4, 5, 6];
     const FLOAT_PINNED: &'static [u8] = &[7, 8, 9, 10, 11, 12, 13];
 
+    const RETURN: usize = 8;
+
     fn code(&mut self) -> &mut Vec<u8> {
         &mut self.code
     }

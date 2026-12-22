@@ -28,5 +28,9 @@ pub fn place(code: Vec<u8>) -> Box<dyn Code> {
     let at = unsafe { mmap(std::ptr::null_mut(), code.len(), READ_WRITE_RUN, PRIVATE_WITHOUT_FILE, -1, 0) };
     assert!(at as isize != -1);
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at.cast(), code.len()) };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        muru_native::flush(at as usize, code.len())
+    };
     Box::new(Pages(at, code.len()))
 }

@@ -160,6 +160,8 @@ pub trait Asm: Default {
     const PINNED: &'static [u8];
     const FLOAT_POOL: &'static [u8];
     const FLOAT_PINNED: &'static [u8];
+    /// How many bytes a call puts on the stack of return addresses
+    const RETURN: usize;
 
     fn code(&mut self) -> &mut Vec<u8>;
     fn here(&mut self) -> usize {

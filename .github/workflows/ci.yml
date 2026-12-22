@@ -36,3 +36,14 @@ jobs:
         run: cargo xtask test-boot-aarch64 --platform rpi3
       - name: Build Raspberry Pi 4
         run: cargo xtask kernel-aarch64 --platform rpi4
+  # Compiled programs on a real ARM processor
+  test-arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain
+        run: |
+          rustup show
+          rustup target add wasm32-wasip1
+      - name: Compiler to machine code, kernel core, shell and programs
+        run: cargo test -p muru-native -p muru-core

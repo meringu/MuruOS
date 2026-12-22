@@ -8,7 +8,7 @@ description = "Architecture-independent parts of MuruOS: files, WASI, programs, 
 default = ["interpreter"]
 # The engine for programs that works on every processor. A kernel with another one can leave it out.
 interpreter = ["dep:wasmi"]
-# The engine that compiles programs to machine code, for x86_64
+# The engine that compiles programs to machine code, for x86_64 and aarch64
 native = ["dep:muru-native", "interpreter"]
 
 [dependencies]

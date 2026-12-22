@@ -25,6 +25,9 @@ _start:
     mov   x3, #3
     msr   cnthctl_el2, x3
     msr   cntvoff_el2, xzr
+    // Instructions for floats don't lead to EL2.
+    mov   x3, #0x33ff
+    msr   cptr_el2, x3
     eret
 1:
     mov   x3, #(3 << 20)

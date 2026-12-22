@@ -15,9 +15,11 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
 use muru_core::console::Console;
+use muru_core::engine::Engine;
 use muru_core::fbcon::{Framebuffer, PixelFormat};
 use muru_core::files::Disk;
 use muru_core::host::Host;
+use muru_core::native::{self, Native};
 use muru_core::process::Kernel;
 use platform::p;
 use spin::Mutex;
@@ -58,6 +60,9 @@ struct Aarch64Host {
 const VIRTIO: muru_core::virtio::Bus = muru_core::virtio::Bus::Memory { first: 0x0a00_0000, step: 0x200, places: 32 };
 
 impl Host for Aarch64Host {
+    fn engine(&mut self) -> Box<dyn Engine> {
+        Box::new(Native::new(native::in_place))
+    }
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
     }
