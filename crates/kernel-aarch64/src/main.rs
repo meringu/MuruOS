@@ -10,7 +10,6 @@ mod mmu;
 mod platform;
 mod time;
 mod uart;
-#[cfg(feature = "virt")]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
