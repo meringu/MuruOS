@@ -71,6 +71,8 @@ struct Program {
     woken: bool,
     /// How long it has run, in nanoseconds
     time: u64,
+    /// When it went to another core, if it is there
+    away: Option<u64>,
     /// None once it has ended, which closes its files and frees its memory.
     run: Option<Running>,
 }
@@ -210,13 +212,16 @@ impl Kernel {
                 i += 1;
             }
             let status = self.take_status(id);
-            self.sys.settle(!any || status.is_some());
+            let away = self.programs.iter().any(|p| p.away.is_some());
+            self.sys.settle(!any && !away || status.is_some());
             if let Some(status) = status {
                 return status;
             }
             // Nobody will ask how these ended.
             self.programs.retain(|p| p.parent != 0 || p.id == id || p.run.is_some());
-            if !any {
+            if away && !any {
+                core::hint::spin_loop();
+            } else if !any {
                 self.sys.host.idle();
             }
         }
@@ -392,7 +397,7 @@ impl Kernel {
                         State::Waiting(_) if p.id != own => 'S',
                         _ => 'R',
                     };
-                    let kilobytes = code.memory().len() / 1024;
+                    let kilobytes = code.size() / 1024;
                     let (time, behind) = (p.time / 1_000_000, proc.behind as u8);
                     let args = proc.args.join(" ").replace(['\t', '\n'], " ");
                     let user = proc.user as u64;
@@ -464,6 +469,7 @@ impl Kernel {
             stopped: false,
             woken: false,
             time: 0,
+            away: None,
             run: Some(Running { code, proc }),
         });
         Ok(id)
@@ -537,9 +543,18 @@ impl Kernel {
         let ran = code.run(SHARE, &mut |number, args, memory| calls.call(number, args, memory, proc, &mut later));
         mem::swap(&mut proc.sys, &mut self.sys);
         self.sys.fs.set_user(ROOT);
-        self.programs[i].time += self.sys.host.monotonic_ns().saturating_sub(began);
+        let now = self.sys.host.monotonic_ns();
+        let was_away = self.programs[i].away.take();
+        if ran == Ran::Away {
+            // Until it comes back, every turn ends here.
+            self.programs[i].away = was_away.or(Some(began));
+            self.programs[i].state = State::Ready;
+            self.programs[i].run = Some(run);
+            return was_away.is_none();
+        }
+        self.programs[i].time += now.saturating_sub(was_away.unwrap_or(began));
         let next = match (ran, later) {
-            (Ran::Share, _) => Ok(State::Ready),
+            (Ran::Share | Ran::Away, _) => Ok(State::Ready),
             (Ran::Later, Some(request)) => Ok(State::Waiting(request)),
             (Ran::Later, None) => unreachable!("a call says what it waits for"),
             (Ran::Ended(status), _) => Err(status & 0xff),

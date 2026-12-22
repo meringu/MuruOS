@@ -1,5 +1,6 @@
 //! What runs the programs of the tests
 
+use muru_core::cores::Cores;
 use muru_core::engine::Engine;
 use muru_core::interpreter::Interpreter;
 use muru_core::native::{Code, Native};
@@ -36,11 +37,30 @@ pub fn place(code: Vec<u8>) -> Box<dyn Code> {
     Box::new(Pages(at, size))
 }
 
+/// Threads that do what the other cores of a computer do
+#[allow(dead_code)]
+pub fn cores(count: usize) -> &'static Cores {
+    let cores: &'static Cores = Box::leak(Box::new(Cores::new(|| {})));
+    for _ in 0..count {
+        std::thread::spawn(|| cores.serve(|| std::thread::sleep(std::time::Duration::from_micros(50))));
+    }
+    while cores.count() < count {
+        std::thread::yield_now();
+    }
+    cores
+}
+
 /// Compiles programs, or interprets them if `MURU_ENGINE` is `interpreter`.
 #[allow(dead_code)]
 pub fn engine() -> Box<dyn Engine> {
+    engine_with(2)
+}
+
+/// The same with so many other cores
+#[allow(dead_code)]
+pub fn engine_with(count: usize) -> Box<dyn Engine> {
     if std::env::var("MURU_ENGINE").is_ok_and(|e| e == "interpreter") {
         return Box::new(Interpreter);
     }
-    Box::new(Native::new(place))
+    Box::new(Native::new(place).with_cores(cores(count)))
 }

@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+mod cores;
 mod cpu;
 mod input;
 mod serial;
@@ -75,7 +76,7 @@ struct X86Host {
 
 impl Host for X86Host {
     fn engine(&mut self) -> Box<dyn Engine> {
-        Box::new(Native::new(native::in_place))
+        Box::new(Native::new(native::in_place).with_cores(&cores::CORES))
     }
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
@@ -158,9 +159,11 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
     }
     muru_core::memory::set(start, size, region.start as usize);
 
-    println!("MuruOS 0.3 on x86_64: {} MiB heap", size >> 20);
+    let mut clock = Clock::start();
+    cores::start(boot_info.rsdp_addr.into_option(), offset, &boot_info.memory_regions, &mut clock);
+    println!("MuruOS 0.3 on x86_64: {}, {} MiB heap", cores::CORES.describe(), size >> 20);
 
-    let host = Box::new(X86Host { input: input::Input::new(), clock: Clock::start() });
+    let host = Box::new(X86Host { input: input::Input::new(), clock });
     Kernel::new(INITRAMFS, host).run_shell()
 }
 

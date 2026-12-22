@@ -111,6 +111,30 @@ pub struct Module {
     block: Box<[Cell<u64>]>,
 }
 
+/// A share of a program that can run on any core. Nobody else can use the program until it is done.
+pub struct Job {
+    program: *mut Program,
+    share: u64,
+}
+
+// Safety: whoever has the program waits until the job is done.
+unsafe impl Send for Job {}
+
+impl Job {
+    /// Whether another core than the one with the kernel can run it. In 32 bits, programs have their block in turn.
+    pub const CAN_LEAVE: bool = !Processor::PAIRS;
+
+    /// # Safety
+    /// The program has to be there until this is done.
+    pub unsafe fn run(self) {
+        // Another core may have written the code.
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("isb");
+        let program = &mut *self.program;
+        program.last = Some(program.run(self.share));
+    }
+}
+
 /// For each value whether it has 64 bits
 type Sizes = Box<[bool]>;
 
@@ -129,6 +153,7 @@ pub struct Program {
     values: Vec<u64>,
     /// ARM wants it at multiples of 16 bytes.
     returns: Vec<u128>,
+    last: Option<Stop>,
 }
 
 /// The first values, with zeros in the upper halves of those that have 32 bits. Not every processor writes them.
@@ -359,7 +384,7 @@ impl Program {
         block[shared::TABLE as usize / 8] = module.table.as_ptr() as u64;
         block[shared::TABLE_LENGTH as usize / 8] = module.table.len() as u64;
         let (values, returns) = (alloc::vec![0; STACK], alloc::vec![0; returns(STACK)]);
-        Some(Program { module, shared: block, memory, values, returns })
+        Some(Program { module, shared: block, memory, values, returns, last: None })
     }
 
     fn get(&self, at: u32) -> u64 {
@@ -441,11 +466,8 @@ impl Program {
             match self.get(shared::CAUSE) as u32 {
                 cause::DONE => return Stop::Done,
                 cause::SHARE => return Stop::Share,
-                cause::STACK => {
-                    if !self.grow_stack() {
-                        return Stop::Failed("call stack exhausted");
-                    }
-                }
+                cause::STACK if self.grow_stack() => {}
+                cause::STACK => return Stop::Failed("call stack exhausted"),
                 cause::UNREACHABLE => return Stop::Failed("unreachable"),
                 cause::OUTSIDE => return Stop::Failed("out of bounds memory access"),
                 cause::BY_ZERO => return Stop::Failed(operation::BY_ZERO),
@@ -453,13 +475,34 @@ impl Program {
                 cause::TABLE => return Stop::Failed("undefined element"),
                 cause::KIND => return Stop::Failed("indirect call type mismatch"),
                 n if n >= cause::IMPORT => return Stop::Call(n - cause::IMPORT),
-                n => {
-                    if let Err(why) = self.operate(Operation::from_number(n - cause::OPERATION)) {
-                        return Stop::Failed(why);
-                    }
-                }
+                n => match self.operate(Operation::from_number(n - cause::OPERATION)) {
+                    Ok(()) => {}
+                    Err(why) => return Stop::Failed(why),
+                },
             }
         }
+    }
+
+    /// The same as a job for another core. `last` has the result after it.
+    pub fn job(&mut self, share: u64) -> Job {
+        Job { program: self, share }
+    }
+
+    /// Why the program stopped in the last job
+    pub fn last(&mut self) -> Option<Stop> {
+        self.last.take()
+    }
+
+    /// Takes the share from a program that runs on another core, so that it stops soon. The core may write the old one at
+    /// the same time, so this has to be called until it has stopped.
+    pub fn hurry(&self) {
+        // Safety: it is a number in the block.
+        unsafe { self.shared.as_ptr().cast_mut().add(shared::FUEL as usize / 8).write_volatile(u64::MAX) };
+    }
+
+    /// The size of the memory
+    pub fn size(&self) -> usize {
+        self.memory.len()
     }
 
     /// Doubles both stacks. Nothing on them says where they are.

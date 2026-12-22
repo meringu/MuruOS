@@ -52,7 +52,8 @@ impl Disk for TestDisk {
 
 impl Host for TestHost {
     fn engine(&mut self) -> Box<dyn Engine> {
-        common::engine()
+        // These keys come after a number of polls, of which there are many more while a program is on another core.
+        common::engine_with(if self.input.iter().any(|k| matches!(k, 3 | 0x1a)) { 0 } else { 2 })
     }
     fn console_write(&mut self, data: &[u8]) {
         self.out.borrow_mut().extend_from_slice(data);
@@ -1066,4 +1067,27 @@ fs: /x: It needs a passphrase
     let (o, _, _) = machine(&["/bin/mush"], "fs unlock /home\rno\rpasx\x7fs\rcat p\rexit\r", false, &[], &disk);
     assert!(o.contains("Passphrase for /home: \n") && !o.contains("pasx"), "{o}");
     assert!(o.contains("The passphrase is wrong") && o.contains("cat p\npass\n"), "{o}");
+}
+
+#[test]
+fn programs_on_other_cores() {
+    let count = "import std/bytes
+import std/io
+main! = io.print!(bytes.from_int(count(0, 0)) ++ \"\\n\")
+count(i, sum) = if i == 30000000 then sum else count(i + 1, (sum + i) % 1000)
+";
+    let forever = "import std/bytes
+import std/io
+main! = io.print!(bytes.from_int(turn(0)))
+turn(i) = if i < 0 then i else turn((i + 1) % 1000)
+";
+    // More programs than cores, and one that ends while it is on another core
+    let o = start_with(
+        &["/bin/mush", "-c", "muru build count.muru > /dev/null; muru build forever.muru > /dev/null; for i in 1 2 3; do ./count.wasm & done; wait; \
+          ./forever.wasm & sleep 0.01; ps > ps; kill $!; wait $!; echo $?; ./count.wasm"],
+        "",
+        false,
+        &[("count.muru", count), ("forever.muru", forever)],
+    );
+    assert_eq!(o.0, "0\n0\n0\n143\n0\n");
 }

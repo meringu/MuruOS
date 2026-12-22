@@ -239,7 +239,15 @@ fn virtio(bus: &str, disks: &[String]) -> Vec<String> {
 /// With a BIOS it is an older computer, with IDE disks and an NE2000. With UEFI it is a newer one: the first disk for files is
 /// NVMe with blocks of 4096 bytes, the second SATA, and the network virtio.
 fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, disks: &[String]) -> Vec<String> {
-    let mut args: Vec<String> = vec!["-m".into(), "512M".into(), "-serial".into(), serial.into(), "-no-reboot".into()];
+    let mut args: Vec<String> = vec![
+        "-m".into(),
+        "512M".into(),
+        "-smp".into(),
+        "4".into(),
+        "-serial".into(),
+        serial.into(),
+        "-no-reboot".into(),
+    ];
     if !display {
         args.extend(["-display".into(), "none".into()]);
     }
@@ -317,7 +325,9 @@ fn qemu_command(img: &Path, homes: &[&Path], bios: bool, display: bool, serial: 
 /// QEMU for the aarch64 kernels. `platform` is virt, rpi3 or rpi4 (rpi4 needs QEMU 9+).
 fn qemu_aarch64(elf: &Path, homes: &[&Path], platform: &str, serial: &str) -> Command {
     let machine: &[&str] = match platform {
-        "virt" => &["-M", "virt", "-cpu", "cortex-a72", "-m", "1G", "-global", "virtio-mmio.force-legacy=false"],
+        "virt" => {
+            &["-M", "virt", "-cpu", "cortex-a72", "-smp", "4", "-m", "1G", "-global", "virtio-mmio.force-legacy=false"]
+        }
         "rpi3" => &["-M", "raspi3b"],
         "rpi4" => &["-M", "raspi4b"],
         p => panic!("unknown platform {p}"),

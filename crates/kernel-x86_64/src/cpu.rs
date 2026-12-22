@@ -42,10 +42,20 @@ pub fn init() {
         idt.invalid_opcode.set_handler_fn(invalid_opcode);
         idt.general_protection_fault.set_handler_fn(gpf);
         idt.page_fault.set_handler_fn(page_fault);
+        idt[crate::cores::WAKE].set_handler_fn(wake);
         unsafe { idt.double_fault.set_handler_fn(double_fault).set_stack_index(DOUBLE_FAULT_IST) };
         idt
     })
     .load();
+}
+
+/// The same tables for another core
+pub fn init_other() {
+    if let (Some((gdt, code, _)), Some(idt)) = (GDT.get(), IDT.get()) {
+        gdt.load();
+        unsafe { CS::set_reg(*code) };
+        idt.load();
+    }
 }
 
 /// Turns on the registers for floats. Only compiled programs use them.
@@ -97,6 +107,9 @@ fn halt() -> ! {
     }
 }
 
+extern "x86-interrupt" fn wake(_: InterruptStackFrame) {
+    crate::cores::end_of_interrupt();
+}
 extern "x86-interrupt" fn breakpoint(f: InterruptStackFrame) {
     crate::println!("EXCEPTION: breakpoint\n{f:#?}");
 }

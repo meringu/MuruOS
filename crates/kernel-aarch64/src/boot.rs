@@ -7,10 +7,49 @@ global_asm!(
 .section .text.boot
 .global _start
 _start:
-    // x0 holds the device tree pointer; keep it.
     mrs   x1, mpidr_el1
     and   x1, x1, #0xFF
-    cbnz  x1, 9f
+    cbnz  x1, wait_for_start
+    // x0 holds the device tree pointer; keep it.
+    bl    to_el1
+    ldr   x3, =__stack_top
+    mov   sp, x3
+    ldr   x3, =__bss_start
+    ldr   x4, =__bss_end
+2:  cmp   x3, x4
+    b.hs  3f
+    str   xzr, [x3], #8
+    b     2b
+3:  ldr   x3, =vectors
+    msr   vbar_el1, x3
+    isb
+    bl    kmain
+9:  wfe
+    b     9b
+
+// Another core waits here, if the firmware starts all of them at once.
+wait_for_start:
+    ldr   x2, =ENTRY
+8:  wfe
+    ldr   x3, [x2]
+    cbz   x3, 8b
+// Where the other cores start, without page tables. `cores` has put their stacks into a table.
+.global start_core
+start_core:
+    bl    to_el1
+    mrs   x1, mpidr_el1
+    and   x1, x1, #0xFF
+    ldr   x2, =STACKS
+    ldr   x3, [x2, x1, lsl #3]
+    cbz   x3, 9b
+    mov   sp, x3
+    ldr   x3, =vectors
+    msr   vbar_el1, x3
+    isb
+    b     core_main
+
+// Goes down to EL1 with interrupts off, and allows instructions for floats. Changes x2 and x3.
+to_el1:
     mrs   x2, CurrentEL
     lsr   x2, x2, #2
     cmp   x2, #3
@@ -26,14 +65,12 @@ _start:
     msr   elr_el3, x3
     eret
 4:  cmp   x2, #2
-    b.ne  1f
-    // EL2 -> EL1 (aarch64), interrupts masked.
-5:
-    mov   x3, #(1 << 31)
+    b.ne  6f
+5:  mov   x3, #(1 << 31)
     msr   hcr_el2, x3
     mov   x3, #0x3c5
     msr   spsr_el2, x3
-    adr   x3, 1f
+    adr   x3, 6f
     msr   elr_el2, x3
     mov   x3, #3
     msr   cnthctl_el2, x3
@@ -42,24 +79,10 @@ _start:
     mov   x3, #0x33ff
     msr   cptr_el2, x3
     eret
-1:
-    mov   x3, #(3 << 20)
+6:  mov   x3, #(3 << 20)
     msr   cpacr_el1, x3
     isb
-    ldr   x3, =__stack_top
-    mov   sp, x3
-    ldr   x3, =__bss_start
-    ldr   x4, =__bss_end
-2:  cmp   x3, x4
-    b.hs  3f
-    str   xzr, [x3], #8
-    b     2b
-3:  ldr   x3, =vectors
-    msr   vbar_el1, x3
-    isb
-    bl    kmain
-9:  wfe
-    b     9b
+    ret
 
 .balign 2048
 .global vectors

@@ -10,6 +10,8 @@ pub mod ata;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod blocks;
 pub mod console;
+#[cfg(feature = "native")]
+pub mod cores;
 pub mod engine;
 pub mod fbcon;
 pub mod files;

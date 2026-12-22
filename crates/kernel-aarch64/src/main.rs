@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod boot;
+mod cores;
 #[cfg(any(feature = "rpi3", feature = "rpi4"))]
 mod mailbox;
 mod mmu;
@@ -61,7 +62,7 @@ const VIRTIO: muru_core::virtio::Bus = muru_core::virtio::Bus::Memory { first: 0
 
 impl Host for Aarch64Host {
     fn engine(&mut self) -> Box<dyn Engine> {
-        Box::new(Native::new(native::in_place))
+        Box::new(Native::new(native::in_place).with_cores(&cores::CORES))
     }
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
@@ -160,7 +161,9 @@ extern "C" fn kmain(_dtb: usize) -> ! {
         *FB.lock() = Some(Console::new(Framebuffer::new(buf, w, h, pitch / 4, 4, format)));
     }
 
-    println!("MuruOS 0.3 on aarch64 ({}): {} MiB heap at {:#x}", p::NAME, HEAP_SIZE >> 20, heap_start);
+    cores::start();
+    let cores = cores::CORES.describe();
+    println!("MuruOS 0.3 on aarch64 ({}): {cores}, {} MiB heap at {heap_start:#x}", p::NAME, HEAP_SIZE >> 20);
 
     let host = Box::new(Aarch64Host { date: time::date() });
     Kernel::new(INITRAMFS, host).run_shell()

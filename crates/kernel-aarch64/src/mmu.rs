@@ -41,6 +41,11 @@ pub unsafe fn enable(nc: Option<(usize, usize)>) {
         }
         (*l1).0[g] = t as *const Table as u64 | 0b11;
     }
+    join();
+}
+
+/// Turns on the MMU of a core with the tables that `enable` made.
+pub unsafe fn join() {
     // Anything above 4 GiB stays unmapped; the kernel does not use it.
     let mair: u64 = (0xFF << 8) | (0x44 << 16);
     let tcr: u64 = 25 // T0SZ: 39-bit VA
@@ -64,7 +69,7 @@ pub unsafe fn enable(nc: Option<(usize, usize)>) {
         "isb",
         mair = in(reg) mair,
         tcr = in(reg) tcr,
-        ttbr = in(reg) l1 as u64,
+        ttbr = in(reg) &raw const L1 as u64,
         t = out(reg) _,
     );
 }

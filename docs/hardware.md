@@ -14,6 +14,7 @@ sudo dd if=target/images/muruos-x86_64-uefi.img of=/dev/sdX bs=4M conv=fsync   #
 - Legacy/CSM machine: use the `bios` image.
 - Output: the firmware framebuffer, mirrored to COM1 (115200 8N1) if the machine has one.
 - Input: PS/2 keyboard, or the serial port. A USB keyboard works only where the firmware emulates PS/2 after boot.
+- Cores: up to 17, as the ACPI tables list them. The first line on the screen has their number.
 - Files are kept on an NVMe, SATA (AHCI), virtio or IDE disk, which has to be made for MuruOS: `cargo xtask disk home.img`,
   then `dd` as above. This erases that disk. USB disks have no driver yet. MuruOS writes only to disks that were made like
   this.
@@ -54,5 +55,5 @@ devices at the same addresses. `cargo xtask run-riscv64` starts it.
 
 ## Tooling
 
-`cargo xtask` uses a local `qemu-system-*` if there is one, otherwise a Debian container (`muruos-qemu:2`) built
+`cargo xtask` uses a local `qemu-system-*` if there is one, otherwise an Ubuntu container (`muruos-qemu:4`) built
 on first use. Images are copied into the container with `docker cp`, so it also works with a remote Docker daemon.

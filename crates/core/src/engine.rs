@@ -27,6 +27,11 @@ pub trait Instance {
 
     /// The memory, which can be another place after the program ran
     fn memory(&mut self) -> &mut [u8];
+
+    /// The size of the memory. The program can be running on another core.
+    fn size(&mut self) -> usize {
+        self.memory().len()
+    }
 }
 
 /// Calls a function of the kernel: its number, the arguments and the memory
@@ -49,6 +54,8 @@ pub enum Ran {
     Share,
     /// It waits for the result of a call.
     Later,
+    /// It runs on another core. The next `run` tells whether it still does.
+    Away,
     Ended(i32),
     /// It did something impossible, such as dividing by zero.
     Failed(String),

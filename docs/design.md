@@ -79,6 +79,11 @@ snapshots, a limit and a passphrase.
   turned into machine code, and then less than 1. Compiling the editor takes 2 to 4 seconds.
 - **Machine code** is made in one pass when a program is started, and kept for the next start. On 32-bit PCs, numbers of
   64 bits stay in memory, because the processor has only eight registers. Without SSE2, programs are interpreted there.
+- **Several cores** run programs, up to 17 on a 64-bit PC and on ARM. The kernel stays on the first core with all its data,
+  so only the memory allocator needs a lock. A program that has calculated for 50,000 instructions without a system call
+  goes to a core that is free (`cores` in `crates/core`), and comes back when it makes a system call, or after 50 million
+  instructions. In QEMU on four cores, three programs that only calculate take as long as one. Programs that mostly
+  read and write take turns on the first core, as do all programs on 32-bit PCs, RISC-V and the website.
 - **What runs the instructions** is behind the traits in `engine` of `crates/core`. `interpreter` has wasmi, which works
   on every processor. A kernel can bring another one with `Host::engine`, and leave wasmi out with `default-features =
   false`. The riscv64 kernel has both, and chooses when it starts. Its `programs` prepares each function for the
