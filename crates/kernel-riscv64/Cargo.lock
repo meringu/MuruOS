@@ -753,7 +753,7 @@ dependencies = [
 [[package]]
 name = "prepare"
 version = "1.0.0"
-source = "git+https://github.com/meringu/circuits?rev=f7b911fc544b2cd6f382e4c6921e230221b30c3c#f7b911fc544b2cd6f382e4c6921e230221b30c3c"
+source = "git+https://github.com/meringu/circuits?rev=416f6d78cef16f9b5487e76d037e0f2a1563f83e#416f6d78cef16f9b5487e76d037e0f2a1563f83e"
 dependencies = [
  "libm",
  "wasmparser 0.264.0",
