@@ -69,6 +69,8 @@
   </div>
   <div id="more" role="group" aria-label="More keys">
     <button type="button" data-codes="1d 1f 9f 9d" disabled>Ctrl-S</button>
+    <button type="button" data-codes="1d 13 93 9d" disabled>Ctrl-R</button>
+    <button type="button" data-codes="1d 2c ac 9d" disabled>Ctrl-Z</button>
     <button type="button" data-codes="1d 2d ad 9d" disabled>Ctrl-X</button>
     <button type="button" data-codes="1d 2e ae 9d" disabled>Ctrl-C</button>
     <button type="button" data-codes="0f 8f" disabled>Tab</button>
@@ -94,8 +96,8 @@
   </ul>
   <h2>Write a program</h2>
   <p>The Murulang compiler and a text editor are part of MuruOS. <code>edit hello.muru</code> opens an example that is already
-    there: change it, save it with Ctrl-S and leave with Ctrl-X. <code>muru run hello.muru</code> compiles and starts it,
-    which takes a few seconds in the emulator. The sources of the shell and the other programs are in
+    there. Change it, and press Ctrl-R to compile and start it, which takes about 3 seconds in the emulator. If there is a
+    mistake, the cursor goes to it. Ctrl-Z undoes a change, and Ctrl-X leaves the editor. The sources of the shell and the other programs are in
     <code>/usr/src</code>, and <code>muru build</code> compiles them too.</p>
   <h2>How it works</h2>
   <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a <code>.wasm</code> file with memory

@@ -1,0 +1,73 @@
+# Which colours the parts of a Murulang program get
+
+import std/bytes
+import std/map
+
+# A letter for each byte of a line: `c` comment, `s` text, `n` number, `k` reserved word, `t` type, `d` the name that a
+# line defines, and a space for the rest
+export marks : bytes -> bytes
+marks(line) = from(line, 0, "")
+
+# What a terminal needs for the colour of a letter from `marks`
+export code : i32 -> bytes
+code('c') = "\x1b[90m"
+code('s') = "\x1b[32m"
+code('n') = "\x1b[33m"
+code('k') = "\x1b[95m"
+code('t') = "\x1b[36m"
+code('d') = "\x1b[94m"
+code(_) = "\x1b[39m"
+
+from : (bytes, i32, bytes) -> bytes
+from(line, at, out) if at >= len(line) = out
+from(line, at, out) =
+  b = line[at]
+  if b == '#' then
+    out ++ bytes.repeat("c", len(line) - at)
+  else if b == '"' or b == '\'' then
+    on(line, at, text_end(line, at + 1, b), 's', out)
+  else if bytes.is_digit(b) then
+    on(line, at, word_end(line, at, true), 'n', out)
+  else if in_name(b) then
+    end = word_end(line, at, false)
+    on(line, at, end, kind(line, at, slice(line, at, end)), out)
+  else
+    on(line, at, at + 1, ' ', out)
+
+on : (bytes, i32, i32, i32, bytes) -> bytes
+on(line, at, end, mark, out) = from(line, end, out ++ bytes.repeat(byte(mark), end - at))
+
+kind(line, at, word) =
+  if map.has(words, word) then 'k'
+  else if word[0] >= 'A' and word[0] <= 'Z' or map.has(types, word) and slice(line, at + len(word), at + len(word) + 1) != "." then 't'
+  else if at == 0 then 'd'
+  else ' '
+
+words = set("and as else export false from host if import match not or then true type")
+
+types = set("i32 i64 f32 f64 bool bytes")
+
+set : bytes -> map.Map(bytes, ())
+set(names) = add(map.empty, bytes.words(names))
+
+add : (map.Map(bytes, ()), [bytes]) -> map.Map(bytes, ())
+add(all, []) = all
+add(all, [name, ..rest]) = add(map.set(all, name, ()), rest)
+
+in_name(b) = b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_' or bytes.is_digit(b)
+
+# `dots` is for numbers, which can have one.
+word_end : (bytes, i32, bool) -> i32
+word_end(line, at, dots) =
+  if at >= len(line) then at
+  else if in_name(line[at]) or dots and line[at] == '.' then word_end(line, at + 1, dots)
+  # The end of a name with effects, but not the start of `!=`
+  else if line[at] == '!' and not dots and slice(line, at, at + 2) != "!=" then at + 1
+  else at
+
+text_end : (bytes, i32, i32) -> i32
+text_end(line, at, quote) =
+  if at >= len(line) then len(line)
+  else if line[at] == '\\' then text_end(line, at + 2, quote)
+  else if line[at] == quote then at + 1
+  else text_end(line, at + 1, quote)

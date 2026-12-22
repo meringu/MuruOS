@@ -23,7 +23,7 @@ next start.
 
 | Command on MuruOS | |
 |---|---|
-| `edit FILE` | the text editor. Ctrl-S saves, ctrl-X exits, ctrl-F finds, ctrl-K cuts lines and ctrl-U pastes them |
+| `edit FILE` | the text editor. Ctrl-S saves, ctrl-X exits, ctrl-Z undoes, ctrl-Y redoes, ctrl-F finds, ctrl-K cuts lines and ctrl-U pastes them. Ctrl-R saves a `.muru` file, compiles it and starts it, or goes to the line of the first error |
 | `muru run FILE.muru [ARGS...]` | compiles a program and starts it |
 | `muru build FILE.muru [-o OUT.wasm]` | compiles it to a file |
 | `muru check FILE.muru` | only looks for errors |
@@ -39,6 +39,7 @@ A program that starts with the line `#!/bin/muru` can be started by its name: `.
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
 | `lib/system.muru` | starting programs, pipes, single keys, power off |
 | `lib/keys.muru` | what a pressed key is |
+| `lib/colour.muru` | the colours of a Murulang program in the editor |
 | `lib/syntax.muru`, `lib/editor.muru` | the commands and the line editor of the shell |
 
 ## What the kernel provides
@@ -54,7 +55,8 @@ A program that starts with the line `#!/bin/muru` can be started by its name: `.
 - **A file that starts with `#!/bin/mush`** is run by that program. `#!/bin/muru` works the same way.
 - **The screen** has `$COLUMNS` columns and `$LINES` rows. It understands these escape sequences: `ESC [ row ; column H`
   moves the cursor, `ESC [ K` clears the rest of the row, `ESC [ J` that and the rows below, `ESC [ 2 J` everything, and
-  `ESC [ 7 m` and `ESC [ 0 m` start and end inverse letters.
+  `ESC [ 7 m` starts inverse letters. `ESC [ 30 m` to `37 m` are the colours black, red, green, yellow, blue, magenta, cyan
+  and white, and `90 m` to `97 m` brighter ones. `ESC [ 0 m` ends all of that.
 
 ## Exit status
 

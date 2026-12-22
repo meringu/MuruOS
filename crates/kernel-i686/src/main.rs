@@ -102,7 +102,7 @@ impl Host for I686Host {
 #[no_mangle]
 extern "C" fn kmain(magic: u32, mbi: *const u32) -> ! {
     serial::init();
-    *SCREEN.lock() = Some(Console::new(vga::Vga));
+    *SCREEN.lock() = Some(Console::new(vga::Vga::new()));
 
     unsafe extern "C" {
         static __kernel_end: u8;

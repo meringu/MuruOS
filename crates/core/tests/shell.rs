@@ -1,6 +1,6 @@
 //! Runs the real shell and the real programs on the host, with a scripted console.
 
-use muru_core::console::{Console, Screen};
+use muru_core::console::{Console, Screen, Style};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
 use muru_core::vfs::{Vfs, ROOT};
@@ -287,7 +287,7 @@ impl Screen for Grid {
     fn size(&self) -> (usize, usize) {
         (80, 25)
     }
-    fn draw(&mut self, col: usize, row: usize, c: char, _: bool) {
+    fn draw(&mut self, col: usize, row: usize, c: char, _: Style) {
         self.0.borrow_mut().0[row][col] = c;
     }
     fn scroll(&mut self) {
@@ -327,7 +327,7 @@ fn editing_a_file() {
         ("one\ntwo\n", &["one".into(), "two".into(), "~".into()][..], (0, 0))
     );
     assert_eq!(rows[23], format!(" f{:>77}", "Line 1 of 2, column 1"));
-    assert!(rows[24].starts_with("Ctrl-S save, Ctrl-X exit"));
+    assert!(rows[24].starts_with("Ctrl-S save, X exit"));
 
     // Typing, and the changes at the ends of lines
     assert_eq!(saved("one\ntwo\n", &["a", down, "b", end, "c"]), "aone\ntbwoc\n");
@@ -368,6 +368,50 @@ fn editing_a_file() {
     let (_, rows, cursor) = edited(&format!("\ta\x1b\u{1}b\n{}end\n", "ā".repeat(100)), &[down, end].concat());
     assert_eq!((rows[0].as_str(), rows[1].len(), cursor), ("", "ā".len() * 37 + 3, (1, 40)));
     assert_eq!(edited("\ta\x1b\u{1}b\n", right).1[0], "        a??b");
+}
+
+#[test]
+fn undoing() {
+    let (undo, redo, down) = ("\x1a", "\x19", "\x1b[B");
+    let saved = |text: &str, keys: &[&str]| edited(text, &(keys.concat() + SAVE)).0;
+    // Up to a space at a time
+    assert_eq!(saved("x\n", &["one two", undo]), "one x\n");
+    assert_eq!(saved("x\n", &["one two", undo, undo, undo, undo]), "x\n");
+    assert_eq!(saved("x\n", &["one two", undo, undo, undo, redo, redo]), "one twox\n");
+    // Something new after an undo drops what could be done again.
+    assert_eq!(saved("x\n", &["a", undo, "b", redo]), "bx\n");
+    // Lines that were cut, pasted, joined and split
+    assert_eq!(
+        saved("1\n2\n3\n", &["\x0b\x0b", down, "\x15\r\x7f\x7f", undo, undo, undo, undo, undo, undo]),
+        "1\n2\n3\n"
+    );
+    assert_eq!(saved("1\n", &["\x0b", undo, undo, "a"]), "a1\n");
+}
+
+#[test]
+fn colours_in_the_editor() {
+    let file = [("a.muru", "main = \"hi # é\" # x\nif i32.x 1.5 Some abc\n")];
+    let (out, _, _) = start_with(&["/bin/edit", "a.muru"], EXIT, false, &file);
+    let want = "\x1b[94mmain\x1b[39m = \x1b[32m\"hi # é\"\x1b[39m \x1b[90m# x\x1b[39m";
+    assert!(out.contains(want), "{out:?}");
+    let want = "\x1b[95mif\x1b[39m i32.x \x1b[33m1.5\x1b[39m \x1b[36mSome\x1b[39m abc";
+    assert!(out.contains(want), "{out:?}");
+}
+
+/// Ctrl-R compiles and starts the program, or goes to its first error.
+#[test]
+fn running_from_the_editor() {
+    let edit = |text: &str, keys: &str| {
+        let (out, status, _) = start_with(&["/bin/edit", "a.muru"], keys, false, &[("a.muru", text)]);
+        assert_eq!(status, 0, "{out}");
+        out
+    };
+    let o = edit("import std/io\nmain! = io.print!(\"it runs\\n\")\n", "\x12 \x18");
+    assert!(o.contains("\x1b[Hit runs\n\n\x1b[7m It ended with status 0."), "{o:?}");
+    let o = edit("main! = ()\n\nf = 1 +\n", "\x12\x18");
+    assert!(o.contains("error: expected an expression") && o.contains("Line 3 of 3, column 7"), "{o:?}");
+    let o = edit("export f : i32\nf = 1\n", "\x12\x18");
+    assert!(o.contains("It has no `main!`"), "{o:?}");
 }
 
 #[test]

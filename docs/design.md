@@ -40,8 +40,7 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, idli
 - **One file per program.** Those in Murulang take 340 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
-  and has 770 KB. Murulang would need records and a table that finds things by name before it could compile itself. On the
-  32-bit kernel in v86, `muru run hello.muru` takes 2 to 3 seconds, and compiling the editor takes 11.
+  and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor about 15.
 - **The shell is an ordinary program.** It needs `spawn`, `wait` and `pipe`, which WASI lacks, so those are in a module of
   our own, `muruos`.
 - **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C and ctrl-D), so that it is the same for every

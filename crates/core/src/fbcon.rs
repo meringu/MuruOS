@@ -1,13 +1,13 @@
 //! A screen of letters on the linear framebuffer that the boot loader hands over.
 
-use crate::console::Screen;
+use crate::console::{Screen, Style, COLOURS};
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
 const FONT: RasterHeight = RasterHeight::Size16;
 const LINE_GAP: usize = 2;
 const PAD: usize = 4;
 
-/// Byte order of a pixel in the framebuffer. Text is grey on black.
+/// Byte order of a pixel in the framebuffer
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PixelFormat {
     Rgb,
@@ -21,6 +21,7 @@ pub struct Framebuffer {
     /// Bytes from one line of pixels to the next, and per pixel
     line: usize,
     pixel: usize,
+    format: PixelFormat,
     /// The size of a letter in pixels
     letter: (usize, usize),
     size: (usize, usize),
@@ -37,12 +38,11 @@ impl Framebuffer {
         bpp: usize,
         format: PixelFormat,
     ) -> Self {
-        // All of the formats look the same in grey, but `Gray` is a single byte.
         debug_assert!(format != PixelFormat::Gray || bpp == 1);
         let letter = (get_raster_width(FontWeight::Regular, FONT), FONT.val() + LINE_GAP);
         let size = (width.saturating_sub(2 * PAD) / letter.0, height.saturating_sub(2 * PAD) / letter.1);
         buf.fill(0);
-        Framebuffer { buf, line: stride * bpp, pixel: bpp, letter, size, cursor: None }
+        Framebuffer { buf, line: stride * bpp, pixel: bpp, format, letter, size, cursor: None }
     }
 
     /// The bytes of a part of a letter: `x` and `y` are in pixels from its corner.
@@ -70,11 +70,21 @@ impl Screen for Framebuffer {
         self.size
     }
 
-    fn draw(&mut self, col: usize, row: usize, c: char, inverse: bool) {
+    fn draw(&mut self, col: usize, row: usize, c: char, style: Style) {
         self.hide_cursor();
-        let back = if inverse { 0xff } else { 0 };
+        let [r, g, b] = COLOURS[style.colour as usize & 15];
+        let colour = match self.format {
+            PixelFormat::Rgb => [r, g, b, 0],
+            PixelFormat::Bgr => [b, g, r, 0],
+            PixelFormat::Gray => [((r as u32 * 3 + g as u32 * 6 + b as u32) / 10) as u8; 4],
+        };
+        let size = self.pixel;
         for y in 0..self.letter.1 {
-            self.part((col, row), 0, y, self.letter.0).fill(back);
+            for pixel in self.part((col, row), 0, y, self.letter.0).chunks_exact_mut(size) {
+                for (to, from) in pixel.iter_mut().zip(colour) {
+                    *to = if style.inverse { from } else { 0 };
+                }
+            }
         }
         if c == ' ' {
             return;
@@ -82,7 +92,10 @@ impl Screen for Framebuffer {
         let glyph = get_raster(c, FontWeight::Regular, FONT).or_else(|| get_raster('?', FontWeight::Regular, FONT));
         for (y, line) in glyph.iter().flat_map(|g| g.raster().iter().enumerate()) {
             for (x, &v) in line.iter().enumerate() {
-                self.part((col, row), x, y, 1).fill(v ^ back);
+                let v = if style.inverse { 255 - v } else { v } as u16;
+                for (to, from) in self.part((col, row), x, y, 1).iter_mut().zip(colour) {
+                    *to = (from as u16 * v / 255) as u8;
+                }
             }
         }
     }
