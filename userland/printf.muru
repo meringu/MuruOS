@@ -1,0 +1,63 @@
+# printf FORMAT [ARG...]: prints arguments in the places that the format has for them
+#
+# %s is a text, %d a number, %x one in hexadecimal digits and %% a %. %5d is at least 5 wide, %-5s has the spaces after it,
+# and %05d zeros before it. \n, \t and \\ are an end of line, a tab and a backslash. The format starts again if there are
+# more arguments.
+
+import "lib/tool.muru"
+import std/bytes
+import std/io
+
+main!([]) = tool.usage!("printf FORMAT [ARG...]")
+main!([format, ..args]) =
+  io.print!(all(format, args, ""))
+  0
+
+all : (bytes, [bytes], bytes) -> bytes
+all(format, args, out) =
+  (text, left) = once(format, args, out)
+  if left == [] or len(left) == len(args) then text else all(format, left, text)
+
+once : (bytes, [bytes], bytes) -> (bytes, [bytes])
+once("", args, out) = (out, args)
+once("\\n" ++ rest, args, out) = once(rest, args, out ++ "\n")
+once("\\t" ++ rest, args, out) = once(rest, args, out ++ "\t")
+once("\\\\" ++ rest, args, out) = once(rest, args, out ++ "\\")
+once("%%" ++ rest, args, out) = once(rest, args, out ++ "%")
+once("%" ++ rest, args, out) =
+  left = slice(rest, 0, 1) == "-"
+  from = if left then 1 else 0
+  zeros = slice(rest, from, from + 1) == "0"
+  end = digits(rest, from)
+  width = min(tool.whole(slice(rest, from, end), 0), 10000)
+  arg = if args == [] then "" else args[0]
+  shown =
+    match slice(rest, end, end + 1)
+      "s" -> Some(arg)
+      "d" -> Some(bytes.from_int(number(arg)))
+      "x" -> Some(if number(arg) < 0 then "-" ++ hex(-number(arg), "") else hex(number(arg), ""))
+      _ -> None
+  match shown
+    None -> once(rest, args, out ++ "%")
+    Some(text) ->
+      padding = width - len(bytes.characters(text))
+      wide =
+        if left then text ++ bytes.repeat(" ", padding)
+        else if zeros and slice(text, 0, 1) == "-" then "-" ++ bytes.repeat("0", padding) ++ slice(text, 1, len(text))
+        else bytes.repeat(if zeros then "0" else " ", padding) ++ text
+      once(slice(rest, end + 1, len(rest)), slice(args, 1, len(args)), out ++ wide)
+once([b, ..rest], args, out) = once(rest, args, out ++ byte(b))
+
+digits : (bytes, i32) -> i32
+digits(text, at) = if at < len(text) and bytes.is_digit(text[at]) then digits(text, at + 1) else at
+
+number : bytes -> i64
+number(text) =
+  match bytes.to_int(text)
+    Some(n) -> n
+    None -> 0
+
+hex : (i64, bytes) -> bytes
+hex(n, out) =
+  all = slice("0123456789abcdef", i32(n % 16), i32(n % 16) + 1) ++ out
+  if n < 16 then all else hex(n / 16, all)

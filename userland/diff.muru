@@ -1,0 +1,137 @@
+# diff OLD NEW: the lines that are different in two files
+#
+# - is before lines that only the old one has, + before those that only the new one has. Three lines around them are shown
+# too. The exit status is 0 if the files are the same, and 1 if not.
+
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+
+# A line that is in both (' '), or in one of them
+type Line = Line(i32, bytes)
+
+main!([old, new]) if slice(old, 0, 1) != "-" =
+  match (file.read!(old), file.read!(new))
+    (Error(why), _) -> bad!(old, why)
+    (_, Error(why)) -> bad!(new, why)
+    (Ok(a), Ok(b)) ->
+      if a == b then
+        0
+      else
+        io.print!("--- " ++ old ++ "\n+++ " ++ new ++ "\n")
+        parts!(compare(bytes.lines(a), bytes.lines(b)), 0, 1, 1)
+        1
+main!(_) = tool.usage!("diff OLD NEW")
+
+bad! : (bytes, bytes) -> i32
+bad!(name, why) =
+  _ = tool.fail!("diff", name, why)
+  2
+
+compare : ([bytes], [bytes]) -> [Line]
+compare(a, b) =
+  start = same_start(a, b, 0)
+  end = same_end(a, b, start, 0)
+  (from, to) = (slice(a, start, len(a) - end), slice(b, start, len(b) - end))
+  middle =
+    # A table for this would be larger than the memory of a program.
+    if i64(len(from)) * i64(len(to)) > 6000000 then
+      marked(from, '-', marked(to, '+', []))
+    else
+      steps(from, to, table(from, to, len(from) - 1, [zeros(len(to) + 1, [])]), 0, 0, [])
+  marked(slice(a, 0, start), ' ', []) ++ middle ++ marked(slice(a, len(a) - end, len(a)), ' ', [])
+
+same_start : ([bytes], [bytes], i32) -> i32
+same_start(a, b, n) = if n < len(a) and n < len(b) and a[n] == b[n] then same_start(a, b, n + 1) else n
+
+same_end : ([bytes], [bytes], i32, i32) -> i32
+same_end(a, b, start, n) =
+  (i, j) = (len(a) - 1 - n, len(b) - 1 - n)
+  if i >= start and j >= start and a[i] == b[j] then same_end(a, b, start, n + 1) else n
+
+# The lines with a sign, before those in `after`
+marked : ([bytes], i32, [Line]) -> [Line]
+marked(lines, sign, after) = mark_from(lines, sign, []) ++ after
+
+mark_from : ([bytes], i32, [Line]) -> [Line]
+mark_from([], _, out) = out
+mark_from([line, ..rest], sign, out) = mark_from(rest, sign, out ++ [Line(sign, line)])
+
+zeros : (i32, [i32]) -> [i32]
+zeros(n, out) = if n <= 0 then out else zeros(n - 1, out ++ [0])
+
+# How many lines `a` from i on and `b` from j on have in common at most. Rows for i are made from the last one to the first,
+# each from its end, so both are the other way round.
+table : ([bytes], [bytes], i32, [[i32]]) -> [[i32]]
+table(a, b, i, rows) =
+  if i < 0 then rows else table(a, b, i - 1, rows ++ [row(a[i], b, len(b) - 1, rows[len(rows) - 1], [0])])
+
+row : (bytes, [bytes], i32, [i32], [i32]) -> [i32]
+row(line, b, j, below, out) =
+  if j < 0 then
+    out
+  else
+    n = len(out)
+    most = if line == b[j] then below[n - 1] + 1 else max(below[n], out[n - 1])
+    row(line, b, j - 1, below, out ++ [most])
+
+steps : ([bytes], [bytes], [[i32]], i32, i32, [Line]) -> [Line]
+steps(a, b, rows, i, j, out) =
+  (n, m) = (len(a), len(b))
+  if i == n then marked_onto(out, slice(b, j, m), '+')
+  else if j == m then marked_onto(out, slice(a, i, n), '-')
+  else if a[i] == b[j] then steps(a, b, rows, i + 1, j + 1, out ++ [Line(' ', a[i])])
+  else if rows[n - i - 1][m - j] >= rows[n - i][m - j - 1] then steps(a, b, rows, i + 1, j, out ++ [Line('-', a[i])])
+  else steps(a, b, rows, i, j + 1, out ++ [Line('+', b[j])])
+
+marked_onto : ([Line], [bytes], i32) -> [Line]
+marked_onto(out, lines, sign) = mark_from(lines, sign, out)
+
+# Prints each group of changes. `old` and `new` are the numbers of the line `at`.
+parts! : ([Line], i32, i32, i32) -> ()
+parts!(lines, at, old, new) =
+  first = next_change(lines, at)
+  if first < len(lines) then
+    start = max(at, first - 3)
+    end = group_end(lines, first)
+    (o, n) = (old + start - at, new + start - at)
+    (olds, news) = (count(lines, start, end, '+', 0), count(lines, start, end, '-', 0))
+    io.print!("@@ -" ++ place(o, olds) ++ " +" ++ place(n, news) ++ " @@\n")
+    print!(lines, start, end)
+    parts!(lines, end, o + olds, n + news)
+  else
+    ()
+
+place : (i32, i32) -> bytes
+place(from, n) = bytes.from_int(i64(if n == 0 then from - 1 else from)) ++ "," ++ bytes.from_int(i64(n))
+
+next_change : ([Line], i32) -> i32
+next_change(lines, at) = if at < len(lines) and sign(lines[at]) == ' ' then next_change(lines, at + 1) else at
+
+sign : Line -> i32
+sign(Line(b, _)) = b
+
+# Changes with at most six lines between them are one group.
+group_end : ([Line], i32) -> i32
+group_end(lines, at) =
+  after = last_change(lines, at)
+  next = next_change(lines, after)
+  if next < len(lines) and next - after <= 6 then group_end(lines, next) else min(after + 3, len(lines))
+
+last_change : ([Line], i32) -> i32
+last_change(lines, at) = if at < len(lines) and sign(lines[at]) != ' ' then last_change(lines, at + 1) else at
+
+# How many lines don't have a sign
+count : ([Line], i32, i32, i32, i32) -> i32
+count(lines, at, end, without, n) =
+  if at >= end then n else count(lines, at + 1, end, without, if sign(lines[at]) == without then n else n + 1)
+
+print! : ([Line], i32, i32) -> ()
+print!(lines, at, end) =
+  if at < end then
+    Line(b, text) = lines[at]
+    io.print!(byte(b) ++ text ++ "\n")
+    print!(lines, at + 1, end)
+  else
+    ()

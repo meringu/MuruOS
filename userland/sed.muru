@@ -1,0 +1,175 @@
+# sed [-in] COMMANDS [FILE...]: changes lines
+#
+# s/PATTERN/TEXT/ replaces the first place in a line that fits the pattern, and s/PATTERN/TEXT/g all of them. `&` in the
+# text is what was there. d leaves the line out, p prints it, and q ends after it. 5d, $d and /PATTERN/d are only for line 5,
+# the last line, and lines with the pattern, 2,4d is from one line to another, and 5!d for all others. `;` is between
+# commands.
+# -n prints only what p says   -i changes the files themselves
+
+import "lib/pattern.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+import std/list
+
+type Where = Always | Line(i32) | Last | Has((bool, [pattern.Step]))
+type Action = Replace((bool, [pattern.Step]), bytes, bool, bool) | Delete | Print | Quit
+# From where to where it is for, whether that has begun, whether it is for the other lines, and what it does
+type Command = Command(Where, Option(Where), bool, bool, Action)
+
+usage : bytes
+usage = "sed [-in] COMMANDS [FILE...]"
+
+main!(args) =
+  match tool.options!(args, "in", usage)
+    (_, []) -> tool.usage!(usage)
+    (letters, [script, ..names]) ->
+      match commands(script, [])
+        Error(why) -> tool.fail!("sed", script, why)
+        Ok(all) ->
+          quiet = tool.has(letters, 'n')
+          if tool.has(letters, 'i') then
+            list.fold!(names, 0, (status, name) => max(status, change!(name, all, quiet)))
+          else
+            (status, lines) = tool.all_lines!("sed", names)
+            io.print!(edited(lines, 0, all, quiet, ""))
+            status
+
+change! : (bytes, [Command], bool) -> i32
+change!(name, all, quiet) =
+  match file.read!(name)
+    Error(why) -> tool.fail!("sed", name, why)
+    Ok(text) -> tool.check!(file.write!(name, edited(bytes.lines(text), 0, all, quiet, "")), "sed", name)
+
+edited : ([bytes], i32, [Command], bool, bytes) -> bytes
+edited(lines, at, all, quiet, out) =
+  if at >= len(lines) then
+    out
+  else
+    (next, line, more, stop) = run(all, [], lines[at], at + 1, len(lines), out)
+    shown =
+      match line
+        Some(text) if not quiet -> more ++ text ++ "\n"
+        _ -> more
+    if stop then shown else edited(lines, at + 1, next, quiet, shown)
+
+# The commands with what has begun, the line if it is still there, the output, and whether to stop
+run : ([Command], [Command], bytes, i32, i32, bytes) -> ([Command], Option(bytes), bytes, bool)
+run([], done, line, _, _, out) = (done, Some(line), out, false)
+run([Command(from, to, on, others, action), ..rest], done, line, n, last, out) =
+  (inside, still) =
+    match to
+      None -> (is_at(from, line, n, last), false)
+      Some(end) ->
+        if on then
+          (true, not ends(end, line, n, last))
+        else
+          begins = is_at(from, line, n, last)
+          (begins, begins and not past(end, n, last))
+  now = done ++ [Command(from, to, still, others, action)]
+  if inside == others then
+    run(rest, now, line, n, last, out)
+  else
+    match action
+      Delete -> (now ++ rest, None, out, false)
+      Print -> run(rest, now, line, n, last, out ++ line ++ "\n")
+      Quit -> (now ++ rest, Some(line), out, true)
+      Replace(wanted, text, all, show) ->
+        (new, changed) = replaced(line, 0, -1, wanted, text, all, "", false)
+        run(rest, now, new, n, last, if show and changed then out ++ new ++ "\n" else out)
+
+is_at : (Where, bytes, i32, i32) -> bool
+is_at(Always, _, _, _) = true
+is_at(Line(wanted), _, n, _) = n == wanted
+is_at(Last, _, n, last) = n == last
+is_at(Has(wanted), line, _, _) = pattern.found(line, wanted)
+
+ends : (Where, bytes, i32, i32) -> bool
+ends(end, line, n, last) = past(end, n, last) or is_at(end, line, n, last)
+
+# Whether a range ends at this line, whatever is in it
+past : (Where, i32, i32) -> bool
+past(Line(wanted), n, _) = n >= wanted
+past(_, n, last) = n == last
+
+# `before` is where the last place ended, if there was something in it. An empty one doesn't follow that directly.
+replaced : (bytes, i32, i32, (bool, [pattern.Step]), bytes, bool, bytes, bool) -> (bytes, bool)
+replaced(line, at, before, wanted, text, all, out, changed) =
+  (start, end) = pattern.place(line, at, wanted)
+  if start < 0 or at > len(line) then
+    (out ++ slice(line, at, len(line)), changed)
+  else if end == before then
+    replaced(line, end + 1, -1, wanted, text, all, out ++ slice(line, end, end + 1), changed)
+  else
+    new = out ++ slice(line, at, start) ++ filled(text, slice(line, start, end), "")
+    if not all then (new ++ slice(line, end, len(line)), true)
+    # Nothing was there: go on after the next letter.
+    else if end == start then replaced(line, end + 1, -1, wanted, text, all, new ++ slice(line, end, end + 1), true)
+    else if end == len(line) then (new, true)
+    else replaced(line, end, end, wanted, text, all, new, true)
+
+filled : (bytes, bytes, bytes) -> bytes
+filled("", _, out) = out
+filled("&" ++ rest, there, out) = filled(rest, there, out ++ there)
+filled("\\n" ++ rest, there, out) = filled(rest, there, out ++ "\n")
+filled("\\t" ++ rest, there, out) = filled(rest, there, out ++ "\t")
+filled(['\\', b, ..rest], there, out) = filled(rest, there, out ++ byte(b))
+filled([b, ..rest], there, out) = filled(rest, there, out ++ byte(b))
+
+commands : (bytes, [Command]) -> Result([Command])
+commands("", out) = Ok(out)
+commands([b, ..rest], out) if b == ';' or b == ' ' or b == '\n' = commands(rest, out)
+commands(text, out) =
+  (from, rest) = where(text)
+  (to, after) =
+    match rest
+      "," ++ more ->
+        (end, left) = where(more)
+        (Some(end), left)
+      _ -> (None, rest)
+  (others, name) =
+    match after
+      "!" ++ more -> (true, more)
+      _ -> (false, after)
+  match action(name)
+    Error(why) -> Error(why)
+    Ok((what, left)) -> commands(left, out ++ [Command(from, to, false, others, what)])
+
+where : bytes -> (Where, bytes)
+where("$" ++ rest) = (Last, rest)
+where("/" ++ rest) =
+  (text, after) = until(rest, '/', "")
+  (Has(pattern.parse(text)), after)
+where(text) =
+  n = digits(text, 0)
+  if n == 0 then (Always, text) else (Line(tool.whole(slice(text, 0, n), 0)), slice(text, n, len(text)))
+
+digits : (bytes, i32) -> i32
+digits(text, at) = if at < len(text) and bytes.is_digit(text[at]) then digits(text, at + 1) else at
+
+action : bytes -> Result((Action, bytes))
+action("d" ++ rest) = Ok((Delete, rest))
+action("p" ++ rest) = Ok((Print, rest))
+action("q" ++ rest) = Ok((Quit, rest))
+action(['s', mark, ..rest]) =
+  (wanted, middle) = until(rest, mark, "")
+  (text, end) = until(middle, mark, "")
+  if len(wanted) + len(text) + len(end) + 2 > len(rest) then
+    Error("s needs three times the same sign, as in s/a/b/")
+  else
+    (all, show, left) = flags(end, false, false)
+    Ok((Replace(pattern.parse(wanted), text, all, show), left))
+action("") = Error("There is no command")
+action([b, ..]) = Error("There is no command " ++ byte(b))
+
+flags : (bytes, bool, bool) -> (bool, bool, bytes)
+flags("g" ++ rest, _, show) = flags(rest, true, show)
+flags("p" ++ rest, all, _) = flags(rest, all, true)
+flags(rest, all, show) = (all, show, rest)
+
+# The text up to a sign, and what is after that. `\` before the sign makes it part of the text.
+until : (bytes, i32, bytes) -> (bytes, bytes)
+until("", _, out) = (out, "")
+until(['\\', b, ..rest], mark, out) = until(rest, mark, if b == mark then out ++ byte(b) else out ++ "\\" ++ byte(b))
+until([b, ..rest], mark, out) = if b == mark then (out, rest) else until(rest, mark, out ++ byte(b))

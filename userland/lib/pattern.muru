@@ -1,4 +1,4 @@
-# Patterns for `grep`: `.` is any character, `[a-z]` one of a set, `[^a-z]` one outside of it, `*`, `+` and `?` repeat what
+# Patterns for `grep` and `sed`: `.` is any character, `[a-z]` one of a set, `[^a-z]` one outside of it, `*`, `+` and `?` repeat what
 # is before them, `^` and `$` are the ends of a line, and `\` takes away the meaning of what follows.
 # Also the simpler patterns for file names, where `*` is anything and `?` is any character.
 
@@ -37,31 +37,42 @@ repeated(piece, rest, out) = steps(rest, out ++ [Step(piece, 1, false, false)])
 
 # Whether a line has the pattern somewhere
 export found : (bytes, (bool, [Step])) -> bool
-found(line, (true, all)) = here(line, 0, all)
-found(line, (false, all)) = anywhere(line, 0, all)
+found(line, wanted) =
+  (start, _) = place(line, 0, wanted)
+  start >= 0
 
-anywhere : (bytes, i32, [Step]) -> bool
-anywhere(line, at, all) =
-  if here(line, at, all) then true
-  else if at >= len(line) then false
-  else anywhere(line, at + 1, all)
+# Where the pattern is in a line, not before `from`: its start and end, or -1 twice. If several fit there, the longest one.
+export place : (bytes, i32, (bool, [Step])) -> (i32, i32)
+place(line, from, (true, all)) = if from == 0 then ended(0, here(line, 0, all)) else (-1, -1)
+place(line, from, (false, all)) =
+  end = here(line, from, all)
+  if end >= 0 or from >= len(line) then ended(from, end) else place(line, from + 1, (false, all))
 
-here : (bytes, i32, [Step]) -> bool
-here(_, _, []) = true
-here(line, at, [Step(End, _, _, _), ..rest]) = at == len(line) and here(line, at, rest)
-here(line, at, [Step(piece, 0, true, _), ..rest]) = many(line, at, piece, rest)
-here(line, at, [Step(piece, 0, _, true), ..rest]) =
-  here(line, at, rest) or fits(line, at, piece) and here(line, at + 1, rest)
-here(line, at, [Step(piece, _, more, _), ..rest]) =
-  if not fits(line, at, piece) then false
-  else if more then many(line, at + 1, piece, rest)
-  else here(line, at + 1, rest)
+ended : (i32, i32) -> (i32, i32)
+ended(start, end) = if end < 0 then (-1, -1) else (start, end)
 
-many : (bytes, i32, Piece, [Step]) -> bool
-many(line, at, piece, rest) =
-  if here(line, at, rest) then true
-  else if fits(line, at, piece) then many(line, at + 1, piece, rest)
-  else false
+# Where the pattern ends if it starts here, or -1
+here : (bytes, i32, [Step]) -> i32
+here(_, at, []) = at
+here(line, at, [Step(End, _, _, _), ..rest]) = if at == len(line) then here(line, at, rest) else -1
+here(line, at, [Step(piece, least, more, maybe), ..rest]) =
+  one = fits(line, at, piece)
+  if more then
+    if least > 0 and not one then -1 else back(line, at + least, run(line, at, piece), rest)
+  else if maybe then
+    back(line, at, if one then at + 1 else at, rest)
+  else if one then here(line, at + 1, rest)
+  else -1
+
+# How far a piece can be repeated
+run : (bytes, i32, Piece) -> i32
+run(line, at, piece) = if fits(line, at, piece) then run(line, at + 1, piece) else at
+
+# Tries the rest from `at` back to `first`.
+back : (bytes, i32, i32, [Step]) -> i32
+back(line, first, at, rest) =
+  end = here(line, at, rest)
+  if end >= 0 or at <= first then end else back(line, first, at - 1, rest)
 
 fits : (bytes, i32, Piece) -> bool
 fits(line, at, _) if at >= len(line) = false

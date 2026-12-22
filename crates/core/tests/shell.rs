@@ -581,7 +581,7 @@ fn files_stay_readable_after_rm() {
 fn programs_work() {
     let cases = [
         ("basename /a/b.txt .txt; basename /; dirname /a/b/; dirname a", "b\n/\n/a\n.\n"),
-        ("printf 2> x; seq 3 | tac | nl", "     1\t3\n     2\t2\n     3\t1\n"),
+        ("seq 3 | tac | nl", "     1\t3\n     2\t2\n     3\t1\n"),
         (
             "echo a:b:c | cut -d: -f1,3; echo a:b:c | cut -c2-; echo x | cut",
             "a:c\n:b:c\nusage: cut (-f LIST [-d CHAR] | -c LIST) [FILE...]\n",
@@ -607,7 +607,21 @@ fn programs_work() {
             "cp: d: Is a directory (use -r)\nrm: d: Is a directory (use -r)\nrm: q: No such file or directory\n",
         ),
         ("echo Kia ora | rev; echo aabbc | tr -s a-b; echo aabbc | tr -d a; echo abc | tr a-c x-z", "aro aiK\nabc\nbbc\nxyz\n"),
-        ("printf; seq 10 -5 0", "mush: printf: command not found\n10\n5\n0\n"),
+        ("seq 10 -5 0", "10\n5\n0\n"),
+        (
+            "printf '%s is %d%%\\n' a 1 b 2; printf '[%5s|%-5s|%05d|%x]\\n' kō kō -12 255; printf; printf 'x\\ty\\\\n%q'",
+            "a is 1%\nb is 2%\n[   kō|kō   |-0012|ff]\nusage: printf FORMAT [ARG...]\nx\ty\\n%q",
+        ),
+        ("echo aXa bXb | sed s/a/o/; echo aXa | sed 's/a/<&&>/g; s/X/\\n/'; echo a/b | sed 's|/|\\&|;s/x*$/!/'", "oXa bXb\n<aa>\n<aa>\na&b!\n"),
+        ("seq 9 | sed '2,4d;/[68]/d;$d'; seq 5 | sed -n '2p;4,$p'; seq 9 | sed 2q; seq 4 | sed '/2/,/3/!d'", "1\n5\n7\n2\n4\n5\n1\n2\n2\n3\n"),
+        ("echo aaa | sed s/a*/b/g; echo abc | sed 's/b*/-/g'; echo abab | sed 's/^ab/x/g'", "b\n-a-c-\nxab\n"),
+        ("seq 3 > f; sed -i s/2/two/ f; cat f; sed s/a f; sed z f; sed -i d q", "1\ntwo\n3\nsed: s/a: s needs three times the same sign, as in s/a/b/\nsed: z: There is no command z\nsed: q: No such file or directory\n"),
+        (
+            "seq 20 > a; sed '2d;s/^9/nine/;s/^20/20\\n21/' a > b; diff a b; echo $?; diff a a; echo $?; diff a c",
+            "--- a\n+++ b\n@@ -1,12 +1,11 @@\n 1\n-2\n 3\n 4\n 5\n 6\n 7\n 8\n-9\n+nine\n 10\n 11\n 12\n\
+             @@ -18,3 +17,4 @@\n 18\n 19\n 20\n+21\n1\n0\ndiff: c: No such file or directory\n",
+        ),
+        ("touch a; echo x > b; diff a b; diff b a", "--- a\n+++ b\n@@ -0,0 +1,1 @@\n+x\n--- b\n+++ a\n@@ -1,1 +0,0 @@\n-x\n"),
         ("seq 10 | sort | head -2; seq 10 | sort -nr | head -2; echo a > f; sort -u f f", "1\n10\n10\n9\na\n"),
         (
             "echo a > f; stat f /; echo b | tee -a f; cat f",
@@ -621,7 +635,7 @@ fn programs_work() {
         ("clear", "\x1b[2J\x1b[H"),
     ];
     for (line, want) in cases {
-        assert_eq!(run(&[line]).replace("mush: printf: command not found\n     1", "     1"), want, "{line}");
+        assert_eq!(run(&[line]), want, "{line}");
     }
 }
 
@@ -630,7 +644,7 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 6_000 && all < 340_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 6_000 && all < 400_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 
