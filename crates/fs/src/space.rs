@@ -9,6 +9,7 @@ use crate::sum::sum;
 use crate::{Error, Result};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -36,6 +37,30 @@ pub struct Space {
     /// Free, but not to be used yet: where, how many, and in which commit they were freed
     held: BTreeMap<u64, (u64, u64)>,
     pub held_units: u64,
+    /// While this exists, nothing that is freed is used again.
+    keeper: Weak<()>,
+}
+
+/// A bit for each unit, in memory. In boxes, since one large piece of memory can be hard to find.
+#[allow(clippy::vec_box)]
+pub struct Bits(Vec<Box<[u64; WORDS]>>);
+
+impl Bits {
+    /// Removes units. False if not all of them were there.
+    pub fn clear(&mut self, at: u64, units: u64) -> bool {
+        let mut all = true;
+        for unit in at..at.saturating_add(units) {
+            let Some(group) = self.0.get_mut((unit / GROUP) as usize) else { return false };
+            let (word, bit) = (&mut group[(unit % GROUP / 64) as usize], 1 << (unit % 64));
+            all &= *word & bit != 0;
+            *word &= !bit;
+        }
+        all
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|group| group.iter().all(|word| *word == 0))
+    }
 }
 
 pub fn groups(units: u64) -> u64 {
@@ -45,10 +70,10 @@ pub fn groups(units: u64) -> u64 {
 impl Space {
     pub fn new(start: u64, units: u64, from: u64, free: u64) -> Space {
         let groups = (0..groups(units)).map(|_| None).collect();
-        Space { start, units, groups, from, next: 0, free, held: BTreeMap::new(), held_units: 0 }
+        Space { start, units, groups, from, next: 0, free, held: BTreeMap::new(), held_units: 0, keeper: Weak::new() }
     }
 
-    /// Everything free but the first units and the last ones, for a new pool or to count again.
+    /// Everything free but the first units and the last ones, for a new pool
     pub fn empty(start: u64, units: u64, last: u64) -> Space {
         let mut space = Space::new(start, units, 0, units);
         let first = space.first();
@@ -74,10 +99,6 @@ impl Space {
         self.units
     }
 
-    pub fn start(&self) -> u64 {
-        self.start
-    }
-
     /// Where the log is
     pub fn log(&self) -> Range<u64> {
         let start = self.start + 2 * groups(self.units);
@@ -87,16 +108,6 @@ impl Space {
     /// The first unit that blocks can have
     pub fn first(&self) -> u64 {
         self.log().end
-    }
-
-    /// Marks units in a space from `empty`. False if one was in use already.
-    pub fn count(&mut self, at: u64, units: u64) -> bool {
-        if at.checked_add(units).is_none_or(|end| end > self.units) {
-            return false;
-        }
-        let new = (at..at + units).filter(|&unit| self.mark_known(unit)).count() as u64 == units;
-        self.free = self.free.saturating_sub(units);
-        new
     }
 
     fn group(&mut self, raw: &mut Raw, n: usize) -> Result<&mut Group> {
@@ -214,9 +225,10 @@ impl Space {
             (group.slot, group.dirty) = (1 - group.slot, false);
         }
         self.from = commit;
+        let kept = self.keeps();
         let held = &mut self.held_units;
         self.held.retain(|&at, &mut (units, freed)| {
-            let keep = freed >= commit;
+            let keep = kept || freed >= commit;
             if !keep {
                 *held -= units;
                 raw.discard(at, units);
@@ -225,14 +237,36 @@ impl Space {
         });
     }
 
-    /// Whether another space has the same units in use
-    pub fn same(&mut self, raw: &mut Raw, other: &Space) -> Result<bool> {
-        for (n, counted) in other.groups.iter().enumerate() {
-            let counted = counted.as_ref().expect("it was made in memory");
-            if self.group(raw, n)?.bits != counted.bits {
-                return Ok(false);
-            }
+    /// From now on nothing that is freed is used again, for as long as the token exists or until `let_go`. Gives the units that
+    /// blocks have now, how many those are, and whether their number is right.
+    pub fn keep(&mut self, raw: &mut Raw) -> Result<(Rc<()>, Bits, u64, bool)> {
+        let mut used = Vec::new();
+        for n in 0..self.groups.len() {
+            used.push(self.group(raw, n)?.bits.clone());
         }
-        Ok(self.free == other.free)
+        let mut used = Bits(used);
+        let (first, end) = (self.first(), self.units - crate::pool::places_at_end());
+        let mut right = used.clear(0, first);
+        right &= used.clear(end, self.groups.len() as u64 * GROUP - end);
+        let units = used.0.iter().flat_map(|group| group.iter()).map(|word| word.count_ones() as u64).sum();
+        right &= end - first == self.free + units;
+        let token = Rc::new(());
+        self.keeper = Rc::downgrade(&token);
+        Ok((token, used, units, right))
+    }
+
+    pub fn keeps(&self) -> bool {
+        self.keeper.strong_count() > 0
+    }
+
+    pub fn is_kept(&self, token: &Rc<()>) -> bool {
+        core::ptr::eq(self.keeper.as_ptr(), Rc::as_ptr(token))
+    }
+
+    /// Lets everything that was freed be used again. Says whether anything kept it from that.
+    pub fn let_go(&mut self) -> bool {
+        let kept = self.keeps();
+        self.keeper = Weak::new();
+        kept
     }
 }

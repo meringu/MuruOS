@@ -7,6 +7,7 @@ import "lib/tool.muru"
 import std/bytes
 import std/io
 import std/list
+import std/time
 
 help : bytes
 help = bytes.join([
@@ -57,15 +58,10 @@ main!(["receive", path]) =
         Ok(_) -> tool.check!(whole(io.sync!(stream)), "fs", path)
         problem -> tool.check!(whole(problem), "fs", path)
 main!(["scrub"]) =
-  match answer!(["scrub"])
+  match system.storage!(["scrub"])
+    Error("Something still uses it") -> tool.fail!("fs", "scrub", "Another scrub is running")
     Error(why) -> tool.fail!("fs", "scrub", why)
-    Ok(text) ->
-      match bytes.split(bytes.trim(text), '\t')
-        [blocks, repaired, damaged, space] ->
-          io.print!(blocks ++ " blocks, " ++ repaired ++ " repaired, " ++ damaged ++ " damaged\n")
-          if space != "right" then io.print!("The list of free blocks is wrong.\n") else ()
-          if damaged == "0" and space == "right" then 0 else 1
-        _ -> 1
+    Ok(steps) -> scrub!(steps, io.is_terminal!(io.stdout))
 main!(["quota", path, size]) =
   match size_of(size)
     Some(n) -> done!(["quota", path, bytes.from_int(n)], path)
@@ -85,6 +81,27 @@ main!([command, path]) if list.contains(["snapshot", "back", "remove", "create",
 main!(_) =
   io.warn!(help)
   2
+
+# Each read checks a part of the disk, and gives a line with what was found so far.
+scrub! : (io.Stream, bool) -> i32
+scrub!(steps, shows) =
+  step = io.read!(steps)
+  if shows then io.print!("\r\x1b[K") else ()
+  match step
+    Error("No space left on device") -> tool.fail!("fs", "scrub", "Stopped, because other programs needed the space")
+    Error(why) -> tool.fail!("fs", "scrub", why)
+    Ok(text) ->
+      match bytes.split(bytes.trim(text), '\t')
+        [_, _, _, "running", all, read] ->
+          if shows then io.print!(human(read) ++ " of " ++ human(all) ++ " checked") else ()
+          # Other programs get a turn.
+          time.sleep!(1_000_000)
+          scrub!(steps, shows)
+        [blocks, repaired, damaged, space, _, _] ->
+          io.print!(blocks ++ " blocks, " ++ repaired ++ " repaired, " ++ damaged ++ " damaged\n")
+          if space != "right" then io.print!("The list of free blocks is wrong.\n") else ()
+          if damaged == "0" and space == "right" then 0 else 1
+        _ -> tool.fail!("fs", "scrub", "Not an answer")
 
 new_passphrase! : (bytes, bytes) -> i32
 new_passphrase!(command, path) =

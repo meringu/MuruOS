@@ -19,12 +19,14 @@
 | `fs clone /home@monday /try` | a file system that starts with the files of a snapshot, and shares their blocks |
 | `fs send /home@tuesday /home@monday` | writes what changed between two snapshots; without the second, everything |
 | `fs receive /copy` | reads that, into a new file system or into the copy that has the older snapshot |
-| `fs scrub` | reads every block in use, compares it with its checksum, and repairs it from another disk |
+| `fs scrub` | reads every block in use, compares it with its checksum, and repairs it from another disk. Files can change meanwhile |
 
 - `/` and `/home` are file systems from the start. All of them share the space of the disk.
 - **A mirror:** start MuruOS with a second, empty disk that has the mark (`cargo xtask disk FILE`). It gets a copy of
   everything, and from then on both are written. If a block on one is wrong, it is read from the other and written again.
   Either of the two is enough to start.
+- **A scrub** checks the blocks that were in use when it started, about 2 MB at a time, and other programs run in between.
+  Blocks that are freed meanwhile are used again only after it. If there is too little space for that, the scrub stops.
 - **Encryption:** a file system with a passphrase is locked after each start. If that is `/home`, the shell asks for the
   passphrase before the first command. Mirrors, `fs scrub`, `fs send` and `fs remove` work while it is locked. A copy on
   another computer is encrypted too, and that computer needs the passphrase only to read it. `/` can't be encrypted.

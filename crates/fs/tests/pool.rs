@@ -532,6 +532,80 @@ fn remove_all(pool: &mut Pool, folder: Node, name: &str) {
 }
 
 #[test]
+fn a_scrub_while_files_change() {
+    [false, true].into_iter().for_each(a_scrub_while_files_change_with);
+}
+
+fn a_scrub_while_files_change_with(sealed: bool) {
+    let mut r = Random(9);
+    let (a, b) = (TestDisk::new(4000), TestDisk::new(4000));
+    let mut pool = new_pool(&[&a, &b]);
+    let fs = files(&mut pool, sealed);
+    let mut model = State::new();
+    (0..60).for_each(|_| change(&mut pool, fs, &mut model, &mut r).unwrap());
+    let mut big = vec![0; 2_000_000];
+    big.iter_mut().for_each(|b| *b = r.below(256) as u8);
+    let file = pool.make(Node { fs, id: ROOT_FOLDER }, "big", Kind::File, 0o644).unwrap();
+    pool.write(file, 0, &big).unwrap();
+    let mut repaired = 0;
+    for round in 0..12 {
+        pool.snapshot(fs, &format!("{round}"), round + 1).unwrap();
+        let mut scrub = pool.start_scrub().unwrap();
+        assert_eq!(pool.start_scrub().err(), Some(Error::Busy));
+        let mut steps = 0;
+        while !scrub.is_done() {
+            for _ in 0..r.below(4) {
+                change(&mut pool, fs, &mut model, &mut r).unwrap();
+            }
+            let (at, new) = (r.below(1_900_000) as usize, [r.below(256) as u8; 20_000]);
+            pool.write(file, at as u64, &new).unwrap();
+            big[at..at + new.len()].copy_from_slice(&new);
+            if r.below(3) == 0 {
+                pool.commit().unwrap();
+            }
+            // Rubbish on one of the disks, also in blocks that are read later
+            for _ in 0..10 {
+                let at = (700 + r.below(3200)) as usize * UNIT;
+                a.0.borrow_mut().now[at] ^= 0x40;
+                a.0.borrow_mut().safe[at] ^= 0x40;
+            }
+            pool.scrub_on(&mut scrub, 100_000).unwrap();
+            steps += 1;
+        }
+        let found = scrub.found();
+        assert!(steps > 5 && found.damaged == 0 && found.space_is_right, "{steps} steps, {found:?}");
+        repaired += found.repaired;
+        drop(scrub);
+        let mut all = state(&mut pool, fs);
+        assert!(all.remove("/big") == Some(Some(big.clone())) && all == model);
+        check(&mut pool);
+        if round >= 2 {
+            let old = pool.snapshots(fs).unwrap()[0].id;
+            pool.remove_snapshot(old).unwrap();
+        }
+    }
+    assert!(repaired > 20, "{repaired}");
+}
+
+#[test]
+fn a_scrub_makes_room() {
+    let disk = TestDisk::new(1000);
+    let mut pool = new_pool(&[&disk]);
+    let fs = files(&mut pool, false);
+    let mut r = Random(3);
+    let file = pool.make(Node { fs, id: ROOT_FOLDER }, "x", Kind::File, 0o644).unwrap();
+    let mut scrub = pool.start_scrub().unwrap();
+    // The same place in the file again and again needs more than the disk has, if nothing is used twice.
+    for _ in 0..60 {
+        let data: Vec<u8> = (0..200_000).map(|_| r.below(256) as u8).collect();
+        pool.write(file, 0, &data).unwrap();
+        pool.commit().unwrap();
+    }
+    assert_eq!(pool.scrub_on(&mut scrub, 1), Err(Error::NoSpace));
+    check(&mut pool);
+}
+
+#[test]
 fn two_disks_repair_each_other() {
     [false, true].into_iter().for_each(two_disks_repair_each_other_with);
 }

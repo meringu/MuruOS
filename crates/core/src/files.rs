@@ -14,7 +14,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 pub use muru_fs::{Attributes, Disk, DiskError, Entry, Error, Kind, Node, Receiver, MARK, SECTOR};
-use muru_fs::{Memory, Pool, Sender, ROOT_FOLDER};
+use muru_fs::{Memory, Pool, Scrub, Sender, ROOT_FOLDER};
 
 /// The number that the folder with the snapshots has in each file system
 const SNAPSHOTS: u64 = 1;
@@ -862,10 +862,44 @@ pub enum Answer {
     Receive(Box<Receiver>),
 }
 
+/// A stream that is made while it is read
 pub struct Sending {
-    sender: Sender,
+    source: Source,
     part: Vec<u8>,
     done: usize,
+}
+
+// It is in a box already.
+#[allow(clippy::large_enum_variant)]
+enum Source {
+    Snapshot(Sender),
+    /// A line after each step. None once it is done
+    Scrub(Option<Scrub>),
+}
+
+/// How much a scrub reads before other programs get a turn
+const SCRUB_STEP: usize = 2 << 20;
+
+impl Source {
+    fn next(&mut self, pool: &mut Pool) -> Result<Option<Vec<u8>>> {
+        let slot = match self {
+            Source::Snapshot(sender) => return Ok(sender.next(pool)?),
+            Source::Scrub(slot) => slot,
+        };
+        let Some(scrub) = slot else { return Ok(None) };
+        pool.scrub_on(scrub, SCRUB_STEP)?;
+        let (found, (all, read)) = (scrub.found(), scrub.progress());
+        let state = match (scrub.is_done(), found.space_is_right) {
+            (false, _) => "running",
+            (true, true) => "right",
+            (true, false) => "wrong",
+        };
+        let line = format!("{}\t{}\t{}\t{state}\t{all}\t{read}\n", found.blocks, found.repaired, found.damaged);
+        if scrub.is_done() {
+            *slot = None;
+        }
+        Ok(Some(line.into_bytes()))
+    }
 }
 
 impl Files {
@@ -882,7 +916,7 @@ impl Files {
 
     pub fn read_stream(&mut self, s: &mut Sending, out: &mut [u8]) -> Result<usize> {
         if s.done == s.part.len() {
-            s.part = s.sender.next(&mut self.inner().pool)?.unwrap_or_default();
+            s.part = s.source.next(&mut self.inner().pool)?.unwrap_or_default();
             s.done = 0;
         }
         let n = out.len().min(s.part.len() - s.done);
@@ -962,9 +996,8 @@ impl Inner {
                 out = format!("{kept}\t{size}\t{free}\t{}\t{working}\t{repaired}\n", disks.len());
             }
             ["scrub"] => {
-                let s = self.pool.scrub()?;
-                let space = if s.space_is_right { "right" } else { "wrong" };
-                out = format!("{}\t{}\t{}\t{space}\n", s.blocks, s.repaired, s.damaged);
+                let source = Source::Scrub(Some(self.pool.start_scrub()?));
+                return Ok(Answer::Send(Box::new(Sending { source, part: Vec::new(), done: 0 })));
             }
             ["snapshot", path] => {
                 let (path, name) = path.split_once('@').ok_or(Error::Invalid)?;
@@ -1032,8 +1065,8 @@ impl Inner {
             ["send", to, from @ ..] => {
                 let to = self.snapshot(to)?.id;
                 let from = from.first().map(|from| self.snapshot(from)).transpose()?.map(|s| s.id);
-                let sender = self.pool.send(from, to)?;
-                return Ok(Answer::Send(Box::new(Sending { sender, part: Vec::new(), done: 0 })));
+                let source = Source::Snapshot(self.pool.send(from, to)?);
+                return Ok(Answer::Send(Box::new(Sending { source, part: Vec::new(), done: 0 })));
             }
             ["receive", path] => return Ok(Answer::Receive(Box::new(self.pool.receive(name_of(path)?)?))),
             _ => return Err(Error::Invalid.into()),

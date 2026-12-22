@@ -14,6 +14,7 @@ mod copy;
 mod files;
 mod log;
 mod pool;
+mod scrub;
 mod snapshot;
 mod space;
 mod store;
@@ -23,7 +24,8 @@ mod tree;
 pub use copy::{Receiver, Sender};
 pub use files::{Attributes, Entry, Kind, Node, ROOT_FOLDER};
 pub use pool::{format, is_in_pool, FileSystem, Pool, MARK};
-pub use snapshot::{Scrubbed, Snapshot};
+pub use scrub::{Scrub, Scrubbed};
+pub use snapshot::Snapshot;
 pub use store::{Disk, DiskError, Memory, SECTOR, UNIT};
 pub use sum::sum;
 

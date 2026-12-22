@@ -455,6 +455,10 @@ impl Pool {
             // Blocks that were freed can be used after two commits.
             self.commit_always()?;
         }
+        // A scrub has less right to the space.
+        if self.store.space.let_go() {
+            return self.reserve(id, units, removes);
+        }
         Err(Error::NoSpace)
     }
 

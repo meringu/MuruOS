@@ -7,7 +7,6 @@
 use crate::bytes::{Reader, Writer};
 use crate::files::{contents, is_contents, Contents};
 use crate::pool::{check_name, FileSystem, Info, Pool, FILES, SNAPSHOT};
-use crate::space::Space;
 use crate::store::{Ptr, Store, SECTOR, UNIT};
 use crate::tree::{walk, Key};
 use crate::{Error, Result};
@@ -30,7 +29,7 @@ pub struct Snapshot {
     pub(crate) root: Option<Ptr>,
     /// The one before it, or 0, and the commit of that one or of the origin of a clone
     pub(crate) before: u64,
-    since: u64,
+    pub(crate) since: u64,
     dead: u64,
     pub(crate) next_node: u64,
     units: u64,
@@ -65,7 +64,7 @@ impl Snapshot {
         out
     }
 
-    fn read(id: u64, data: &[u8]) -> Result<Snapshot> {
+    pub(crate) fn read(id: u64, data: &[u8]) -> Result<Snapshot> {
         let mut r = Reader(data);
         let name = r.text()?;
         let has_root = r.u8()? != 0;
@@ -86,18 +85,6 @@ impl Snapshot {
             clones: r.u64()?,
         })
     }
-}
-
-/// What `scrub` found
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Scrubbed {
-    pub blocks: u64,
-    /// Copies that were wrong, and were replaced
-    pub repaired: u64,
-    /// Blocks without a right copy
-    pub damaged: u64,
-    /// Whether the units in use are the ones that something points to
-    pub space_is_right: bool,
 }
 
 impl Pool {
@@ -375,30 +362,6 @@ impl Pool {
             }
         }
         Ok(whole)
-    }
-
-    /// Reads every copy of every block, repairs what is wrong, and counts the units in use again.
-    pub fn scrub(&mut self) -> Result<Scrubbed> {
-        let mut out = Scrubbed::default();
-        let before = self.store.repaired;
-        let units = self.store.space.units();
-        let mut counted = Space::empty(self.store.space.start(), units, crate::pool::places_at_end());
-        let mut twice = false;
-        let whole = self.every_block(0, &mut |store, ptr| {
-            out.blocks += 1;
-            twice |= !counted.count(ptr.at, ptr.units as u64);
-            match store.fetch(ptr, true) {
-                Err(Error::Damaged) => out.damaged += 1,
-                other => drop(other?),
-            }
-            Ok(())
-        })?;
-        if !whole {
-            out.damaged = out.damaged.max(1);
-        }
-        out.repaired = self.store.repaired - before;
-        out.space_is_right = !twice && self.store.space.same(&mut self.store.raw, &counted)?;
-        Ok(out)
     }
 
     /// Brings disks up to date that missed some commits. `had` is the last commit of each.

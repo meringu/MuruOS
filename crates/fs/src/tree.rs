@@ -3,7 +3,7 @@
 //! Changed nodes stay in memory until `save` writes them. What they replace goes to `dead`.
 
 use crate::bytes::{Reader, Writer};
-use crate::files::is_contents;
+use crate::files::{contents, is_contents, Contents};
 use crate::store::{Ptr, Store, PTR, SEALED_PTR, UNIT};
 use crate::{Error, Result};
 use alloc::boxed::Box;
@@ -91,6 +91,23 @@ impl<'a> Page<'a> {
         }
         Ok(low)
     }
+}
+
+/// The blocks that a node points to, and whether each is a node too
+pub(crate) fn below(data: &[u8]) -> Result<Vec<(Ptr, bool)>> {
+    let page = Page(data);
+    let mut out = Vec::new();
+    for i in 0..page.len() {
+        let (key, value) = page.item(i)?;
+        if !page.is_leaf() {
+            out.push((Ptr::read(&mut Reader(value))?, true));
+        } else if is_contents(&key) {
+            if let Contents::At(all) = contents(value)? {
+                out.extend(all.into_iter().map(|ptr| (ptr, false)));
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl Node {
