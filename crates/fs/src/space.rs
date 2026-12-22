@@ -10,6 +10,7 @@ use crate::{Error, Result};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 const WORDS: usize = (UNIT - 16) / 8;
 /// How many units a group has
@@ -48,8 +49,9 @@ impl Space {
     }
 
     /// Everything free but the first units and the last ones, for a new pool or to count again.
-    pub fn empty(start: u64, units: u64, first: u64, last: u64) -> Space {
+    pub fn empty(start: u64, units: u64, last: u64) -> Space {
         let mut space = Space::new(start, units, 0, units);
+        let first = space.first();
         for group in &mut space.groups {
             *group = Some(Group { bits: Box::new([0; WORDS]), slot: 1, dirty: true });
         }
@@ -76,9 +78,15 @@ impl Space {
         self.start
     }
 
+    /// Where the log is
+    pub fn log(&self) -> Range<u64> {
+        let start = self.start + 2 * groups(self.units);
+        start..start + (self.units / 64).clamp(4, 2048)
+    }
+
     /// The first unit that blocks can have
     pub fn first(&self) -> u64 {
-        self.start + 2 * groups(self.units)
+        self.log().end
     }
 
     /// Marks units in a space from `empty`. False if one was in use already.
@@ -86,7 +94,7 @@ impl Space {
         if at.checked_add(units).is_none_or(|end| end > self.units) {
             return false;
         }
-        let new = (at..at + units).fold(true, |new, unit| self.mark_known(unit) && new);
+        let new = (at..at + units).filter(|&unit| self.mark_known(unit)).count() as u64 == units;
         self.free = self.free.saturating_sub(units);
         new
     }
@@ -216,8 +224,8 @@ impl Space {
 
     /// Whether another space has the same units in use
     pub fn same(&mut self, raw: &mut Raw, other: &Space) -> Result<bool> {
-        for n in 0..self.groups.len() {
-            let counted = other.groups[n].as_ref().expect("it was made in memory");
+        for (n, counted) in other.groups.iter().enumerate() {
+            let counted = counted.as_ref().expect("it was made in memory");
             if self.group(raw, n)?.bits != counted.bits {
                 return Ok(false);
             }

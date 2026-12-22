@@ -1,7 +1,8 @@
 //! A pool: its start blocks, its file systems, and commits
 
 use crate::bytes::{Reader, Writer};
-use crate::space::{self, Space};
+use crate::log::Log;
+use crate::space::Space;
 use crate::store::{Disk, Ptr, Raw, Store, PTR, SECTOR, UNIT};
 use crate::sum::sum;
 use crate::tree::{Key, Tree};
@@ -47,6 +48,8 @@ pub(crate) struct Info {
     pub units: u64,
     /// How many units it may have. 0 is no limit.
     pub quota: u64,
+    /// It gets its changes from another pool, and has no others.
+    pub copy: bool,
 }
 
 impl Info {
@@ -58,6 +61,7 @@ impl Info {
         for n in [self.next_node, self.latest, self.origin, self.since, self.dead, self.units, self.quota] {
             out.u64(n);
         }
+        out.u8(self.copy as u8);
         out
     }
 
@@ -76,6 +80,7 @@ impl Info {
             dead: r.u64()?,
             units: r.u64()?,
             quota: r.u64()?,
+            copy: r.u8()? != 0,
         })
     }
 }
@@ -89,13 +94,16 @@ pub struct FileSystem {
     /// How many programs have a file open
     pub(crate) open: BTreeMap<u64, u32>,
     pub(crate) read_only: bool,
-    changed: bool,
+    pub(crate) changed: bool,
+    /// Files without a name stay as if programs had them open.
+    pub(crate) keeps_all: bool,
 }
 
 impl FileSystem {
     pub(crate) fn new(info: Info, read_only: bool) -> FileSystem {
         let tree = Tree::new(info.root);
-        FileSystem { info, tree, records: BTreeMap::new(), open: BTreeMap::new(), read_only, changed: false }
+        let (records, open) = (BTreeMap::new(), BTreeMap::new());
+        FileSystem { info, tree, records, open, read_only, changed: false, keeps_all: false }
     }
 }
 
@@ -106,6 +114,7 @@ pub struct Pool {
     pub(crate) next_id: u64,
     pub(crate) id: [u8; 16],
     pub(crate) in_use: BTreeMap<u64, FileSystem>,
+    pub(crate) log: Log,
     /// The time for files that change, in nanoseconds since 1970
     pub now: u64,
 }
@@ -183,9 +192,10 @@ pub fn format(mut disks: Vec<Box<dyn Disk>>, id: [u8; 16], now: u64, cache: usiz
         disk.write(0, &first).map_err(|_| Error::Broken)?;
     }
     let behind = alloc::vec![false; disks.len()];
-    let space = Space::empty(GROUPS, units, GROUPS + 2 * space::groups(units), STARTS);
+    let space = Space::empty(GROUPS, units, STARTS);
     let store = Store::new(Raw { disks, behind }, space, 1, cache);
-    let mut pool = Pool { store, table: Tree::new(None), next_id: 1, id, in_use: BTreeMap::new(), now };
+    let mut pool =
+        Pool { store, table: Tree::new(None), next_id: 1, id, in_use: BTreeMap::new(), log: Log::new(0), now };
     pool.create("")?;
     pool.commit()?;
     Ok(pool)
@@ -237,11 +247,13 @@ impl Pool {
             let space = Space::new(GROUPS, start.units, commit, start.free);
             let store = Store::new(raw, space, commit + 1, cache);
             let table = Tree::new(start.table);
-            let mut pool = Pool { store, table, next_id: start.next_id, id, in_use: BTreeMap::new(), now };
+            let log = Log::new(sum(&start.write()[..SECTOR]));
+            let mut pool = Pool { store, table, next_id: start.next_id, id, in_use: BTreeMap::new(), log, now };
             if pool.usable() {
                 pool.catch_up(
                     &starts.iter().map(|s| s.iter().map(|s| s.commit).max().unwrap_or(0)).collect::<Vec<_>>(),
                 )?;
+                pool.replay()?;
                 return Ok(pool);
             }
             raw = pool.store.raw;
@@ -286,20 +298,22 @@ impl Pool {
 
     /// The names of the file systems, their numbers, and how many bytes they have
     pub fn file_systems(&mut self) -> Result<Vec<(String, u64, u64)>> {
-        Ok(self.list()?.into_iter().map(|(id, info)| (info.name, id, info.units * UNIT as u64)).collect())
+        let all = self.list()?.into_iter().filter(|(_, info)| !info.name.starts_with('\0'));
+        Ok(all.map(|(id, info)| (info.name, id, info.units * UNIT as u64)).collect())
     }
 
     /// The number of a file system, which is ready to be used then
     pub fn find(&mut self, name: &str) -> Result<u64> {
         let (id, info) = self.list()?.into_iter().find(|(_, info)| info.name == name).ok_or(Error::NotFound)?;
-        self.in_use.entry(id).or_insert_with(|| FileSystem::new(info, false));
+        let copy = info.copy;
+        self.in_use.entry(id).or_insert_with(|| FileSystem::new(info, copy));
         self.remove_orphans(id)?;
         Ok(id)
     }
 
     pub fn create(&mut self, name: &str) -> Result<u64> {
-        if name.len() > 200 {
-            return Err(Error::Invalid);
+        if !name.is_empty() {
+            check_name(name)?;
         }
         if self.list()?.iter().any(|(_, info)| info.name == name) {
             return Err(Error::Exists);
@@ -309,6 +323,7 @@ impl Pool {
         self.put_info(id, &info)?;
         self.in_use.insert(id, FileSystem::new(info, false));
         self.make_root_folder(id)?;
+        self.commit()?;
         Ok(id)
     }
 
@@ -316,7 +331,7 @@ impl Pool {
         let fs = self.in_use.get_mut(&id).ok_or(Error::NotFound)?;
         fs.info.quota = bytes.div_ceil(UNIT as u64);
         fs.changed = true;
-        Ok(())
+        self.commit()
     }
 
     /// How many bytes the pool has for files, and how many of those are free
@@ -352,6 +367,10 @@ impl Pool {
     /// Makes sure that a change fits, before it is made. A commit can't fail for lack of space then. Removing something may
     /// use the last part.
     pub(crate) fn reserve(&mut self, id: u64, units: u64, removes: bool) -> Result<()> {
+        if self.log.replaying {
+            // It fitted the first time.
+            return Ok(());
+        }
         if self.in_use.values().map(|fs| fs.records.len()).sum::<usize>() >= RECORDS {
             self.commit()?;
         }
@@ -411,12 +430,14 @@ impl Pool {
         store.raw.flush()?;
         let (units, free) = (store.space.units(), store.space.free);
         let start = Start { id: self.id, commit: store.commit, units, free, next_id: self.next_id, table };
+        let start = start.write();
         for at in places(units, store.commit) {
-            store.raw.write(at, &start.write())?;
+            store.raw.write(at, &start)?;
         }
         store.raw.flush()?;
         store.space.saved(store.commit);
         store.commit += 1;
+        self.log = Log::new(sum(&start[..SECTOR]));
         Ok(())
     }
 
@@ -435,12 +456,11 @@ impl Pool {
 
     pub(crate) fn add_dead(&mut self, list: u64, all: &[Ptr]) -> Result<()> {
         let last = self.table.before(&mut self.store, &Key::new(list, DEAD, u64::MAX))?;
-        let mut at = last.filter(|(k, _)| k.id == list && k.kind == DEAD).map_or(0, |(k, _)| k.at + 1);
-        for part in all.chunks(1024 / PTR) {
+        let first = last.filter(|(k, _)| k.id == list && k.kind == DEAD).map_or(0, |(k, _)| k.at + 1);
+        for (at, part) in (first..).zip(all.chunks(1024 / PTR)) {
             let mut value = Vec::new();
             part.iter().for_each(|p| p.write(&mut value));
             self.table.put(&mut self.store, Key::new(list, DEAD, at), value)?;
-            at += 1;
         }
         Ok(())
     }
@@ -460,4 +480,12 @@ impl Pool {
         }
         Ok(out)
     }
+}
+
+/// Whether a file system or a snapshot can have a name
+pub(crate) fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 200 || name.contains(['/', '\0']) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }

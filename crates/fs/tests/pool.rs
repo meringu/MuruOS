@@ -616,3 +616,135 @@ fn quotas_and_sizes() {
     assert!(used < 200_000, "{used}");
     assert_eq!(pool.make(Node { fs: c, id: ROOT_FOLDER }, "a/b", Kind::File, 0), Err(Error::Invalid));
 }
+
+/// After `sync`, everything up to then is there, in the state after one of the changes.
+#[test]
+fn power_failures_after_sync() {
+    let mut r = Random(9);
+    let disk = TestDisk::new(3000);
+    let mut pool = new_pool(&[&disk]);
+    let mut fs = pool.find("").unwrap();
+    let mut model = State::new();
+    let mut from_log = 0;
+    for round in 0..400 {
+        // A few changes that are safe, and some that may be
+        let mut states = vec![model.clone()];
+        disk.0.borrow_mut().left = if round % 3 == 0 { usize::MAX } else { r.below(400) as usize };
+        let commit = pool.last_commit();
+        let mut held = None;
+        for _ in 0..r.below(30) {
+            // Programs have files open while their names go.
+            if let Some(node) = find(&mut pool, fs, "/a").filter(|_| held.is_none() && r.below(4) == 0) {
+                pool.hold(node).unwrap();
+                held = Some(node);
+            }
+            if change(&mut pool, fs, &mut model, &mut r).is_err() {
+                break;
+            }
+            states.push(model.clone());
+            if r.below(3) == 0 {
+                if pool.sync().is_err() {
+                    break;
+                }
+                states.drain(..states.len() - 1);
+            }
+        }
+        from_log += (pool.last_commit() == commit) as u32;
+        drop(pool);
+        disk.restart(|| r.below(2) == 0);
+        pool = open(&[&disk]).unwrap();
+        fs = pool.find("").unwrap();
+        model = state(&mut pool, fs);
+        assert!(states.contains(&model), "round {round}");
+        check(&mut pool);
+    }
+    assert!(from_log > 100, "{from_log}");
+}
+
+/// Everything in a stream, in pieces of random sizes
+fn send_all(from: &mut Pool, base: Option<u64>, to: u64) -> Vec<u8> {
+    let mut sender = from.send(base, to).unwrap();
+    let mut out = vec![];
+    while let Some(part) = sender.next(from).unwrap() {
+        out.extend(part);
+    }
+    out
+}
+
+fn receive_all(pool: &mut Pool, name: &str, stream: &[u8], r: &mut Random) -> Result<u64, Error> {
+    let mut receiver = pool.receive(name)?;
+    let mut rest = stream;
+    while !rest.is_empty() {
+        let n = (1 + r.below(50_000) as usize).min(rest.len());
+        receiver.push(pool, &rest[..n])?;
+        rest = &rest[n..];
+    }
+    receiver.finish(pool)
+}
+
+#[test]
+fn copies_in_another_pool() {
+    for seed in 0..6 {
+        let mut r = Random(seed);
+        let (a, b) = (TestDisk::new(8000), TestDisk::new(9000));
+        let (mut one, mut two) = (new_pool(&[&a]), new_pool(&[&b]));
+        let fs = one.find("").unwrap();
+        let mut model = State::new();
+        let mut sent: Vec<(u64, u64, State)> = vec![];
+        for round in 0..40 {
+            for _ in 0..r.below(60) {
+                change(&mut one, fs, &mut model, &mut r).unwrap();
+            }
+            let snapshot = one.snapshot(fs, &format!("s{round}"), 1000 + round).unwrap();
+            let last = sent.last().map(|s| s.0);
+            let stream = send_all(&mut one, last, snapshot);
+            // Cut off, or with a wrong bit: nothing changes.
+            for cut in [true, false] {
+                let mut bad = stream.clone();
+                let at = r.below(bad.len() as u64) as usize;
+                if cut {
+                    bad.truncate(at)
+                } else {
+                    bad[at] ^= 1 << r.below(8)
+                }
+                assert!(receive_all(&mut two, "copy", &bad, &mut r).is_err());
+                if r.below(3) == 0 {
+                    two = open(&[&b]).unwrap();
+                }
+                match (two.find("copy"), sent.last()) {
+                    (Ok(copy), Some(s)) => assert!(state(&mut two, copy) == s.2),
+                    (found, _) => assert_eq!(found, Err(Error::NotFound)),
+                }
+            }
+            let received = receive_all(&mut two, "copy", &stream, &mut r).unwrap();
+            assert_eq!(receive_all(&mut two, "copy", &stream, &mut r), Err(Error::Exists));
+            sent.push((snapshot, received, model.clone()));
+            let copy = two.find("copy").unwrap();
+            assert!(state(&mut two, copy) == model, "seed {seed}, round {round}");
+            let root = Node { fs: copy, id: ROOT_FOLDER };
+            assert_eq!(two.make(root, "new", Kind::File, 0), Err(Error::ReadOnly));
+            // Older ones can go on both sides, but not the last.
+            if sent.len() > 3 {
+                let (old, theirs, _) = sent.remove(r.below(3) as usize);
+                one.remove_snapshot(old).unwrap();
+                two.remove_snapshot(theirs).unwrap();
+            }
+            for (_, id, then) in &sent {
+                two.open_snapshot(*id).unwrap();
+                assert!(state(&mut two, *id) == *then);
+            }
+            check(&mut two);
+            assert_eq!(two.file_systems().unwrap().len(), 2);
+        }
+        // Without changes, there is next to nothing to send.
+        let snapshot = one.snapshot(fs, "same", 1).unwrap();
+        let stream = send_all(&mut one, sent.last().map(|s| s.0), snapshot);
+        assert!(stream.len() < 200, "{}", stream.len());
+        // Once it can be changed, it takes no more streams.
+        let copy = two.find("copy").unwrap();
+        two.set_copy(copy, false).unwrap();
+        two.make(Node { fs: copy, id: ROOT_FOLDER }, "new", Kind::File, 0).unwrap();
+        assert_eq!(receive_all(&mut two, "copy", &stream, &mut r), Err(Error::Different));
+        check(&mut one);
+    }
+}

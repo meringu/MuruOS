@@ -67,6 +67,10 @@ impl Raw {
         self.each(|disk| disk.write(unit * SECTORS, data))
     }
 
+    pub fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        self.each(|disk| disk.write(sector, data))
+    }
+
     pub fn flush(&mut self) -> Result<()> {
         self.each(|disk| disk.flush())
     }

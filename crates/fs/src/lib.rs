@@ -9,7 +9,9 @@
 extern crate alloc;
 
 mod bytes;
+mod copy;
 mod files;
+mod log;
 mod pool;
 mod snapshot;
 mod space;
@@ -17,6 +19,7 @@ mod store;
 mod sum;
 mod tree;
 
+pub use copy::{Receiver, Sender};
 pub use files::{Attributes, Entry, Kind, Node, ROOT_FOLDER};
 pub use pool::{format, FileSystem, Pool, MARK};
 pub use snapshot::{Scrubbed, Snapshot};
@@ -35,6 +38,8 @@ pub enum Error {
     ReadOnly,
     /// A clone or a program still needs it.
     Busy,
+    /// A stream goes on from another state than the one here.
+    Different,
     /// No disk has a copy of a block that fits its checksum.
     Damaged,
     /// No disk of the pool can be written any more.

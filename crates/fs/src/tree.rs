@@ -24,8 +24,23 @@ impl Key {
     pub fn new(id: u64, kind: u8, at: u64) -> Key {
         Key { id, kind, at }
     }
-    fn read(r: &mut Reader) -> Result<Key> {
+    pub fn read(r: &mut Reader) -> Result<Key> {
         Ok(Key { id: r.u64()?, kind: r.u8()?, at: r.u64()? })
+    }
+    pub fn write(&self, out: &mut Vec<u8>) {
+        out.u64(self.id);
+        out.u8(self.kind);
+        out.u64(self.at);
+    }
+    /// The least key after this one
+    pub fn next(&self) -> Option<Key> {
+        if let Some(at) = self.at.checked_add(1) {
+            return Some(Key { at, ..*self });
+        }
+        if let Some(kind) = self.kind.checked_add(1) {
+            return Some(Key { kind, at: 0, ..*self });
+        }
+        Some(Key { id: self.id.checked_add(1)?, kind: 0, at: 0 })
     }
 }
 
@@ -438,9 +453,7 @@ fn save(store: &mut Store, child: &mut Child) -> Result<Ptr> {
         data.u16(end as u16);
     }
     for (key, value) in &items {
-        data.u64(key.id);
-        data.u8(key.kind);
-        data.u64(key.at);
+        key.write(&mut data);
         data.extend_from_slice(value);
     }
     match store.write(&data) {
@@ -458,13 +471,59 @@ fn save(store: &mut Store, child: &mut Child) -> Result<Ptr> {
     }
 }
 
+/// The value of a key in a tree on the disk
+pub fn find(store: &mut Store, root: &Ptr, key: &Key) -> Result<Option<Vec<u8>>> {
+    Ok(after(store, &Child::Disk(*root), key)?.filter(|(k, _)| k == key).map(|(_, v)| v))
+}
+
+/// The first item that isn't before a key, without the nodes that another tree has too
+pub fn after_own(store: &mut Store, node: &Ptr, other: Option<&Ptr>, key: &Key) -> Result<Option<Item>> {
+    let data = store.read(node)?;
+    let page = Page(&data);
+    if let Some(other) = other.filter(|_| page.len() > 0) {
+        if has(store, other, node, &page.item(0)?.0)? {
+            return Ok(None);
+        }
+    }
+    if page.is_leaf() {
+        let i = page.before(key, false)?;
+        return if i < page.len() { page.item(i).map(|(k, v)| Some((k, v.to_vec()))) } else { Ok(None) };
+    }
+    for i in page.before(key, true)?.saturating_sub(1)..page.len() {
+        let (least, value) = page.item(i)?;
+        let next = Ptr::read(&mut Reader(value))?;
+        // Most of the time this finds it without reading the node.
+        if other.map_or(Ok(false), |other| has(store, other, &next, &least))? {
+            continue;
+        }
+        if let Some(found) = after_own(store, &next, other, key)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a node is on the way to a key
+fn has(store: &mut Store, tree: &Ptr, node: &Ptr, key: &Key) -> Result<bool> {
+    let mut at = *tree;
+    loop {
+        if (at.at, at.birth) == (node.at, node.birth) {
+            return Ok(true);
+        }
+        let data = store.read(&at)?;
+        let page = Page(&data);
+        // What is below a node is never newer.
+        if page.is_leaf() || at.birth < node.birth {
+            return Ok(false);
+        }
+        at = Ptr::read(&mut Reader(page.item(page.before(key, true)?.saturating_sub(1))?.1))?;
+    }
+}
+
+type Visit<'a> = dyn FnMut(&mut Store, &Ptr, Option<(Key, &[u8])>) -> Result<()> + 'a;
+
 /// Visits a block and all below it that are newer than a commit. `f` also gets the items of leaves.
-pub fn walk(
-    store: &mut Store,
-    ptr: &Ptr,
-    since: u64,
-    f: &mut dyn FnMut(&mut Store, &Ptr, Option<(Key, &[u8])>) -> Result<()>,
-) -> Result<()> {
+pub fn walk(store: &mut Store, ptr: &Ptr, since: u64, f: &mut Visit) -> Result<()> {
     if ptr.birth <= since {
         return Ok(());
     }

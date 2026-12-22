@@ -43,7 +43,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn read(n: u8) -> Result<Kind> {
+    pub(crate) fn read(n: u8) -> Result<Kind> {
         [Kind::File, Kind::Folder, Kind::Link].get(n as usize).copied().ok_or(Error::Damaged)
     }
 }
@@ -167,21 +167,46 @@ impl FileSystem {
         if let Some(data) = self.records.get(&(id, n)) {
             return Ok(data.clone());
         }
-        let (start, end) = (n * RECORD as u64, (n + 1) * RECORD as u64);
         let mut out = Vec::new();
-        let mut at = start;
-        while let Some((key, value)) = self.tree.after(store, &Key::new(id, DATA, at))? {
-            if (key.id, key.kind) != (id, DATA) || key.at >= end {
-                break;
+        match self.tree.get(store, &Key::new(id, DATA, n * RECORD as u64))?.as_deref().map(contents).transpose()? {
+            None => {}
+            Some(Contents::Here(data)) => out.extend_from_slice(data),
+            Some(Contents::At(all)) => {
+                for ptr in all {
+                    out.extend_from_slice(&store.read(&ptr)?);
+                }
             }
-            out.resize((key.at - start) as usize, 0);
-            match contents(&value)? {
-                Contents::Here(data) => out.extend_from_slice(data),
-                Contents::At(ptr) => out.extend_from_slice(&store.read(&ptr)?),
-            }
-            at = key.at + 1;
         }
         Ok(out)
+    }
+
+    /// Copies what is there of a piece from a place on.
+    fn read_record(&self, store: &mut Store, id: u64, n: u64, from: usize, out: &mut [u8]) -> Result<()> {
+        /// `data` is at `at` in the piece.
+        fn copy(data: &[u8], at: usize, from: usize, out: &mut [u8]) {
+            let (start, end) = (at.max(from), (at + data.len()).min(from + out.len()));
+            if start < end {
+                out[start - from..end - from].copy_from_slice(&data[start - at..end - at]);
+            }
+        }
+        if let Some(data) = self.records.get(&(id, n)) {
+            copy(data, 0, from, out);
+            return Ok(());
+        }
+        let Some(value) = self.tree.get(store, &Key::new(id, DATA, n * RECORD as u64))? else { return Ok(()) };
+        match contents(&value)? {
+            Contents::Here(data) => copy(data, 0, from, out),
+            Contents::At(all) => {
+                let mut at = 0;
+                for ptr in all {
+                    if at < from + out.len() && at + ptr.len as usize > from {
+                        copy(&store.read(&ptr)?, at, from, out);
+                    }
+                    at += ptr.len as usize;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Forgets the pieces of a file from one on.
@@ -191,11 +216,39 @@ impl FileSystem {
                 break;
             }
             self.tree.remove(store, &key)?;
-            if let Contents::At(ptr) = contents(&value)? {
-                self.tree.dead.push(ptr);
+            if let Contents::At(all) = contents(&value)? {
+                self.tree.dead.extend(all);
             }
         }
         Ok(())
+    }
+
+    /// Lets go of the blocks of an item that is about to change.
+    pub(crate) fn forget(&mut self, store: &mut Store, key: &Key) -> Result<()> {
+        if is_contents(key) {
+            if let Some(Contents::At(all)) = self.tree.get(store, key)?.as_deref().map(contents).transpose()? {
+                self.tree.dead.extend(all);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a piece of a file.
+    pub(crate) fn put_contents(&mut self, store: &mut Store, key: Key, data: &[u8]) -> Result<()> {
+        let mut value = Vec::new();
+        if data.len() <= SMALL {
+            value.u8(0);
+            value.extend_from_slice(data);
+        } else {
+            let mut all = Vec::new();
+            if let Err(e) = write_blocks(store, data, &mut all) {
+                all.iter().try_for_each(|ptr| store.free(ptr))?;
+                return Err(e);
+            }
+            value.u8(1);
+            all.iter().for_each(|ptr| ptr.write(&mut value));
+        }
+        self.tree.put(store, key, value)
     }
 
     /// Removes a file that has no names, once no program has it open.
@@ -213,7 +266,7 @@ impl FileSystem {
             a.links -= 1;
             a.changed = now;
             self.set(store, id, &a)
-        } else if self.open.contains_key(&id) {
+        } else if self.keeps_all || self.open.contains_key(&id) {
             a.links = 0;
             self.set(store, id, &a)?;
             self.tree.put(store, Key::new(0, ORPHAN, id), Vec::new())
@@ -225,13 +278,20 @@ impl FileSystem {
 
 pub(crate) enum Contents<'a> {
     Here(&'a [u8]),
-    At(Ptr),
+    /// In blocks, one after the other. There are several if the disk had no place that was large enough.
+    At(Vec<Ptr>),
 }
 
 pub(crate) fn contents(value: &[u8]) -> Result<Contents<'_>> {
     match value {
         [0, data @ ..] => Ok(Contents::Here(data)),
-        [1, ptr @ ..] => Ok(Contents::At(Ptr::read(&mut Reader(ptr))?)),
+        [1, all @ ..] => {
+            let (mut r, mut out) = (Reader(all), Vec::new());
+            while !r.0.is_empty() {
+                out.push(Ptr::read(&mut r)?);
+            }
+            Ok(Contents::At(out))
+        }
         _ => Err(Error::Damaged),
     }
 }
@@ -240,28 +300,17 @@ pub(crate) fn is_contents(key: &Key) -> bool {
     key.kind == DATA
 }
 
-/// Writes a piece of a file in one block, or in several if there is no place that is large enough.
-fn write_piece(fs: &mut FileSystem, store: &mut Store, id: u64, at: u64, data: &[u8]) -> Result<()> {
-    let key = Key::new(id, DATA, at);
-    let mut value = Vec::new();
-    if data.len() <= SMALL {
-        value.u8(0);
-        value.extend_from_slice(data);
-        return if data.is_empty() { Ok(()) } else { fs.tree.put(store, key, value) };
-    }
+fn write_blocks(store: &mut Store, data: &[u8], out: &mut Vec<Ptr>) -> Result<()> {
     match store.write(data) {
-        Ok(ptr) => {
-            value.u8(1);
-            ptr.write(&mut value);
-            fs.tree.put(store, key, value)
-        }
+        Ok(ptr) => out.push(ptr),
         Err(Error::NoSpace) if data.len() > UNIT => {
             let half = (data.len() / 2).next_multiple_of(UNIT);
-            write_piece(fs, store, id, at, &data[..half])?;
-            write_piece(fs, store, id, at + half as u64, &data[half..])
+            write_blocks(store, &data[..half], out)?;
+            write_blocks(store, &data[half..], out)?;
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
     }
+    Ok(())
 }
 
 impl Pool {
@@ -293,7 +342,9 @@ impl Pool {
             let data = data[..end].to_vec();
             fs.drop_records(store, file, n, n + 1)?;
             let before = store.written;
-            write_piece(fs, store, file, n * RECORD as u64, &data)?;
+            if !data.is_empty() {
+                fs.put_contents(store, Key::new(file, DATA, n * RECORD as u64), &data)?;
+            }
             fs.info.units += store.written - before;
             fs.records.pop_first();
         }
@@ -312,7 +363,9 @@ impl Pool {
         let (fs, store) = self.writable(node.fs)?;
         let old = fs.attributes(store, node.id)?;
         let &Attributes { mode, user, group, modified, .. } = new;
-        fs.set(store, node.id, &Attributes { mode, user, group, modified, changed: now, ..old })
+        fs.set(store, node.id, &Attributes { mode, user, group, modified, changed: now, ..old })?;
+        self.log.set_attributes(now, node, new);
+        Ok(())
     }
 
     /// A name in a folder
@@ -370,6 +423,7 @@ impl Pool {
         fs.set(store, id, &new_attributes(kind, mode, folder.id, now))?;
         fs.add_name(store, folder.id, name, id, kind)?;
         fs.count(store, folder.id, 1, now)?;
+        self.log.make(now, folder, name, kind, mode);
         Ok(Node { id, ..folder })
     }
 
@@ -415,7 +469,9 @@ impl Pool {
         a.changed = now;
         fs.set(store, node.id, &a)?;
         fs.add_name(store, folder.id, name, node.id, a.kind)?;
-        fs.count(store, folder.id, 1, now)
+        fs.count(store, folder.id, 1, now)?;
+        self.log.add_name(now, node, folder, name);
+        Ok(())
     }
 
     /// Removes a name. The file goes with its last one, or when the last program closes it.
@@ -432,7 +488,9 @@ impl Pool {
         }
         fs.tree.remove(store, &key)?;
         fs.count(store, folder.id, -1, now)?;
-        fs.unlinked(store, entry.id, now)
+        fs.unlinked(store, entry.id, now)?;
+        self.log.remove(now, folder, name, is_folder);
+        Ok(())
     }
 
     /// Moves a name. A file or an empty folder that has the new name already is replaced.
@@ -481,7 +539,9 @@ impl Pool {
         if a.kind == Kind::Folder {
             a.parent = to.id;
         }
-        fs.set(store, entry.id, &a)
+        fs.set(store, entry.id, &a)?;
+        self.log.rename(now, from, name, to, new);
+        Ok(())
     }
 
     /// Reads from a place in a file, and says how many bytes there were.
@@ -500,18 +560,14 @@ impl Pool {
             let len = part.len().min(RECORD - from);
             let part = &mut part[..len];
             part.fill(0);
-            let data = fs.record(store, node.id, number)?;
-            if let Some(data) = data.get(from..) {
-                let len = len.min(data.len());
-                part[..len].copy_from_slice(&data[..len]);
-            }
+            fs.read_record(store, node.id, number, from, part)?;
             done += len;
         }
         Ok(n)
     }
 
     pub fn write(&mut self, node: Node, at: u64, data: &[u8]) -> Result<()> {
-        let end = at.checked_add(data.len() as u64).filter(|&end| end < 1 << 62).ok_or(Error::Invalid)?;
+        at.checked_add(data.len() as u64).filter(|&end| end < 1 << 62).ok_or(Error::Invalid)?;
         let mut done = 0;
         while done < data.len() {
             self.reserve(node.fs, 17, false)?;
@@ -531,10 +587,11 @@ impl Pool {
                 record.resize(from + len, 0);
             }
             record[from..from + len].copy_from_slice(&data[done..done + len]);
+            self.touch(node, |a| a.size.max(place + len as u64))?;
+            self.log.write(self.now, node, place, &data[done..done + len]);
             done += len;
-            self.touch(node, |a| a.size.max(at + done as u64))?;
         }
-        self.touch(node, |a| a.size.max(if data.is_empty() { 0 } else { end }))
+        Ok(())
     }
 
     /// Makes a file shorter, or longer with zeros.
@@ -559,7 +616,9 @@ impl Pool {
                 fs.records.insert((node.id, number), last);
             }
         }
-        self.touch(node, |_| size)
+        self.touch(node, |_| size)?;
+        self.log.set_size(self.now, node, size);
+        Ok(())
     }
 
     fn touch(&mut self, node: Node, size: impl FnOnce(&Attributes) -> u64) -> Result<()> {

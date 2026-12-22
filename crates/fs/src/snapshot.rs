@@ -6,7 +6,7 @@
 
 use crate::bytes::{Reader, Writer};
 use crate::files::{contents, is_contents, Contents};
-use crate::pool::{FileSystem, Info, Pool, FILES, SNAPSHOT};
+use crate::pool::{check_name, FileSystem, Info, Pool, FILES, SNAPSHOT};
 use crate::space::Space;
 use crate::store::{Ptr, Store, SECTOR, UNIT};
 use crate::tree::{walk, Key};
@@ -27,12 +27,12 @@ pub struct Snapshot {
     pub time: u64,
     /// Tells it from all others, also in other pools
     pub global: u64,
-    root: Option<Ptr>,
+    pub(crate) root: Option<Ptr>,
     /// The one before it, or 0, and the commit of that one or of the origin of a clone
-    before: u64,
+    pub(crate) before: u64,
     since: u64,
     dead: u64,
-    next_node: u64,
+    pub(crate) next_node: u64,
     units: u64,
     pub clones: u64,
 }
@@ -104,20 +104,22 @@ impl Pool {
         Ok(all)
     }
 
-    fn snapshot_info(&mut self, id: u64) -> Result<Snapshot> {
+    pub(crate) fn snapshot_info(&mut self, id: u64) -> Result<Snapshot> {
         let value = self.table.get(&mut self.store, &Key::new(id, SNAPSHOT, 0))?;
         Snapshot::read(id, &value.ok_or(Error::NotFound)?)
     }
 
-    fn put_snapshot(&mut self, s: &Snapshot) -> Result<()> {
+    pub(crate) fn put_snapshot(&mut self, s: &Snapshot) -> Result<()> {
         self.table.put(&mut self.store, Key::new(s.id, SNAPSHOT, 0), s.write())
     }
 
     /// Keeps a file system as it is now. This takes the same time for any size. `global` has to be random.
     pub fn snapshot(&mut self, fs: u64, name: &str, global: u64) -> Result<u64> {
-        if name.is_empty() || name.len() > 200 || name.contains(['/', '\0']) {
-            return Err(Error::Invalid);
-        }
+        self.take_snapshot(fs, name, global, self.now)
+    }
+
+    pub(crate) fn take_snapshot(&mut self, fs: u64, name: &str, global: u64, time: u64) -> Result<u64> {
+        check_name(name)?;
         if self.snapshots(fs)?.iter().any(|s| s.name == name) {
             return Err(Error::Exists);
         }
@@ -126,8 +128,7 @@ impl Pool {
         self.commit_always()?;
         let commit = self.last_commit();
         let (id, dead) = (self.id(), self.id());
-        let time = self.now;
-        let info = &mut self.writable(fs)?.0.info;
+        let (mut info, open) = self.info(fs)?;
         let s = Snapshot {
             id,
             of: fs,
@@ -144,6 +145,10 @@ impl Pool {
             clones: 0,
         };
         (info.latest, info.since, info.dead) = (id, commit, dead);
+        self.put_info(fs, &info)?;
+        if open {
+            self.in_use.get_mut(&fs).expect("it is open").info = info;
+        }
         self.put_snapshot(&s)?;
         self.commit()?;
         Ok(id)
@@ -204,7 +209,7 @@ impl Pool {
     }
 
     /// What is known about a file system, and whether it is in use
-    fn info(&mut self, id: u64) -> Result<(Info, bool)> {
+    pub(crate) fn info(&mut self, id: u64) -> Result<(Info, bool)> {
         if let Some(fs) = self.in_use.get(&id) {
             return Ok((fs.info.clone(), true));
         }
@@ -214,16 +219,20 @@ impl Pool {
 
     /// Makes a file system that starts with the files of a snapshot. They share their blocks.
     pub fn clone_snapshot(&mut self, snapshot: u64, name: &str) -> Result<u64> {
+        check_name(name)?;
+        let id = self.clone_to(snapshot, name.to_string(), false)?;
+        self.remove_orphans(id)?;
+        Ok(id)
+    }
+
+    pub(crate) fn clone_to(&mut self, snapshot: u64, name: String, copy: bool) -> Result<u64> {
         let mut s = self.snapshot_info(snapshot)?;
-        if name.len() > 200 {
-            return Err(Error::Invalid);
-        }
         if self.list()?.iter().any(|(_, info)| info.name == name) {
             return Err(Error::Exists);
         }
         let (id, dead) = (self.id(), self.id());
         let info = Info {
-            name: name.to_string(),
+            name,
             root: s.root,
             next_node: s.next_node,
             latest: 0,
@@ -232,13 +241,13 @@ impl Pool {
             dead,
             units: s.units,
             quota: 0,
+            copy,
         };
         self.put_info(id, &info)?;
         s.clones += 1;
         self.put_snapshot(&s)?;
         self.commit()?;
-        self.in_use.insert(id, FileSystem::new(info, false));
-        self.remove_orphans(id)?;
+        self.in_use.insert(id, FileSystem::new(info, copy));
         Ok(id)
     }
 
@@ -263,6 +272,10 @@ impl Pool {
         if !self.snapshots(id)?.is_empty() {
             return Err(Error::Busy);
         }
+        self.remove_file_system(id)
+    }
+
+    pub(crate) fn remove_file_system(&mut self, id: u64) -> Result<()> {
         self.leave(id)?;
         let (info, _) = self.info(id)?;
         self.free_changes(&info)?;
@@ -291,7 +304,8 @@ impl Pool {
         (info.root, info.units) = (s.root, s.units);
         self.put_info(id, &info)?;
         if open {
-            self.in_use.insert(id, FileSystem::new(info, false));
+            let copy = info.copy;
+            self.in_use.insert(id, FileSystem::new(info, copy));
         }
         self.commit()?;
         if open {
@@ -338,8 +352,7 @@ impl Pool {
         let mut out = Scrubbed::default();
         let before = self.store.repaired;
         let units = self.store.space.units();
-        let mut counted =
-            Space::empty(self.store.space.start(), units, self.store.space.first(), crate::pool::places_at_end());
+        let mut counted = Space::empty(self.store.space.start(), units, crate::pool::places_at_end());
         let mut twice = false;
         let whole = self.every_block(0, &mut |store, ptr| {
             out.blocks += 1;
@@ -396,8 +409,8 @@ fn blocks(store: &mut Store, root: &Ptr, since: u64, f: &mut dyn FnMut(&mut Stor
     walk(store, root, since, &mut |store, ptr, item| match item {
         None => f(store, ptr),
         Some((key, value)) if is_contents(&key) => match contents(value)? {
-            Contents::At(ptr) if ptr.birth > since => f(store, &ptr),
-            _ => Ok(()),
+            Contents::At(all) => all.iter().filter(|ptr| ptr.birth > since).try_for_each(|ptr| f(store, ptr)),
+            Contents::Here(_) => Ok(()),
         },
         _ => Ok(()),
     })
