@@ -49,6 +49,8 @@ devices at the same addresses. `cargo xtask run-riscv64` starts it.
   `mtval` after an error. It uses one processor, and turns interrupts off. The timer (CLINT) wakes it from `wfi`.
 - Serial port: a 16550 at 0x10000000. Clock: goldfish RTC at 0x101000. Virtio 1.0 devices: 0x10001000 to 0x10008000.
   Writing 0x5555 to 0x100000 turns the machine off.
+- If bit 23 of `misa` is set, the processor has the WebAssembly mode of [Circuits](https://github.com/meringu/circuits),
+  and programs run in it. Otherwise wasmi runs them, as in QEMU.
 
 ## Tooling
 

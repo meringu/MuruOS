@@ -3,7 +3,8 @@
 The user space of MuruOS is WebAssembly. A program is a WASI preview 1 command. The kernel contains an interpreter,
 [wasmi](https://github.com/wasmi-labs/wasmi), and a WASI import is the system call. There is no ring 3, no page table per
 program and no ELF loader. The interpreter checks every memory access, so a program can't read or change the memory of
-another one or of the kernel.
+another one or of the kernel. On the processor of [Circuits](https://github.com/meringu/circuits) there is no
+interpreter: the processor runs WebAssembly itself, and makes the same checks.
 
 ## Layout
 
@@ -72,7 +73,8 @@ snapshots, a limit and a passphrase.
   about 15.
 - **What runs the instructions** is behind the traits in `engine` of `crates/core`. `interpreter` has wasmi, which works
   on every processor. A kernel can bring another one with `Host::engine`, and leave wasmi out with `default-features =
-  false`.
+  false`. The riscv64 kernel has both, and chooses when it starts. Its `programs` prepares each function for the
+  processor of Circuits when it is first called, and keeps up to 4 MB of prepared programs for the next time they run.
 - **The shell is an ordinary program.** It needs `spawn`, `wait`, `signal` and `pipe`, which WASI lacks, so those are in
   a module of our own, `muruos`.
 - **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C, ctrl-Z and ctrl-D), so that it is the same

@@ -9,14 +9,18 @@
 
 extern crate alloc;
 
+mod programs;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
 use linked_list_allocator::LockedHeap;
+use muru_core::engine::Engine;
 use muru_core::files::Disk;
 use muru_core::host::Host;
+use muru_core::interpreter::Interpreter;
 use muru_core::net::Card;
 use muru_core::process::Kernel;
 use muru_core::virtio::Bus;
@@ -160,6 +164,9 @@ impl Host for RiscvHost {
     }
     fn card(&mut self) -> Option<Box<dyn Card>> {
         VIRTIO.card()
+    }
+    fn engine(&mut self) -> Box<dyn Engine> {
+        if programs::has_mode() { Box::new(programs::Processor::default()) } else { Box::new(Interpreter) }
     }
     fn shutdown(&mut self) -> ! {
         unsafe { write_volatile(POWER, OFF) };

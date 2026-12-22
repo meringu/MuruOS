@@ -624,6 +624,7 @@ version = "0.3.0"
 dependencies = [
  "linked_list_allocator",
  "muru-core",
+ "prepare",
 ]
 
 [[package]]
@@ -747,6 +748,15 @@ dependencies = [
  "cpubits",
  "cpufeatures",
  "universal-hash",
+]
+
+[[package]]
+name = "prepare"
+version = "1.0.0"
+source = "git+https://github.com/meringu/circuits?rev=f7b911fc544b2cd6f382e4c6921e230221b30c3c#f7b911fc544b2cd6f382e4c6921e230221b30c3c"
+dependencies = [
+ "libm",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]
@@ -1145,7 +1155,7 @@ dependencies = [
  "wasmi_collections",
  "wasmi_core",
  "wasmi_ir",
- "wasmparser",
+ "wasmparser 0.228.0",
 ]
 
 [[package]]
@@ -1177,6 +1187,15 @@ name = "wasmparser"
 version = "0.228.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4abf1132c1fdf747d56bbc1bb52152400c70f336870f968b85e89ea422198ae3"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "wasmparser"
+version = "0.264.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
 dependencies = [
  "bitflags 2.13.2",
 ]
