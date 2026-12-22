@@ -3,10 +3,11 @@
 import std/bytes
 import std/io
 
-# The next byte, or -1 if there are no more
+# The next byte, or -1 if there are no more. It comes from the stream for errors, which is the terminal even if the input
+# is a file or a pipe.
 export next! : i32
 next! =
-  match io.read!(io.stdin)
+  match io.read!(io.stderr)
     Ok([b, ..]) -> b
     _ -> -1
 

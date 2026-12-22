@@ -4,8 +4,11 @@ import "lib/tool.muru"
 import std/bytes
 import std/io
 
+usage : bytes
+usage = "uniq [-cd] [FILE]"
+
 main!(args) =
-  (letters, names) = tool.options(args)
+  (letters, names) = tool.options!(args, "cd", usage)
   (status, (line, n)) =
     tool.lines!("uniq", names, ("", 0), ((before, n), line) =>
       if n > 0 and line == before then ((before, n + 1), "") else ((line, 1), shown(before, n, letters)))

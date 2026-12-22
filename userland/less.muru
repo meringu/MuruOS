@@ -1,0 +1,114 @@
+# less [FILE]: shows a long text a page at a time
+#
+# Space, page up and page down, the arrows, `g` for the start and `G` for the end, `/` to search, `n` for the next line
+# that has it, and `q` to leave
+
+import "lib/keys.muru"
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/list
+import std/process
+
+usage : bytes
+usage = "less [FILE]"
+
+main!(args) =
+  (_, names) = tool.options!(args, "", usage)
+  if len(names) > 1 or names == [] and io.is_terminal!(io.stdin) then
+    tool.usage!(usage)
+  else
+    (status, lines) = tool.all_lines!("less", names)
+    if status != 0 then
+      status
+    else if not io.is_terminal!(io.stdout) then
+      tool.print_lines!(lines)
+      0
+    else
+      columns = size!("COLUMNS", 80)
+      rows = size!("LINES", 25) - 1
+      # A line that is too long goes on in the next row.
+      shown = list.fold(lines, [], (out, line) => out ++ pieces(bytes.characters(plain(line, 0, 0, "")), columns, []))
+      if len(shown) <= rows then
+        tool.print_lines!(shown)
+      else
+        system.single_keys!(true)
+        page!(shown, 0, rows, "", if names == [] then "" else names[0] ++ "  ")
+        system.single_keys!(false)
+        io.print!("\r\x1b[K")
+      0
+
+size! : (bytes, i32) -> i32
+size!(name, default) =
+  match process.env!(name)
+    Some(text) -> tool.whole(text, default)
+    None -> default
+
+# Tabs become spaces, and other bytes that would move the cursor are left out.
+plain : (bytes, i32, i32, bytes) -> bytes
+plain(line, at, column, out) =
+  if at >= len(line) then out
+  else if line[at] == '\t' then
+    n = 8 - column % 8
+    plain(line, at + 1, column + n, out ++ bytes.repeat(" ", n))
+  else if line[at] < 32 or line[at] == 127 then plain(line, at + 1, column, out)
+  else plain(line, at + 1, if line[at] >= 0x80 and line[at] < 0xc0 then column else column + 1, out ++ byte(line[at]))
+
+pieces : ([bytes], i32, [bytes]) -> [bytes]
+pieces(letters, columns, out) =
+  if len(letters) <= columns then
+    out ++ [bytes.join(letters, "")]
+  else
+    pieces(slice(letters, columns, len(letters)), columns, out ++ [bytes.join(slice(letters, 0, columns), "")])
+
+# `top` is the first line on the screen, and `wanted` what was searched for.
+page! : ([bytes], i32, i32, bytes, bytes) -> ()
+page!(lines, top, rows, wanted, name) =
+  last = len(lines) - rows
+  at = max(0, min(top, last))
+  text = list.fold(slice(lines, at, at + rows), "", (out, line) => out ++ line ++ "\x1b[K\r\n")
+  percent = bytes.from_int(i64((at + rows) * 100 / len(lines)))
+  io.print!("\x1b[H" ++ text ++ "\x1b[7m " ++ name ++ percent ++ "%  space: next page  q: leave \x1b[0m\x1b[K")
+  match keys.next!
+    -1 | 'q' | 'Q' | 3 -> ()
+    ' ' | 'f' -> page!(lines, at + rows, rows, wanted, name)
+    'b' -> page!(lines, at - rows, rows, wanted, name)
+    '\r' | '\n' | 'j' -> page!(lines, at + 1, rows, wanted, name)
+    'k' -> page!(lines, at - 1, rows, wanted, name)
+    'g' -> page!(lines, 0, rows, wanted, name)
+    'G' -> page!(lines, last, rows, wanted, name)
+    'n' -> page!(lines, found(lines, at + 1, wanted, at), rows, wanted, name)
+    '/' ->
+      next = ask!("")
+      page!(lines, found(lines, at, next, at), rows, next, name)
+    0x1b ->
+      match keys.special!(keys.next!)
+        'A' -> page!(lines, at - 1, rows, wanted, name)
+        'B' -> page!(lines, at + 1, rows, wanted, name)
+        '5' -> page!(lines, at - rows, rows, wanted, name)
+        '6' -> page!(lines, at + rows, rows, wanted, name)
+        'H' -> page!(lines, 0, rows, wanted, name)
+        'F' -> page!(lines, last, rows, wanted, name)
+        _ -> page!(lines, at, rows, wanted, name)
+    _ -> page!(lines, at, rows, wanted, name)
+
+# The first line from `at` on that has a text, or `none`
+found : ([bytes], i32, bytes, i32) -> i32
+found(lines, at, wanted, none) =
+  if at >= len(lines) or wanted == "" then none
+  else if bytes.contains(lines[at], wanted) then at
+  else found(lines, at + 1, wanted, none)
+
+# What to search for, typed in the last row
+ask! : bytes -> bytes
+ask!(typed) =
+  io.print!("\r/" ++ typed ++ "\x1b[K")
+  match keys.next!
+    -1 | '\r' | '\n' -> typed
+    3 -> ""
+    8 | 127 ->
+      letters = bytes.characters(typed)
+      ask!(bytes.join(slice(letters, 0, len(letters) - 1), ""))
+    b if b < 32 -> ask!(typed)
+    b -> ask!(typed ++ keys.letter!(b))

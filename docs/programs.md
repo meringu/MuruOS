@@ -30,6 +30,29 @@ next start.
 
 A program that starts with the line `#!/bin/muru` can be started by its name: `./hello.muru`.
 
+## Scripts
+
+A script is a file with commands of the shell, `mush`, which starts with the line `#!/bin/mush`.
+
+```sh
+#!/bin/mush
+# Compiles each program that is named, and says which ones have errors
+for program in "$@"; do
+  if muru check $program 2> /tmp/errors; then
+    echo $program: $(wc -l < $program) lines
+  else
+    echo $program: has errors
+  fi
+done
+```
+
+- `if` with `elif` and `else`, `for NAME in WORDS`, `while` and `until` work as in other shells. There are no functions, no
+  `case`, no arithmetic (`$((1 + 1))`), and no programs in the background (`&`).
+- A variable is always one word, even if it has spaces and there are no quotes around it. `$(...)` without quotes becomes
+  a word for each word that was printed.
+- A loop or `if` that is part of a pipeline or has a redirect runs in a shell of its own, so its `cd` and its variables end
+  with it.
+
 ## What the programs share
 
 | File | |

@@ -6,8 +6,11 @@ import std/bytes
 import std/file
 import std/io
 
+usage : bytes
+usage = "du [-h] [PATH...]"
+
 main!(args) =
-  (letters, paths) = tool.options(args)
+  (letters, paths) = tool.options!(args, "hs", usage)
   each!(if paths == [] then ["."] else paths, tool.has(letters, 'h'), 0)
 
 each!([], _, status) = status

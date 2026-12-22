@@ -7,8 +7,11 @@ import "lib/tool.muru"
 import std/bytes
 import std/io
 
+usage : bytes
+usage = "tr [-ds] FROM [TO]"
+
 main!(args) =
-  (letters, sets) = tool.options(args)
+  (letters, sets) = tool.options!(args, "ds", usage)
   remove = tool.has(letters, 'd')
   squeeze = tool.has(letters, 's')
   match sets
@@ -16,7 +19,7 @@ main!(args) =
     [from, to] if to != "" and not remove ->
       target = expand(to, "")
       translate!(table(expand(from, ""), target, false), if squeeze then target else "")
-    _ -> tool.usage!("tr [-ds] FROM [TO]")
+    _ -> tool.usage!(usage)
 
 expand : (bytes, bytes) -> bytes
 expand("", out) = out

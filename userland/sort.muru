@@ -4,8 +4,11 @@ import "lib/tool.muru"
 import std/bytes
 import std/list
 
+usage : bytes
+usage = "sort [-nru] [FILE...]"
+
 main!(args) =
-  (letters, names) = tool.options(args)
+  (letters, names) = tool.options!(args, "nru", usage)
   (status, lines) = tool.all_lines!("sort", names)
   sorted = if tool.has(letters, 'n') then by_number(lines) else list.sort(lines, (a, b) => a < b)
   turned = if tool.has(letters, 'r') then list.reverse(sorted) else sorted

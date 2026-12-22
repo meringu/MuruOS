@@ -5,11 +5,14 @@ import "lib/tree.muru"
 import std/file
 import std/io
 
+usage : bytes
+usage = "cp [-r] FROM... TO"
+
 main!(args) =
-  (letters, names) = tool.options(args)
+  (letters, names) = tool.options!(args, "rR", usage)
   n = len(names) - 1
   if n < 1 then
-    tool.usage!("cp [-r] FROM... TO")
+    tool.usage!(usage)
   else if n > 1 and not file.is_folder!(names[n]) then
     tool.fail!("cp", names[n], "Not a directory")
   else

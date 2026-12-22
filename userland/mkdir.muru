@@ -3,9 +3,12 @@
 import "lib/tool.muru"
 import std/file
 
+usage : bytes
+usage = "mkdir [-p] FOLDER..."
+
 main!(args) =
-  (letters, folders) = tool.options(args)
-  if folders == [] then tool.usage!("mkdir [-p] FOLDER...") else each!(folders, tool.has(letters, 'p'), 0)
+  (letters, folders) = tool.options!(args, "p", usage)
+  if folders == [] then tool.usage!(usage) else each!(folders, tool.has(letters, 'p'), 0)
 
 each!([], _, status) = status
 each!([folder, ..rest], parents, status) =

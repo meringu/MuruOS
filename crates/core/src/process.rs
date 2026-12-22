@@ -152,7 +152,12 @@ impl Kernel {
         } else if !self.programs.iter().any(|p| p.id == first && busy(p)) {
             for i in 0..self.programs.len() {
                 let p = &self.programs[i];
-                if busy(p) && !self.programs.iter().any(|child| child.parent == p.id) {
+                // In a loop of short programs, it has often just ended when the shell gets to wait for it.
+                let awaited = |w: &Program| matches!(w.state, State::Waiting(_, Request::Wait { id }) if id == p.id);
+                if matches!(p.state, State::Ended(_)) && self.programs.iter().any(awaited) {
+                    self.programs[i].state = State::Ended(INTERRUPTED);
+                    self.sys.interrupting = false;
+                } else if busy(p) && !self.programs.iter().any(|child| child.parent == p.id) {
                     self.end(i, INTERRUPTED);
                     self.sys.interrupting = false;
                 }

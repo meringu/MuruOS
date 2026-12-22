@@ -4,8 +4,11 @@ import "lib/tool.muru"
 import std/bytes
 import std/io
 
+usage : bytes
+usage = "uname [-amnrs]"
+
 main!(args) =
-  (letters, _) = tool.options(args)
+  (letters, _) = tool.options!(args, "amnrs", usage)
   all = tool.has(letters, 'a')
   parts =
     (if all or letters == "" or tool.has(letters, 's') then ["MuruOS"] else [])

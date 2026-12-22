@@ -4,9 +4,12 @@ import "lib/tool.muru"
 import "lib/tree.muru"
 import std/file
 
+usage : bytes
+usage = "rm [-rf] FILE..."
+
 main!(args) =
-  (letters, names) = tool.options(args)
-  if names == [] and not tool.has(letters, 'f') then tool.usage!("rm [-rf] FILE...") else each!(names, letters, 0)
+  (letters, names) = tool.options!(args, "rRf", usage)
+  if names == [] and not tool.has(letters, 'f') then tool.usage!(usage) else each!(names, letters, 0)
 
 each!([], _, status) = status
 each!([name, ..rest], letters, status) =

@@ -3,7 +3,10 @@
 import "lib/tool.muru"
 import std/io
 
+usage : bytes
+usage = "cat [FILE...]"
+
 main!(args) =
-  (_, names) = tool.options(args)
+  (_, names) = tool.options!(args, "", usage)
   (status, _) = tool.files!("cat", names, (), (stream, _, _) => tool.pieces!(stream, (), (_, piece) => io.print!(piece)))
   status

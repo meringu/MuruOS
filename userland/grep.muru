@@ -11,9 +11,12 @@ import std/bytes
 import std/file
 import std/io
 
+usage : bytes
+usage = "grep [-Fchilnqrv] PATTERN [FILE...]"
+
 main!(args) =
-  match tool.options(args)
-    (_, []) -> tool.usage!("grep [-Fchilnqrv] PATTERN [FILE...]")
+  match tool.options!(args, "FchilnqrvR", usage)
+    (_, []) -> tool.usage!(usage)
     (letters, [text, ..names]) ->
       deep = tool.has(letters, 'r') or tool.has(letters, 'R')
       files = if deep then all_files!(if names == [] then ["."] else names, []) else names

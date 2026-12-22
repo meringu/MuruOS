@@ -17,9 +17,9 @@ three
 two
 ```
 
-- **Shell:** `mush` has pipes, redirects, variables, `*` and `?`, `;`, `&&` and `||`, scripts, history, and completion with
-  tab.
-- **Programs:** `cat cp cut date du find grep head ls mkdir mv rm sort tail tee test tr uniq wc xxd` and more,
+- **Shell:** `mush` has pipes, redirects, variables, `$(...)`, `*` and `?`, `;`, `&&` and `||`, `if`, `for` and `while`,
+  scripts, history, and completion with tab.
+- **Programs:** `cat cp cut date du find grep head less ls mkdir mv rm sort tail tee test tr uniq wc xxd` and more,
   one small `.wasm` file each.
 - **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
   the others are in `/usr/src`.

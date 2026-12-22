@@ -17,6 +17,8 @@ struct TestHost {
     next: Option<u8>,
     /// All of it at once instead.
     early: bool,
+    /// How often keys were asked for since all programs waited
+    busy: u32,
     t: u64,
     idle: u32,
     disk: Option<TestDisk>,
@@ -53,6 +55,12 @@ impl Host for TestHost {
         if self.early {
             self.input.pop_front()
         } else {
+            // Ctrl-C also comes while programs run.
+            self.busy += 1;
+            if self.busy > 5000 && self.input.front() == Some(&3) {
+                self.busy = 0;
+                return self.input.pop_front();
+            }
             self.next.take()
         }
     }
@@ -64,6 +72,7 @@ impl Host for TestHost {
         1_797_000_000_000_000_000
     }
     fn idle(&mut self) {
+        self.busy = 0;
         self.next = self.input.pop_front();
         self.t += 1_000_000;
         self.idle = if self.next.is_some() { 0 } else { self.idle + 1 };
@@ -123,7 +132,7 @@ fn machine(
         fs.write_file(ROOT, &format!("/home/{name}"), text.as_bytes()).unwrap();
     }
     let input = keys.bytes().collect();
-    let host = TestHost { out: out.clone(), input, next: None, early, t: 0, idle: 0, disk };
+    let host = TestHost { out: out.clone(), input, next: None, early, busy: 0, t: 0, idle: 0, disk };
     let mut kernel = Kernel::new(fs, Box::new(host));
     let id = kernel.start(args).unwrap();
     let status = kernel.finish(id);
@@ -196,7 +205,9 @@ fn status_and_lists() {
     ]);
     assert_eq!(o, "recovered\nok\n0\nmush: nosuchcmd: command not found\n127\n1\n");
     assert_eq!(typed(&["/bin/mush", "-c", "exit 7"], "").1, 7);
-    assert_eq!(run(&["echo a |", "| cat", "&& x", "echo 'a", "echo >", "echo & "]).lines().count(), 6);
+    for wrong in ["echo a |", "| cat", "&& x", "echo 'a", "echo >", "echo & "] {
+        assert_eq!(run(&["echo not run", wrong]).lines().count(), 1, "{wrong}");
+    }
 }
 
 #[test]
@@ -250,6 +261,75 @@ fn scripts() {
         "hi\nmush: nofile: No such file or directory\n127\n"
     );
     assert_eq!(run(&["echo junk > j; ./j; echo $?"]), "mush: ./j: Not a program\n126\n");
+}
+
+#[test]
+fn commands_with_commands_inside() {
+    let cases = [
+        ("for i in 1 2 'a b'; do echo $i; echo -; done", "1\n-\n2\n-\na b\n-\n"),
+        ("touch b a; for f in *; do echo \"<$f>\"; done; for f in; do echo $f; done; echo $?", "<a>\n<b>\n0\n"),
+        ("if false; then echo a; elif true; then echo b; else echo c; fi; if false; then x; fi; echo $?", "b\n0\n"),
+        ("if cd /nope; then echo a; else echo $?; fi", "mush: cd: /nope: No such file or directory\n1\n"),
+        ("while [ ! -e d ]; do echo x; mkdir d; done; until test ! -e d; do rmdir d; done; ls", "x\n"),
+        ("for a in 1 2; do for b in x y; do [ $a$b = 1y ] && echo $a$b; done; done; echo $a", "1y\n2\n"),
+        (
+            "for i in 3 1 2; do echo $i; done | sort > f; cat f; for i in 5; do echo $i; done >> f; tail -1 f",
+            "1\n2\n3\n5\n",
+        ),
+        ("echo $(echo a; echo b) \"$(echo a; echo b)\" x$(echo ')')y", "a b a\nb x)y\n"),
+        ("for i in $(seq 3); do echo $i; done; x=$(echo one two | wc -w); echo $(echo $(echo $x))", "1\n2\n3\n2\n"),
+        ("echo done if; echo for", "done if\nfor\n"),
+        ("echo a &&\n\n echo b |\n cat # c\necho 'x\ny' z\\\nw", "a\nb\nx\ny zw\n"),
+        ("for i in 1; do echo $i", "mush: there is no `done`\n"),
+        ("echo a; done", "mush: there is nothing that this `done` belongs to\n"),
+        ("if true; then echo a; fi echo b", "mush: there is no ; before the next command\n"),
+        ("for i do echo a; done", "mush: `for` needs a name, `in` and words\n"),
+        ("for i in 1 > f; do echo a; done", "mush: a redirect goes after `done`\n"),
+        ("while true; echo a; done", "mush: there is nothing that this `done` belongs to\n"),
+        ("echo $(echo a", "mush: a $( has no )\n"),
+        ("| cat", "mush: there is no command before |\n"),
+        ("echo a ||", "mush: there is no command after ||\n"),
+    ];
+    for (line, want) in cases {
+        assert_eq!(run(&[line]), want, "{line}");
+    }
+    let script = "echo '#!/bin/mush\nfor f in \"$@\"\ndo\n  if test -d $f\n  then echo $f is a folder\n  fi\ndone' > s; ./s /bin s '/etc'";
+    assert_eq!(run(&[script]), "/bin is a folder\n/etc is a folder\n");
+    assert_eq!(run(&["echo 'for i in 1; do echo $1 $i; done | cat' > s; mush s arg"]), "arg 1\n");
+}
+
+#[test]
+fn a_command_over_several_lines() {
+    let out = screen(&session("for i in 1 2\ndo echo $i\ndone\necho 'a\nb'"));
+    let want = "muru:~$ for i in 1 2\n> do echo $i\n> done\n1\n2\nmuru:~$ echo 'a\n> b'\na\nb\n";
+    assert!(out.contains(want), "{out}");
+    // Also when no program runs for long
+    for script in ["while true; do true; done", "while true; do cd /; done", "while true; do true; done | cat"] {
+        let out = screen(&typed(&["/bin/mush"], &format!("{script}\n\x03echo $?\nexit\n")).0);
+        assert!(out.contains("^C\n") && out.contains("$ echo $?\n130\n"), "{out}");
+    }
+    // Ctrl-C ends the whole loop, or gives up the command.
+    let out = screen(&session("while true; do sleep 100; done\n\x03if true\n\x03echo $?"));
+    assert!(out.contains("^C\nmuru:~$ if true\n> ^C\nmuru:~$ echo $?\n130\n"), "{out}");
+}
+
+#[test]
+fn a_page_at_a_time() {
+    let (out, _) =
+        typed(&["/bin/mush"], "seq 100 | less\n G/7\nn\x1b[Aq\nseq 3 | less\nseq 30 | less | tail -1\nless\nexit\n");
+    let pages: Vec<&str> = out.split("\x1b[H").skip(1).map(|p| p.split("\x1b[K").next().unwrap()).collect();
+    assert_eq!(pages, ["1", "25", "77", "77", "77", "76"]);
+    assert!(out.contains("24%") && out.contains("$ exit"), "{out}");
+}
+
+#[test]
+fn options_that_are_unknown() {
+    let o = run(&["ls -z; ls --help; echo $?; wc -lx"]);
+    let usage = "usage: ls [-1ahl] [PATH...]\n";
+    assert_eq!(
+        o,
+        format!("there is no option -z\n{usage}{usage}2\nthere is no option -x\nusage: wc [-clw] [FILE...]\n")
+    );
 }
 
 #[test]

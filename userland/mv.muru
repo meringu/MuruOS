@@ -4,11 +4,14 @@ import "lib/tool.muru"
 import "lib/tree.muru"
 import std/file
 
+usage : bytes
+usage = "mv FROM... TO"
+
 main!(args) =
-  (_, names) = tool.options(args)
+  (_, names) = tool.options!(args, "f", usage)
   n = len(names) - 1
   if n < 1 then
-    tool.usage!("mv FROM... TO")
+    tool.usage!(usage)
   else if n > 1 and not file.is_folder!(names[n]) then
     tool.fail!("mv", names[n], "Not a directory")
   else

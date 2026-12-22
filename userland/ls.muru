@@ -10,8 +10,11 @@ import std/io
 import std/list
 import std/process
 
+usage : bytes
+usage = "ls [-1ahl] [PATH...]"
+
 main!(args) =
-  (letters, paths) = tool.options(args)
+  (letters, paths) = tool.options!(args, "1ahl", usage)
   single = tool.has(letters, '1') or not io.is_terminal!(io.stdout)
   width =
     match process.env!("COLUMNS")

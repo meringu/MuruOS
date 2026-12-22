@@ -5,8 +5,11 @@ import std/file
 import std/io
 import std/list
 
+usage : bytes
+usage = "tee [-a] [FILE...]"
+
 main!(args) =
-  (letters, names) = tool.options(args)
+  (letters, names) = tool.options!(args, "a", usage)
   (status, files) = open_all!(names, tool.has(letters, 'a'), 0, [])
   result = tool.pieces!(io.stdin, (), (_, piece) =>
     io.print!(piece)

@@ -3,11 +3,24 @@
 import std/bytes
 import std/file
 import std/io
+import std/process
 
 # Splits arguments into the letters of the options, such as `-la`, and the rest. After `--` everything is the rest, and so
-# is `-` alone.
-export options : [bytes] -> (bytes, [bytes])
-options(args) = options_from(args, "", [])
+# is `-` alone. If a letter isn't in `known`, this shows how to use the program and ends it.
+export options! : ([bytes], bytes, bytes) -> (bytes, [bytes])
+options!(args, known, text) =
+  (letters, rest) = options_from(args, "", [])
+  match unknown(letters, known)
+    "" -> ()
+    letter ->
+      # `--help` asks for it.
+      if letter == "-" then () else io.warn!("there is no option -" ++ letter)
+      process.exit!(usage!(text))
+  (letters, rest)
+
+unknown : (bytes, bytes) -> bytes
+unknown("", _) = ""
+unknown([letter, ..rest], known) = if has(known, letter) then unknown(rest, known) else byte(letter)
 
 options_from : ([bytes], bytes, [bytes]) -> (bytes, [bytes])
 options_from([], letters, rest) = (letters, rest)
