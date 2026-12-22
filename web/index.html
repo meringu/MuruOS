@@ -101,6 +101,7 @@
     <li><button type="button" disabled>find / -name '*.txt'</button></li>
     <li><button type="button" disabled>fs snapshot /home@monday; ls /home/.snapshots</button></li>
     <li><button type="button" disabled>fs</button></li>
+    <li><button type="button" disabled>su root pkg install rg snake</button></li>
   </ul>
   <h2>Write a program</h2>
   <p>The Murulang compiler and a text editor are part of MuruOS. <code>edit hello.muru</code> opens an example that is already
@@ -116,6 +117,11 @@
   <p><code>fetch -o FILE ADDRESS</code> saves a file, and without <code>-o</code> it is printed. The emulator turns the request
     into one of your browser, which only loads from servers that allow other websites to read them (CORS), as GitHub Pages
     does.</p>
+  <h2>More programs</h2>
+  <p><code>pkg</code> lists programs that aren't part of MuruOS: <code>rg</code> (ripgrep) searches files, <code>jaq</code>
+    works with JSON, and <code>snake</code> is a game. The first two are Rust programs from crates.io, without changes.
+    <code>su root pkg install rg</code> loads one from this website, and checks the signature of the list and the checksum of
+    the program.</p>
   <h2>How it works</h2>
   <p>The kernel is Rust, and turns programs into machine code when they start. Each program is a <code>.wasm</code>
     file with memory of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator
