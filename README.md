@@ -28,7 +28,8 @@ two
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 
-- **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk, and
+- **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk, encrypts
+  what you choose with a passphrase, and
   sends what changed to another computer. If the power fails, files are as they were at the last `sync`, which happens
   whenever all programs wait. [How it works](docs/files.md)
 

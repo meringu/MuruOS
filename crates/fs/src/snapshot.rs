@@ -120,6 +120,10 @@ impl Pool {
 
     /// Keeps a file system as it is now. This takes the same time for any size. `global` has to be random.
     pub fn snapshot(&mut self, fs: u64, name: &str, global: u64) -> Result<u64> {
+        let key = self.info(fs)?.0.key;
+        if self.is_locked(key) {
+            return Err(Error::Locked);
+        }
         self.take_snapshot(fs, name, global, self.now)
     }
 
@@ -162,7 +166,14 @@ impl Pool {
     /// Makes the files of a snapshot readable, under its number.
     pub fn open_snapshot(&mut self, id: u64) -> Result<u64> {
         let s = self.snapshot_info(id)?;
-        let info = Info { name: s.name, root: s.root, next_node: s.next_node, units: s.units, ..Info::default() };
+        let info = Info {
+            name: s.name,
+            root: s.root,
+            next_node: s.next_node,
+            units: s.units,
+            key: s.root.map_or(0, |root| root.key),
+            ..Info::default()
+        };
         self.in_use.entry(id).or_insert_with(|| FileSystem::new(info, true));
         Ok(id)
     }
@@ -247,6 +258,7 @@ impl Pool {
             units: s.units,
             quota: 0,
             copy,
+            key: s.root.map_or(0, |root| root.key),
         };
         self.put_info(id, &info)?;
         s.clones += 1;
@@ -257,7 +269,7 @@ impl Pool {
     }
 
     /// Frees what a file system has besides its snapshots.
-    fn free_changes(&mut self, info: &Info) -> Result<()> {
+    fn free_changes(&mut self, id: u64, info: &Info) -> Result<()> {
         let mut own = Vec::new();
         if let Some(root) = info.root {
             blocks(&mut self.store, &root, info.since, &mut |_, ptr| {
@@ -268,6 +280,10 @@ impl Pool {
         for ptr in own {
             self.store.free(&ptr)?;
         }
+        for ptr in self.loose(id)? {
+            self.store.free(&ptr)?;
+        }
+        self.remove_loose(id)?;
         // The older ones still belong to the snapshot.
         self.take_dead(info.dead).map(|_| ())
     }
@@ -283,13 +299,15 @@ impl Pool {
     pub(crate) fn remove_file_system(&mut self, id: u64) -> Result<()> {
         self.leave(id)?;
         let (info, _) = self.info(id)?;
-        self.free_changes(&info)?;
+        self.free_changes(id, &info)?;
         if info.origin != 0 {
             let mut origin = self.snapshot_info(info.origin)?;
             origin.clones -= 1;
             self.put_snapshot(&origin)?;
         }
+        self.remove_pending(id)?;
         self.table.remove(&mut self.store, &Key::new(id, FILES, 0))?;
+        self.remove_unused_key(info.key)?;
         self.commit()
     }
 
@@ -304,7 +322,8 @@ impl Pool {
             return Err(Error::NotFound);
         }
         let s = self.snapshot_info(info.latest)?;
-        self.free_changes(&info)?;
+        self.free_changes(id, &info)?;
+        self.remove_pending(id)?;
         // Numbers of files aren't used again, in case something remembers one.
         (info.root, info.units) = (s.root, s.units);
         self.put_info(id, &info)?;
@@ -333,6 +352,12 @@ impl Pool {
         }
         // Blocks that a snapshot has are in all later states until they die, so newer roots only add newer blocks.
         let mut seen = BTreeSet::new();
+        for (id, _) in self.list()? {
+            for ptr in self.loose(id)?.iter().filter(|p| p.birth > newer) {
+                seen.insert(ptr.at);
+                f(&mut self.store, ptr)?;
+            }
+        }
         let mut whole = true;
         for (root, since) in roots {
             let Some(root) = root else { continue };
@@ -362,7 +387,7 @@ impl Pool {
         let whole = self.every_block(0, &mut |store, ptr| {
             out.blocks += 1;
             twice |= !counted.count(ptr.at, ptr.units as u64);
-            match store.read_copies(ptr, true) {
+            match store.fetch(ptr, true) {
                 Err(Error::Damaged) => out.damaged += 1,
                 other => drop(other?),
             }
@@ -412,6 +437,20 @@ impl Pool {
 
 /// Visits the blocks of a tree and of the files in it. One that is damaged is visited, but what is below it can't be found.
 fn blocks(store: &mut Store, root: &Ptr, since: u64, f: &mut dyn FnMut(&mut Store, &Ptr) -> Result<()>) -> Result<()> {
+    if root.node {
+        if root.birth <= since {
+            return Ok(());
+        }
+        f(store, root)?;
+        for ptr in store.pointers(root)? {
+            if ptr.node {
+                blocks(store, &ptr, since, f)?;
+            } else if ptr.birth > since {
+                f(store, &ptr)?;
+            }
+        }
+        return Ok(());
+    }
     walk(store, root, since, &mut |store, ptr, item| match item {
         None => f(store, ptr),
         Some((key, value)) if is_contents(&key) => match contents(value)? {

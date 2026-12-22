@@ -3,7 +3,7 @@
 use crate::bytes::{Reader, Writer};
 use crate::log::Log;
 use crate::space::Space;
-use crate::store::{Disk, Ptr, Raw, Store, PTR, SECTOR, UNIT};
+use crate::store::{Disk, Ptr, Raw, Store, SEALED_PTR, SECTOR, UNIT};
 use crate::sum::sum;
 use crate::tree::{Key, Tree};
 use crate::{Error, Result};
@@ -27,6 +27,12 @@ pub(crate) const FILES: u8 = 11;
 pub(crate) const SNAPSHOT: u8 = 12;
 /// Blocks that the last snapshot still has, but the file system doesn't
 const DEAD: u8 = 13;
+/// Blocks of a stream that isn't complete yet, which nothing points to
+pub(crate) const LOOSE: u8 = 14;
+/// Keys, encrypted with a passphrase
+pub(crate) const KEY: u8 = 15;
+/// What was done to a file system before a power failure, and can only be done again once it is unlocked
+pub(crate) const PENDING: u8 = 16;
 
 /// How many changed pieces of files may be in memory
 const RECORDS: usize = 64;
@@ -50,6 +56,8 @@ pub(crate) struct Info {
     pub quota: u64,
     /// It gets its changes from another pool, and has no others.
     pub copy: bool,
+    /// The number of its key, or 0 if it isn't encrypted
+    pub key: u32,
 }
 
 impl Info {
@@ -62,6 +70,7 @@ impl Info {
             out.u64(n);
         }
         out.u8(self.copy as u8);
+        out.u32(self.key);
         out
     }
 
@@ -81,6 +90,8 @@ impl Info {
             units: r.u64()?,
             quota: r.u64()?,
             copy: r.u8()? != 0,
+            // Older versions had no keys.
+            key: if r.0.is_empty() { 0 } else { r.u32()? },
         })
     }
 }
@@ -101,7 +112,7 @@ pub struct FileSystem {
 
 impl FileSystem {
     pub(crate) fn new(info: Info, read_only: bool) -> FileSystem {
-        let tree = Tree::new(info.root);
+        let tree = Tree::new(info.root, info.key);
         let (records, open) = (BTreeMap::new(), BTreeMap::new());
         FileSystem { info, tree, records, open, read_only, changed: false, keeps_all: false }
     }
@@ -204,7 +215,7 @@ pub fn format(mut disks: Vec<Box<dyn Disk>>, id: [u8; 16], now: u64, cache: usiz
     let space = Space::empty(GROUPS, units, STARTS);
     let store = Store::new(Raw { disks, behind }, space, 1, cache);
     let mut pool =
-        Pool { store, table: Tree::new(None), next_id: 1, id, in_use: BTreeMap::new(), log: Log::new(0), now };
+        Pool { store, table: Tree::new(None, 0), next_id: 1, id, in_use: BTreeMap::new(), log: Log::new(0), now };
     pool.create("")?;
     pool.commit()?;
     Ok(pool)
@@ -255,7 +266,7 @@ impl Pool {
             raw.behind = starts.iter().map(|s| !has(s, commit)).collect();
             let space = Space::new(GROUPS, start.units, commit, start.free);
             let store = Store::new(raw, space, commit + 1, cache);
-            let table = Tree::new(start.table);
+            let table = Tree::new(start.table, 0);
             let log = Log::new(sum(&start.write()[..SECTOR]));
             let mut pool = Pool { store, table, next_id: start.next_id, id, in_use: BTreeMap::new(), log, now };
             if pool.usable() {
@@ -290,8 +301,9 @@ impl Pool {
 
     /// Whether the first blocks of everything can be read
     fn usable(&mut self) -> bool {
-        self.list()
-            .is_ok_and(|all| all.iter().all(|(_, info)| info.root.is_none_or(|root| self.store.read(&root).is_ok())))
+        self.list().is_ok_and(|all| {
+            all.iter().all(|(_, info)| info.root.is_none_or(|root| self.store.fetch(&root, false).is_ok()))
+        })
     }
 
     pub(crate) fn id(&mut self) -> u64 {
@@ -329,11 +341,15 @@ impl Pool {
         Ok(all.map(|(id, info)| (info.name, id, info.units * UNIT as u64)).collect())
     }
 
-    /// The number of a file system, which is ready to be used then
+    /// The number of a file system, which is ready to be used then. If it is locked, its files give the same error as this.
     pub fn find(&mut self, name: &str) -> Result<u64> {
         let (id, info) = self.list()?.into_iter().find(|(_, info)| info.name == name).ok_or(Error::NotFound)?;
+        let locked = self.is_locked(info.key);
         let copy = info.copy;
         self.in_use.entry(id).or_insert_with(|| FileSystem::new(info, copy));
+        if locked {
+            return Err(Error::Locked);
+        }
         self.remove_orphans(id)?;
         Ok(id)
     }
@@ -342,11 +358,16 @@ impl Pool {
         if !name.is_empty() {
             check_name(name)?;
         }
+        self.create_with(name, 0)
+    }
+
+    pub(crate) fn create_with(&mut self, name: &str, key: u32) -> Result<u64> {
         if self.list()?.iter().any(|(_, info)| info.name == name) {
             return Err(Error::Exists);
         }
         let (id, dead) = (self.id(), self.id());
-        let info = Info { name: name.to_string(), next_node: crate::files::ROOT_FOLDER + 1, dead, ..Info::default() };
+        let info =
+            Info { name: name.to_string(), next_node: crate::files::ROOT_FOLDER + 1, dead, key, ..Info::default() };
         self.put_info(id, &info)?;
         self.in_use.insert(id, FileSystem::new(info, false));
         self.make_root_folder(id)?;
@@ -490,7 +511,7 @@ impl Pool {
     pub(crate) fn add_dead(&mut self, list: u64, all: &[Ptr]) -> Result<()> {
         let last = self.table.before(&mut self.store, &Key::new(list, DEAD, u64::MAX))?;
         let first = last.filter(|(k, _)| k.id == list && k.kind == DEAD).map_or(0, |(k, _)| k.at + 1);
-        for (at, part) in (first..).zip(all.chunks(1024 / PTR)) {
+        for (at, part) in (first..).zip(all.chunks(1024 / SEALED_PTR)) {
             let mut value = Vec::new();
             part.iter().for_each(|p| p.write(&mut value));
             self.table.put(&mut self.store, Key::new(list, DEAD, at), value)?;

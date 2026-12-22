@@ -12,6 +12,7 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use muru_crypto::seal::Work;
 pub use muru_fs::{Attributes, Disk, DiskError, Entry, Error, Kind, Node, Receiver, MARK, SECTOR};
 use muru_fs::{Memory, Pool, Sender, ROOT_FOLDER};
 
@@ -377,7 +378,11 @@ impl Inner {
         self.mounts.push((DEVICES_NAME.to_string(), DEVICES));
         for (name, _, _) in self.pool.file_systems()? {
             if !name.is_empty() && name != DEVICES_NAME {
-                let id = self.pool.find(&name)?;
+                // One that is locked is there too, but nothing in it can be read.
+                let id = match self.pool.find(&name) {
+                    Err(Error::Locked) => self.pool.number(&name)?,
+                    found => found?,
+                };
                 self.mounts.push((name, id));
             }
         }
@@ -415,7 +420,12 @@ impl Inner {
             let a = self.pool.attributes(Node { id: ROOT_FOLDER, ..node })?;
             return Ok(Attributes { mode: 0o555, ..a });
         }
-        Ok(self.pool.attributes(node)?)
+        match self.pool.attributes(node) {
+            Err(Error::Locked) if node.id == ROOT_FOLDER => {
+                Ok(Attributes { mode: 0, ..self.pool.attributes(Node { fs: self.root, id: ROOT_FOLDER })? })
+            }
+            found => Ok(found?),
+        }
     }
 
     fn lookup(&mut self, folder: Node, name: &str) -> Result<(Node, Kind)> {
@@ -650,6 +660,8 @@ pub fn describe(e: Error) -> &'static str {
         Error::NotFolder => "it isn't a folder",
         Error::IsFolder => "it is a folder",
         Error::NotEmpty => "it isn't empty",
+        Error::Locked => "it is locked",
+        Error::WrongPassphrase => "the passphrase is wrong",
     }
 }
 
@@ -733,6 +745,9 @@ impl Files {
     }
 }
 
+/// What it takes to try one passphrase: 19 MB of memory, and 0.1 seconds or less on a PC. OWASP recommends this for Argon2id.
+const WORK: Work = Work { kilobytes: 19456, passes: 2 };
+
 /// The name of a file system at a path
 fn name_of(path: &str) -> Result<&str> {
     path.strip_prefix('/').filter(|name| !name.contains('/') && *name != DEVICES_NAME).ok_or(Error::Invalid.into())
@@ -740,7 +755,7 @@ fn name_of(path: &str) -> Result<&str> {
 
 impl Inner {
     fn file_system(&mut self, path: &str) -> Result<u64> {
-        Ok(self.pool.find(name_of(path)?)?)
+        Ok(self.pool.number(name_of(path)?)?)
     }
 
     fn snapshot(&mut self, path: &str) -> Result<muru_fs::Snapshot> {
@@ -756,7 +771,12 @@ impl Inner {
                 self.pool.commit()?;
                 for (name, id, used) in self.pool.file_systems()? {
                     let (quota, copy) = self.pool.limits(id)?;
-                    out += &format!("/{name}\t{used}\t{quota}\t{}\n", if copy { "copy" } else { "" });
+                    let lock = match self.pool.encryption(id)? {
+                        None => "",
+                        Some(true) => "locked",
+                        Some(false) => "encrypted",
+                    };
+                    out += &format!("/{name}\t{used}\t{quota}\t{}\t{}\n", if copy { "copy" } else { "" }, lock);
                 }
             }
             ["snapshots", path] => {
@@ -804,6 +824,29 @@ impl Inner {
             }
             ["create", path] => {
                 self.pool.create(name_of(path)?)?;
+            }
+            ["create", path, passphrase] => {
+                self.pool.create_encrypted(name_of(path)?, passphrase.as_bytes(), WORK)?;
+            }
+            // The system couldn't start.
+            ["encrypt", "/", _] => return Err(FsError::InUse),
+            ["encrypt", path, passphrase] => {
+                let id = self.file_system(path)?;
+                self.pool.encrypt(id, passphrase.as_bytes(), WORK)?;
+            }
+            ["unlock", path, passphrase] => {
+                let id = self.file_system(path)?;
+                self.pool.unlock(id, passphrase.as_bytes())?;
+            }
+            ["lock", path] => {
+                let id = self.file_system(path)?;
+                let all = self.snapshots.iter().filter(|(_, of)| **of == id).map(|(id, _)| *id).collect::<Vec<_>>();
+                all.into_iter().try_for_each(|id| self.forget(id))?;
+                self.pool.lock(id)?;
+            }
+            ["passphrase", path, old, new] => {
+                let id = self.file_system(path)?;
+                self.pool.set_passphrase(id, old.as_bytes(), new.as_bytes(), WORK)?;
             }
             ["clone", from, to] => {
                 let s = self.snapshot(from)?;

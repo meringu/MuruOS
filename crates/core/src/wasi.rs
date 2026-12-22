@@ -31,6 +31,8 @@ const ISDIR: i32 = 31;
 const NETDOWN: i32 = 38;
 const NOTSOCK: i32 = 57;
 const NOTSUP: i32 = 58;
+const ACCES: i32 = 2;
+const PERM: i32 = 63;
 const ADDRINUSE: i32 = 3;
 const AGAIN: i32 = 6;
 /// A flag of descriptors
@@ -74,6 +76,8 @@ pub fn errno(e: FsError) -> i32 {
             Error::ReadOnly => ROFS,
             Error::Busy => BUSY,
             Error::Different => STALE,
+            Error::Locked => ACCES,
+            Error::WrongPassphrase => PERM,
             Error::Damaged | Error::Broken => IO,
         },
         FsError::Loop => LOOP,
@@ -631,7 +635,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             let append = matches!(&f, Fd::File(open) if open.append.get()) as i32;
             b[2] = (append | if p.impatient.contains(&fd) { NONBLOCK } else { 0 }) as u8;
             // wasi-libc's isatty() wants a character device without seek/tell rights.
-            let rights = if ft == 2 { !((1u64 << 2) | (1 << 5)) } else { u64::MAX };
+            let rights = if matches!(f, Fd::Console) { !((1u64 << 2) | (1 << 5)) } else { u64::MAX };
             b[8..16].copy_from_slice(&rights.to_le_bytes());
             b[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
             Some(SUCCESS)

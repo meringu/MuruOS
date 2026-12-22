@@ -25,14 +25,17 @@ const SET_ATTRIBUTES: u8 = 4;
 const ADD_NAME: u8 = 5;
 const REMOVE: u8 = 6;
 const RENAME: u8 = 7;
+/// Several of these for one file system, encrypted
+pub(crate) const SEALED: u8 = 8;
 
 pub(crate) struct Log {
     /// The checksum of the last entry
     last: u64,
     /// How many sectors of the log have entries
     used: u64,
-    /// What isn't in the log yet
-    waiting: Vec<u8>,
+    /// What isn't in the log yet: file systems, and what was done to them
+    waiting: Vec<(u64, Vec<u8>)>,
+    size: usize,
     /// Too much was done for the log.
     full: bool,
     /// While it is read, nothing is added to it.
@@ -42,24 +45,30 @@ pub(crate) struct Log {
 impl Log {
     /// An empty one, after a commit whose start has this checksum
     pub fn new(start: u64) -> Log {
-        Log { last: start, used: 0, waiting: Vec::new(), full: false, replaying: false }
+        Log { last: start, used: 0, waiting: Vec::new(), size: 0, full: false, replaying: false }
     }
 
-    fn add(&mut self, what: u8, now: u64, f: impl FnOnce(&mut Vec<u8>)) {
+    fn add(&mut self, fs: u64, what: u8, now: u64, f: impl FnOnce(&mut Vec<u8>)) {
         if self.full || self.replaying {
             return;
         }
-        self.waiting.u8(what);
-        self.waiting.u64(now);
-        f(&mut self.waiting);
-        if self.waiting.len() > MOST {
+        if self.waiting.last().is_none_or(|(last, _)| *last != fs) {
+            self.waiting.push((fs, Vec::new()));
+        }
+        let (_, out) = self.waiting.last_mut().expect("it has one now");
+        let before = out.len();
+        out.u8(what);
+        out.u64(now);
+        f(out);
+        self.size += out.len() - before;
+        if self.size > MOST {
             self.waiting = Vec::new();
             self.full = true;
         }
     }
 
     pub fn make(&mut self, now: u64, folder: Node, name: &str, kind: Kind, mode: u16) {
-        self.add(MAKE, now, |out| {
+        self.add(folder.fs, MAKE, now, |out| {
             node(out, folder);
             out.text(name);
             out.u8(kind as u8);
@@ -67,7 +76,7 @@ impl Log {
         });
     }
     pub fn write(&mut self, now: u64, file: Node, at: u64, data: &[u8]) {
-        self.add(WRITE, now, |out| {
+        self.add(file.fs, WRITE, now, |out| {
             node(out, file);
             out.u64(at);
             out.u32(data.len() as u32);
@@ -75,13 +84,13 @@ impl Log {
         });
     }
     pub fn set_size(&mut self, now: u64, file: Node, size: u64) {
-        self.add(SET_SIZE, now, |out| {
+        self.add(file.fs, SET_SIZE, now, |out| {
             node(out, file);
             out.u64(size);
         });
     }
     pub fn set_attributes(&mut self, now: u64, file: Node, a: &Attributes) {
-        self.add(SET_ATTRIBUTES, now, |out| {
+        self.add(file.fs, SET_ATTRIBUTES, now, |out| {
             node(out, file);
             out.u16(a.mode);
             out.u32(a.user);
@@ -90,21 +99,21 @@ impl Log {
         });
     }
     pub fn add_name(&mut self, now: u64, file: Node, folder: Node, name: &str) {
-        self.add(ADD_NAME, now, |out| {
+        self.add(file.fs, ADD_NAME, now, |out| {
             node(out, file);
             node(out, folder);
             out.text(name);
         });
     }
     pub fn remove(&mut self, now: u64, folder: Node, name: &str, is_folder: bool) {
-        self.add(REMOVE, now, |out| {
+        self.add(folder.fs, REMOVE, now, |out| {
             node(out, folder);
             out.text(name);
             out.u8(is_folder as u8);
         });
     }
     pub fn rename(&mut self, now: u64, from: Node, name: &str, to: Node, new: &str) {
-        self.add(RENAME, now, |out| {
+        self.add(from.fs, RENAME, now, |out| {
             node(out, from);
             out.text(name);
             node(out, to);
@@ -135,20 +144,24 @@ impl Pool {
         if self.log.waiting.is_empty() {
             return Ok(());
         }
+        let mut data = Vec::new();
+        for (fs, part) in core::mem::take(&mut self.log.waiting) {
+            self.seal_log(fs, part, &mut data)?;
+        }
+        self.log.size = 0;
         let place = self.store.space.log();
-        let sectors = (HEAD + self.log.waiting.len()).div_ceil(SECTOR) as u64;
+        let sectors = (HEAD + data.len()).div_ceil(SECTOR) as u64;
         if (self.log.used + sectors) * SECTOR as u64 > (place.end - place.start) * UNIT as u64 {
             return self.commit();
         }
-        let sum = chained(self.log.last, &self.log.waiting);
+        let sum = chained(self.log.last, &data);
         let mut entry = Vec::with_capacity(sectors as usize * SECTOR);
         entry.u64(sum);
-        entry.u64(self.log.waiting.len() as u64);
-        entry.extend_from_slice(&self.log.waiting);
+        entry.u64(data.len() as u64);
+        entry.extend_from_slice(&data);
         entry.resize(sectors as usize * SECTOR, 0);
         self.store.raw.write_sectors(place.start * (UNIT / SECTOR) as u64 + self.log.used, &entry)?;
         self.store.raw.flush()?;
-        self.log.waiting.clear();
         self.log.last = sum;
         self.log.used += sectors;
         Ok(())
@@ -182,24 +195,31 @@ impl Pool {
         if best.is_empty() {
             return Ok(());
         }
-        let now = self.now;
-        self.log.replaying = true;
-        let mut r = Reader(&best);
-        let mut result = Ok(());
-        while !r.0.is_empty() && result.is_ok() {
-            result = self.do_again(&mut r);
-        }
-        self.log.replaying = false;
-        self.now = now;
-        result?;
+        self.do_all_again(&best)?;
         self.commit_always()?;
         // Files without a name go when their file system is used next.
         self.in_use.clear();
         Ok(())
     }
 
+    pub(crate) fn do_all_again(&mut self, data: &[u8]) -> Result<()> {
+        let now = self.now;
+        self.log.replaying = true;
+        let mut r = Reader(data);
+        let mut result = Ok(());
+        while !r.0.is_empty() && result.is_ok() {
+            result = self.do_again(&mut r);
+        }
+        self.log.replaying = false;
+        self.now = now;
+        result
+    }
+
     fn do_again(&mut self, r: &mut Reader) -> Result<()> {
         let what = r.u8()?;
+        if what == SEALED {
+            return self.keep_log(r);
+        }
         self.now = r.u64()?;
         let node = read_node(r)?;
         if let alloc::collections::btree_map::Entry::Vacant(place) = self.in_use.entry(node.fs) {

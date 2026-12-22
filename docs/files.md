@@ -13,6 +13,9 @@
 | `fs back /home@monday` | makes `/home` what it was at its last snapshot |
 | `fs remove /home@monday` | removes a snapshot, or a file system without snapshots |
 | `fs create /data`, `fs quota /data 500M` | another file system with a limit on its size |
+| `fs encrypt /home` | encrypts a file system that is there. `fs create -e /data` makes a new one with encryption |
+| `fs unlock /home`, `fs lock /home` | asks for the passphrase, and forgets the key again |
+| `fs passphrase /home` | changes the passphrase |
 | `fs clone /home@monday /try` | a file system that starts with the files of a snapshot, and shares their blocks |
 | `fs send /home@tuesday /home@monday` | writes what changed between two snapshots; without the second, everything |
 | `fs receive /copy` | reads that, into a new file system or into the copy that has the older snapshot |
@@ -22,6 +25,9 @@
 - **A mirror:** start MuruOS with a second, empty disk that has the mark (`cargo xtask disk FILE`). It gets a copy of
   everything, and from then on both are written. If a block on one is wrong, it is read from the other and written again.
   Either of the two is enough to start.
+- **Encryption:** a file system with a passphrase is locked after each start. If that is `/home`, the shell asks for the
+  passphrase before the first command. Mirrors, `fs scrub`, `fs send` and `fs remove` work while it is locked. A copy on
+  another computer is encrypted too, and that computer needs the passphrase only to read it. `/` can't be encrypted.
 - **Another version of MuruOS** takes a snapshot of `/` before it changes programs, `/.snapshots/before-...`. Files that
   you changed stay as they are.
 - `/tmp` is empty after each start.
@@ -45,6 +51,19 @@ stop the disk after each sector of a commit, and at random places while a progra
 that the disk hadn't confirmed yet, a random half is lost. Afterwards everything up to the last `sync` has to be there, and
 of the changes after that the first ones or none, never half of one.
 
+## Encryption
+
+- Every block of an encrypted file system is encrypted with XChaCha20-Poly1305 and one random key. That key is in the table
+  of the pool, encrypted with another one, which Argon2id makes from the passphrase with 19 MB of memory and 2 passes.
+- The tag that proves a block is in the pointer to it. A node of a tree proves the pointers in it as well, so a change to
+  any block is noticed up to the root. An older state of the whole file system, written back to the disk, isn't noticed.
+- The disk shows the names of file systems and snapshots, their sizes, and how large blocks are and which belong together.
+  It doesn't show the names, contents, sizes or number of files.
+- The log is encrypted too. If the power fails, what is in it is done again when the file system is unlocked.
+- `fs encrypt` writes everything again, and frees the old blocks. They stay readable on the disk until something else is
+  written there. A file system that was made with `-e` never writes anything readable.
+- Without the passphrase the files are lost. There is no other way in.
+
 ## Format
 
 The disk is divided into units of 4096 bytes. All numbers are little-endian.
@@ -62,10 +81,12 @@ The disk is divided into units of 4096 bytes. All numbers are little-endian.
   place, or not at all, is noticed too.
 - **Trees.** A file system is one B+ tree, with the attributes of files, the names in folders, and where the parts of files
   are. The data of a small file is in the tree itself. Another tree lists the file systems, the snapshots, and for each
-  the blocks that only older snapshots still use.
+  the blocks that only older snapshots still use. In an encrypted node, the pointers come after the encrypted part.
 - **Snapshots.** A pointer also has the number of the commit in which the block was written. If a block is replaced and is
   older than the last snapshot, it goes on the list of that snapshot, and otherwise it is free. So taking a snapshot
   writes a few blocks no matter how many files there are, and removing one looks only at such lists.
 - **Copies.** `fs send` compares two trees, and skips every part that both share by its pointer, so it reads only what
   changed. The stream has checksums. `fs receive` collects it in a hidden file system, and puts it in place with one commit
-  at the end. A stream that stops in the middle changes nothing.
+  at the end. A stream that stops in the middle changes nothing. For an encrypted file system the stream has the blocks as
+  they are on the disk, each before the one that points to it. The receiver gives them new places, and keeps their
+  encryption.

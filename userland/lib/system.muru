@@ -1,6 +1,8 @@
 # What MuruOS has besides WASI
 
+import std/bytes
 import std/io
+import std/list
 
 # Starts a program: its file, its arguments and environment with a `\0` after each, and what it reads from, writes to and
 # writes errors to. Gives its number, or below 0 the number of a problem.
@@ -55,6 +57,7 @@ turn_off! = poweroff!
 export storage! : [bytes] -> Result(io.Stream)
 storage!(command) =
   match ask_storage!(ended(command, ""))
+    -2 -> Error("Locked. `fs unlock` asks for its passphrase")
     -10 -> Error("Something still uses it")
     -20 -> Error("Exists already")
     -28 -> Error("Not a file system such as /home, or a snapshot such as /home@first")
@@ -62,11 +65,72 @@ storage!(command) =
     -44 -> Error("No such file system or snapshot")
     -51 -> Error("No space left on device")
     -52 -> Error("Not supported")
+    -63 -> Error(wrong_passphrase)
     -55 -> Error("There are newer snapshots, which have to be removed first")
     -69 -> Error("Read-only file system")
     -72 -> Error(storage_problem("Stale file handle"))
     id if id < 0 -> Error("Not possible")
     id -> Ok(io.Stream(id))
+
+export wrong_passphrase : bytes
+wrong_passphrase = "The passphrase is wrong"
+
+# Asks for passphrases, which aren't shown. Without a terminal they are the lines of the standard input. `None` if one is
+# missing or empty, or after ctrl-C.
+export secrets! : [bytes] -> Option([bytes])
+secrets!(questions) =
+  if io.is_terminal!(io.stdin) then
+    ask_each!(questions, [])
+  else
+    match io.read_all!(io.stdin)
+      Ok(text) ->
+        lines = bytes.lines(text)
+        if len(lines) < len(questions) or list.contains(lines, "") then None else Some(first(lines, len(questions)))
+      Error(_) -> None
+
+first : ([bytes], i32) -> [bytes]
+first([line, ..rest], n) if n > 0 = [line] ++ first(rest, n - 1)
+first(_, _) = []
+
+ask_each! : ([bytes], [bytes]) -> Option([bytes])
+ask_each!([], answers) = Some(answers)
+ask_each!([question, ..rest], answers) =
+  _ = io.write!(io.stderr, question ++ ": ")
+  raw!(true)
+  answer = secret_line!("")
+  raw!(false)
+  _ = io.write!(io.stderr, "\n")
+  match answer
+    None | Some("") -> None
+    Some(text) -> ask_each!(rest, answers ++ [text])
+
+secret_line! : bytes -> Option(bytes)
+secret_line!(before) =
+  match io.read!(io.stdin)
+    Ok("") | Error(_) -> None
+    Ok(keys) ->
+      match typed(keys, before)
+        More(text) -> secret_line!(text)
+        Done(text) -> Some(text)
+        Stopped -> None
+
+type Typed = More(bytes) | Done(bytes) | Stopped
+
+typed : (bytes, bytes) -> Typed
+typed("", text) = More(text)
+typed([key, ..rest], text) =
+  match key
+    '\r' | '\n' -> Done(text)
+    3 | 4 -> Stopped
+    8 | 127 -> typed(rest, without_last(text))
+    _ -> typed(rest, text ++ byte(key))
+
+# A letter can have several bytes. Those after the first one are 128 to 191.
+without_last : bytes -> bytes
+without_last("") = ""
+without_last(text) =
+  n = len(text) - 1
+  if text[n] >= 128 and text[n] < 192 then without_last(slice(text, 0, n)) else slice(text, 0, n)
 
 # What some problems mean for a stream with a snapshot
 export storage_problem : bytes -> bytes

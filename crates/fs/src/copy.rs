@@ -3,23 +3,32 @@
 //! A stream has a snapshot, or only what changed since an older one. It compares the two trees, and passes over nodes that
 //! both have, so its time depends on how much changed. The receiver collects it in a file system that nothing shows, and
 //! puts that in place with one commit: a stream that is cut off changes nothing.
+//!
+//! An encrypted file system is sent as its blocks, still encrypted, so neither side needs the key. Each block comes before
+//! the node that points to it. Nonces are random, so they are also the names of blocks in the stream.
 
 use crate::bytes::{Reader, Writer};
+use crate::cipher::Locker;
 use crate::files::{contents, is_contents, Contents, RECORD};
 use crate::pool::{FileSystem, Info, Pool, FILES};
-use crate::store::Ptr;
+use crate::store::{parts, Ptr, Store};
 use crate::sum::sum;
 use crate::tree::{after_own, find, Key, VALUE};
 use crate::{Error, Result};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use muru_crypto::seal::Seal;
 
 const MAGIC: &[u8; 8] = b"MURUCOPY";
 const VERSION: u16 = 1;
+/// For the blocks of an encrypted file system
+const SEALED_VERSION: u16 = 2;
 const PUT: u8 = 1;
 const DATA: u8 = 2;
 const DELETE: u8 = 3;
 const END: u8 = 4;
+const BLOCK: u8 = 5;
 
 /// A part of the stream has at least this much before it is sent.
 const PART: usize = 64 * 1024;
@@ -40,7 +49,14 @@ pub struct Sender {
     count: u64,
     last: u64,
     done: bool,
+    /// For an encrypted one: the commit of the older snapshot, and the way to the next block
+    sealed: Option<u64>,
+    way: Vec<Step>,
 }
+
+/// A node, the pointers in it, and how many of those were followed
+type Step = (Ptr, Vec<Ptr>, usize);
+type Nonce = [u8; 24];
 
 struct Head {
     /// The snapshot that the receiver has to have already, or 0
@@ -49,6 +65,8 @@ struct Head {
     time: u64,
     next_node: u64,
     name: String,
+    /// If it is encrypted, its key, which is encrypted too
+    locker: Option<Locker>,
 }
 
 /// Takes a stream in pieces of any size.
@@ -61,6 +79,14 @@ pub struct Receiver {
     count: u64,
     last: u64,
     done: bool,
+    /// The number of the key here
+    key: u32,
+    /// Encrypted blocks that came, but nothing that points to them yet
+    sent: BTreeMap<Nonce, Ptr>,
+    /// Those of the older snapshot, and the ones of them that are still used
+    old: BTreeMap<Nonce, Ptr>,
+    used: BTreeSet<Nonce>,
+    root: Option<Ptr>,
 }
 
 fn place_for(name: &str) -> String {
@@ -72,12 +98,29 @@ impl Pool {
     pub fn send(&mut self, from: Option<u64>, to: u64) -> Result<Sender> {
         let new = self.snapshot_info(to)?;
         let old = from.map(|id| self.snapshot_info(id)).transpose()?;
+        let key = new.root.map_or(0, |root| root.key);
+        if let Some(old) = old.as_ref().filter(|_| key != 0) {
+            // Which blocks are new is known from their commits.
+            if old.of != new.of || old.commit >= new.commit {
+                return Err(Error::Different);
+            }
+        }
         let mut head = MAGIC.to_vec();
-        head.u16(VERSION);
+        head.u16(if key == 0 { VERSION } else { SEALED_VERSION });
         for n in [old.as_ref().map_or(0, |s| s.global), new.global, new.time, new.next_node] {
             head.u64(n);
         }
         head.text(&new.name);
+        let sealed = (key != 0).then(|| old.as_ref().map_or(0, |s| s.commit));
+        let mut way = Vec::new();
+        if let (Some(since), Some(root)) = (sealed, new.root) {
+            let locker = self.locker(key)?.write();
+            head.u16(locker.len() as u16);
+            head.extend_from_slice(&locker);
+            if root.birth > since {
+                way.push((root, self.store.pointers(&root)?, 0));
+            }
+        }
         Ok(Sender {
             needs: from.into_iter().chain([to]).collect(),
             old: old.and_then(|s| s.root),
@@ -88,14 +131,28 @@ impl Pool {
             count: 0,
             last: 0,
             done: false,
+            sealed,
+            way,
         })
     }
 
     /// Prepares for a stream. The file system `name` changes in `finish`, and has to be new if the stream has everything.
     pub fn receive(&mut self, name: &str) -> Result<Receiver> {
         crate::pool::check_name(name)?;
-        let (name, buffer) = (name.into(), Vec::new());
-        Ok(Receiver { name, place: 0, head: None, buffer, count: 0, last: 0, done: false })
+        Ok(Receiver {
+            name: name.into(),
+            place: 0,
+            head: None,
+            buffer: Vec::new(),
+            count: 0,
+            last: 0,
+            done: false,
+            key: 0,
+            sent: BTreeMap::new(),
+            old: BTreeMap::new(),
+            used: BTreeSet::new(),
+            root: None,
+        })
     }
 
     /// Lets a copy change, which ends its connection with the one it is from. Or stops changes to a file system.
@@ -122,7 +179,18 @@ impl Sender {
             pool.snapshot_info(id)?;
         }
         let mut out = core::mem::take(&mut self.head);
-        while out.len() < PART {
+        while let Some(since) = self.sealed.filter(|_| out.len() < PART && !self.done) {
+            if let Some(ptr) = self.next_block(pool, since)? {
+                self.count += 1;
+                put_block(&mut pool.store, &ptr, &mut out)?;
+            } else {
+                out.u8(END);
+                out.u64(self.count);
+                out.extend_from_slice(&self.new.ok_or(Error::Damaged)?.seal.nonce);
+                self.done = true;
+            }
+        }
+        while out.len() < PART && !self.done {
             let Some((key, value)) = self.next_change(pool)? else {
                 out.u8(END);
                 out.u64(self.count);
@@ -161,6 +229,27 @@ impl Sender {
         Ok(Some(part))
     }
 
+    /// The next encrypted block that the receiver doesn't have. What a node points to comes before it.
+    fn next_block(&mut self, pool: &mut Pool, since: u64) -> Result<Option<Ptr>> {
+        while let Some((node, inner, done)) = self.way.last_mut() {
+            let Some(&ptr) = inner.get(*done) else {
+                let node = *node;
+                self.way.pop();
+                return Ok(Some(node));
+            };
+            *done += 1;
+            if ptr.birth <= since {
+                continue;
+            }
+            if !ptr.node {
+                return Ok(Some(ptr));
+            }
+            let inner = pool.store.pointers(&ptr)?;
+            self.way.push((ptr, inner, 0));
+        }
+        Ok(None)
+    }
+
     /// The next key with another value in the new tree, or without one
     fn next_change(&mut self, pool: &mut Pool) -> Result<Option<(Key, Option<Vec<u8>>)>> {
         while let Some(key) = self.key {
@@ -183,6 +272,21 @@ impl Sender {
         }
         Ok(None)
     }
+}
+
+fn put_block(store: &mut Store, ptr: &Ptr, out: &mut Vec<u8>) -> Result<()> {
+    let block = store.fetch(ptr, false)?;
+    let (text, inner) = parts(ptr, &block)?;
+    out.u8(BLOCK);
+    out.u8(ptr.flags());
+    out.u32(ptr.len);
+    out.extend_from_slice(&ptr.seal.nonce);
+    out.extend_from_slice(&ptr.seal.tag);
+    out.u32(text.len() as u32);
+    out.extend_from_slice(text);
+    out.u16(inner.len() as u16);
+    inner.iter().for_each(|p| out.extend_from_slice(&p.seal.nonce));
+    Ok(())
 }
 
 fn chained(last: u64, sizes: &[u8], data: &[u8]) -> u64 {
@@ -227,12 +331,25 @@ impl Receiver {
     fn part(&mut self, pool: &mut Pool, data: &[u8]) -> Result<()> {
         let mut r = Reader(data);
         if self.head.is_none() {
-            if r.take(8)? != MAGIC || r.u16()? != VERSION {
+            if r.take(8)? != MAGIC {
+                return Err(Error::Invalid);
+            }
+            let version = r.u16()?;
+            if version != VERSION && version != SEALED_VERSION {
                 return Err(Error::Invalid);
             }
             let (from, global, time, next_node) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-            let head = Head { from, global, time, next_node, name: r.text()? };
+            let mut head = Head { from, global, time, next_node, name: r.text()?, locker: None };
+            if version == SEALED_VERSION {
+                let len = r.u16()? as usize;
+                head.locker = Some(Locker::read(r.take(len)?)?);
+            }
             self.place = pool.start_copy(&self.name, &head)?;
+            let info = pool.info(self.place)?.0;
+            self.key = info.key;
+            if let Some(root) = info.root.filter(|_| head.locker.is_some()) {
+                every_pointer(&mut pool.store, &root, &mut self.old)?;
+            }
             self.head = Some(head);
         }
         while !r.0.is_empty() {
@@ -245,9 +362,20 @@ impl Receiver {
                     return Err(Error::Damaged);
                 }
                 self.done = true;
+                if self.key != 0 {
+                    let root = r.take(24)?.try_into().expect("it has this length");
+                    self.root = Some(self.block(&root)?);
+                }
                 continue;
             }
             self.count += 1;
+            if (what == BLOCK) != (self.key != 0) {
+                return Err(Error::Damaged);
+            }
+            if what == BLOCK {
+                self.take_block(pool, &mut r)?;
+                continue;
+            }
             let key = Key::read(&mut r)?;
             match what {
                 PUT => {
@@ -273,11 +401,77 @@ impl Receiver {
         Ok(())
     }
 
+    /// A block that something points to, for the first time in this stream
+    fn block(&mut self, nonce: &Nonce) -> Result<Ptr> {
+        if let Some(ptr) = self.sent.remove(nonce) {
+            return Ok(ptr);
+        }
+        let old = self.old.get(nonce).filter(|_| self.used.insert(*nonce));
+        old.copied().ok_or(Error::Damaged)
+    }
+
+    fn take_block(&mut self, pool: &mut Pool, r: &mut Reader) -> Result<()> {
+        let (flags, len) = (r.u8()?, r.u32()?);
+        let nonce: Nonce = r.take(24)?.try_into().expect("it has this length");
+        let tag = r.take(16)?.try_into().expect("it has this length");
+        let size = r.u32()? as usize;
+        let text = r.take(size)?;
+        if len as usize > RECORD || size > RECORD || self.sent.contains_key(&nonce) || self.old.contains_key(&nonce) {
+            return Err(Error::Damaged);
+        }
+        let units = size.div_ceil(crate::store::UNIT) as u16 + 1;
+        let mut ptr = Ptr::for_copy(flags, len, units, self.key, Seal { nonce, tag });
+        let inner = (0..r.u16()?)
+            .map(|_| self.block(&r.take(24)?.try_into().expect("it has this length")))
+            .collect::<Result<Vec<Ptr>>>()?;
+        if !ptr.node && (!inner.is_empty() || !ptr.is_compressed() && size != len as usize) {
+            return Err(Error::Damaged);
+        }
+        pool.add_loose(self.place, self.count, &mut ptr, text, &inner)?;
+        self.sent.insert(nonce, ptr);
+        Ok(())
+    }
+
     /// Puts what was received in place, and gives the number of its snapshot.
     pub fn finish(self, pool: &mut Pool) -> Result<u64> {
         let head = self.head.filter(|_| self.done && self.buffer.is_empty()).ok_or(Error::Damaged)?;
+        if let Some(root) = self.root {
+            if !self.sent.is_empty() {
+                return Err(Error::Damaged);
+            }
+            let mut dead = Vec::new();
+            if let Some(old) = pool.info(self.place)?.0.root {
+                unused(&mut pool.store, &old, &self.used, &mut dead)?;
+            }
+            pool.adopt(self.place, root, dead)?;
+        }
         pool.finish_copy(&self.name, self.place, &head)
     }
+}
+
+/// All blocks of an encrypted tree
+fn every_pointer(store: &mut Store, ptr: &Ptr, out: &mut BTreeMap<Nonce, Ptr>) -> Result<()> {
+    out.insert(ptr.seal.nonce, *ptr);
+    if ptr.node {
+        for inner in store.pointers(ptr)? {
+            every_pointer(store, &inner, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The blocks of an older tree that a newer one doesn't have. What is below one that is used, is used too.
+fn unused(store: &mut Store, ptr: &Ptr, used: &BTreeSet<Nonce>, out: &mut Vec<Ptr>) -> Result<()> {
+    if used.contains(&ptr.seal.nonce) {
+        return Ok(());
+    }
+    out.push(*ptr);
+    if ptr.node {
+        for inner in store.pointers(ptr)? {
+            unused(store, &inner, used, out)?;
+        }
+    }
+    Ok(())
 }
 
 impl Pool {
@@ -296,7 +490,15 @@ impl Pool {
                 return Err(Error::Exists);
             }
             let (id, dead) = (self.id(), self.id());
-            let info = Info { name: place, next_node: head.next_node, dead, copy: true, ..Info::default() };
+            let key = match &head.locker {
+                None => 0,
+                Some(locker) => {
+                    let key = self.key_id()?;
+                    self.put_locker(key, locker)?;
+                    key
+                }
+            };
+            let info = Info { name: place, next_node: head.next_node, dead, copy: true, key, ..Info::default() };
             self.put_info(id, &info)?;
             self.in_use.insert(id, FileSystem::new(info, true));
             self.commit()?;
@@ -318,10 +520,14 @@ impl Pool {
         if latest.global != head.from || latest.root != info.root {
             return Err(Error::Different);
         }
-        Ok(latest.id)
+        let same = match &head.locker {
+            None => info.key == 0,
+            Some(locker) => info.key != 0 && self.locker(info.key)?.mark == locker.mark,
+        };
+        same.then_some(latest.id).ok_or(Error::Different)
     }
 
-    fn change_copy(&mut self, id: u64, key: Key, value: Option<Contents>, data: &[u8]) -> Result<()> {
+    pub(crate) fn change_copy(&mut self, id: u64, key: Key, value: Option<Contents>, data: &[u8]) -> Result<()> {
         self.reserve(id, 17, false)?;
         let fs = self.in_use.get_mut(&id).ok_or(Error::NotFound)?;
         fs.changed = true;
@@ -370,6 +576,10 @@ impl Pool {
         (info.root, info.units, info.next_node) = (new.root, new.units, new.next_node);
         (info.latest, info.since, info.dead) = (new.latest, new.since, new.dead);
         self.put_info(target, &info)?;
+        if let Some(locker) = &head.locker {
+            // The passphrase may be a new one.
+            self.put_locker(info.key, locker)?;
+        }
         self.in_use.remove(&place);
         self.table.remove(&mut self.store, &Key::new(place, FILES, 0))?;
         if let Some(fs) = self.in_use.get_mut(&target) {

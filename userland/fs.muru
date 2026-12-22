@@ -16,6 +16,11 @@ help = bytes.join([
   "fs back PATH@NAME              makes a file system what it was at its last snapshot",
   "fs remove PATH[@NAME]          removes a snapshot, or a file system without snapshots",
   "fs create PATH                 makes a file system, such as /data",
+  "fs create -e PATH              the same with encryption. It asks for a passphrase",
+  "fs encrypt PATH                encrypts a file system that has no snapshots, such as /home",
+  "fs unlock PATH                 asks for the passphrase, which is needed once after each start",
+  "fs lock PATH                   forgets the key, so that the files can't be read until it is unlocked",
+  "fs passphrase PATH             changes the passphrase",
   "fs clone PATH@NAME NEW         makes a file system that starts with the files of a snapshot",
   "fs quota PATH SIZE             limits the size of a file system, such as 500M; 0 is no limit",
   "fs send PATH@NAME [PATH@OLD]   writes a snapshot to the output, or only what changed since an older one",
@@ -65,12 +70,44 @@ main!(["quota", path, size]) =
   match size_of(size)
     Some(n) -> done!(["quota", path, bytes.from_int(n)], path)
     None -> tool.fail!("fs", size, "Not a size")
+main!(["create", "-e", path]) = new_passphrase!("create", path)
+main!(["encrypt", "/"]) = tool.fail!("fs", "/", "The system starts from here, before anybody can give a passphrase")
+main!(["encrypt", path]) = new_passphrase!("encrypt", path)
+main!(["unlock", path]) = unlock!(path, if io.is_terminal!(io.stdin) then 3 else 1)
+main!(["passphrase", path]) =
+  match system.secrets!(["Passphrase now", "New passphrase", "New passphrase again"])
+    Some([_, new, again]) if new != again -> tool.fail!("fs", path, "The new passphrases aren't the same")
+    Some([old, new, _]) -> done!(["passphrase", path, old, new], path)
+    _ -> tool.fail!("fs", path, "It needs a passphrase")
 main!(["writable", path]) = done!(["copy", path, "off"], path)
 main!(["clone", from, to]) = done!(["clone", from, to], to)
-main!([command, path]) if list.contains(["snapshot", "back", "remove", "create"], command) = done!([command, path], path)
+main!([command, path]) if list.contains(["snapshot", "back", "remove", "create", "lock"], command) = done!([command, path], path)
 main!(_) =
   io.warn!(help)
   2
+
+new_passphrase! : (bytes, bytes) -> i32
+new_passphrase!(command, path) =
+  match system.secrets!(["Passphrase", "Passphrase again"])
+    Some([one, two]) if one == two ->
+      match answer!([command, path, one])
+        Ok(_) -> 0
+        Error("Exists already") if command == "encrypt" -> tool.fail!("fs", path, "It is encrypted already")
+        Error(why) -> tool.fail!("fs", path, why)
+    Some(_) -> tool.fail!("fs", path, "The passphrases aren't the same")
+    None -> tool.fail!("fs", path, "It needs a passphrase")
+
+unlock! : (bytes, i32) -> i32
+unlock!(path, times) =
+  match system.secrets!(["Passphrase for " ++ path])
+    Some([passphrase]) ->
+      match answer!(["unlock", path, passphrase])
+        Error(why) if why == system.wrong_passphrase and times > 1 ->
+          _ = tool.fail!("fs", path, why)
+          unlock!(path, times - 1)
+        Error(why) -> tool.fail!("fs", path, why)
+        Ok(_) -> 0
+    _ -> tool.fail!("fs", path, "It stays locked")
 
 done! : ([bytes], bytes) -> i32
 done!(command, path) =
@@ -110,8 +147,10 @@ rows : bytes -> [[bytes]]
 rows(text) = list.map(bytes.lines(text), line => bytes.split(line, '\t'))
 
 system : [bytes] -> [bytes]
-system([path, size, limit, copied]) =
-  [path, human(size), if limit == "0" then "-" else human(limit), if copied == "" then "" else "a copy, read-only"]
+system([path, size, limit, copied, lock]) =
+  copy = if copied == "" then "" else "a copy, read-only"
+  about = if copy != "" and lock != "" then lock ++ ", " ++ copy else lock ++ copy
+  [path, human(size), if limit == "0" then "-" else human(limit), about]
 system(row) = row
 
 snapshot : [bytes] -> [bytes]

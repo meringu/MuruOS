@@ -768,3 +768,39 @@ The output can't be written: Disk quota exceeded
     );
     assert_eq!(on(&["cat a /copy/a /home/.snapshots/second/b"]), "two\nchanged\nb\n");
 }
+
+#[test]
+fn encrypted_file_systems() {
+    let disk = [new_disk(32)];
+    let on = |script: &str, keys: &str| machine(&["/bin/mush", "-c", script], keys, false, &[], &disk).0;
+    let o = on(
+        &[
+            "echo pass > /tmp/p; cp /tmp/p p; echo pass >> /tmp/p; fs create -e /safe < /tmp/p; echo hidden > /safe/a; fs | sed '1,2d; s/  .*  / /'",
+            "fs snapshot /safe@one; fs lock /safe; ls /safe; cat /safe/a; ls /; fs | grep -c locked",
+            "echo no | fs unlock /safe; fs unlock /safe < p; fs unlock /safe < /tmp/p; cat /safe/.snapshots/one/a",
+            "fs encrypt /home < /tmp/p; ls; cat p; fs encrypt /home < /tmp/p; fs encrypt /; fs create -e /x < /dev/null",
+        ]
+        .join("\n"),
+        "",
+    );
+    let want = "/ -
+/home -
+/safe encrypted
+ls: /safe: Permission denied
+cat: /safe/a: Permission denied
+bin/  dev/  etc/  home/  safe/  tmp/
+1
+fs: /safe: The passphrase is wrong
+hidden
+p
+pass
+fs: /home: It is encrypted already
+fs: /: The system starts from here, before anybody can give a passphrase
+fs: /x: It needs a passphrase
+";
+    assert_eq!(o, want);
+    // On a terminal it asks up to three times. The login shell does this by itself.
+    let (o, _, _) = machine(&["/bin/mush"], "fs unlock /home\rno\rpasx\x7fs\rcat p\rexit\r", false, &[], &disk);
+    assert!(o.contains("Passphrase for /home: \n") && !o.contains("pasx"), "{o}");
+    assert!(o.contains("The passphrase is wrong") && o.contains("cat p\npass\n"), "{o}");
+}

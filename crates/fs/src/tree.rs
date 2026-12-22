@@ -3,7 +3,8 @@
 //! Changed nodes stay in memory until `save` writes them. What they replace goes to `dead`.
 
 use crate::bytes::{Reader, Writer};
-use crate::store::{Ptr, Store, PTR, UNIT};
+use crate::files::is_contents;
+use crate::store::{Ptr, Store, PTR, SEALED_PTR, UNIT};
 use crate::{Error, Result};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -115,10 +116,11 @@ impl Node {
     }
 
     /// How many bytes it takes
-    fn size(&self) -> usize {
+    fn size(&self, key: u32) -> usize {
+        let ptr = if key == 0 { PTR } else { SEALED_PTR };
         HEAD + match self {
             Node::Leaf(items) => items.iter().map(|(_, v)| 2 + KEY + v.len()).sum::<usize>(),
-            Node::Branch(children) => children.len() * (2 + KEY + PTR),
+            Node::Branch(children) => children.len() * (2 + KEY + ptr),
         }
     }
 
@@ -130,8 +132,8 @@ impl Node {
     }
 
     /// Makes two nodes of one that is too large. If it grew at its end, the first one stays full.
-    fn split(&mut self, at_end: bool) -> Option<(Key, Node)> {
-        if self.size() <= UNIT {
+    fn split(&mut self, at_end: bool, key: u32) -> Option<(Key, Node)> {
+        if self.size(key) <= room(key) {
             return None;
         }
         let n = self.len();
@@ -164,6 +166,15 @@ impl Node {
     }
 }
 
+/// The size of a node. An encrypted one also needs the sizes of its parts, and says where its pointers were.
+fn room(key: u32) -> usize {
+    if key == 0 {
+        UNIT
+    } else {
+        UNIT - 64
+    }
+}
+
 /// Which child has a key
 fn child_for<T>(children: &[(Key, T)], key: &Key) -> usize {
     children.partition_point(|c| c.0 <= *key).saturating_sub(1)
@@ -171,6 +182,8 @@ fn child_for<T>(children: &[(Key, T)], key: &Key) -> usize {
 
 pub struct Tree {
     root: Option<Child>,
+    /// The number of the key that its blocks are encrypted with, or 0
+    key: u32,
     /// Blocks that the tree doesn't need any more
     pub dead: Vec<Ptr>,
     /// How many nodes `save` has to write, at most
@@ -180,8 +193,8 @@ pub struct Tree {
 type Item = (Key, Vec<u8>);
 
 impl Tree {
-    pub fn new(root: Option<Ptr>) -> Tree {
-        Tree { root: root.map(Child::Disk), dead: Vec::new(), changed: 0 }
+    pub fn new(root: Option<Ptr>, key: u32) -> Tree {
+        Tree { root: root.map(Child::Disk), key, dead: Vec::new(), changed: 0 }
     }
 
     pub fn get(&self, store: &mut Store, key: &Key) -> Result<Option<Vec<u8>>> {
@@ -213,7 +226,7 @@ impl Tree {
                 }
             },
         };
-        let result = put(store, &mut root, key, value, &mut self.dead, &mut self.changed);
+        let result = put(store, &mut root, key, value, self.key, &mut self.dead, &mut self.changed);
         let (root, result) = match result {
             Ok(Some((right_key, right))) => {
                 self.changed += 2;
@@ -242,7 +255,7 @@ impl Tree {
                 return Err(e);
             }
         };
-        let result = remove(store, &mut root, key, &mut self.dead, &mut self.changed);
+        let result = remove(store, &mut root, key, self.key, &mut self.dead, &mut self.changed);
         self.root = match *root {
             Node::Branch(ref mut children) if children.len() == 1 => children.pop().map(|c| c.1),
             _ if root.len() == 0 => None,
@@ -254,7 +267,7 @@ impl Tree {
     /// Writes all changed nodes, and gives the place of the first.
     pub fn save(&mut self, store: &mut Store) -> Result<Option<Ptr>> {
         self.changed = 0;
-        self.root.as_mut().map(|root| save(store, root)).transpose()
+        self.root.as_mut().map(|root| save(store, root, self.key)).transpose()
     }
 }
 
@@ -363,6 +376,7 @@ fn put(
     node: &mut Node,
     key: Key,
     value: Vec<u8>,
+    seal: u32,
     dead: &mut Vec<Ptr>,
     changed: &mut usize,
 ) -> Result<Option<(Key, Node)>> {
@@ -380,7 +394,7 @@ fn put(
         Node::Branch(children) => {
             let i = child_for(children, &key);
             let child = own_in_place(store, &mut children[i].1, dead, changed)?;
-            let half = put(store, child, key, value, dead, changed)?;
+            let half = put(store, child, key, value, seal, dead, changed)?;
             children[i].0 = children[i].0.min(key);
             let last = i + 1 == children.len();
             if let Some((k, right)) = half {
@@ -390,10 +404,17 @@ fn put(
             last
         }
     };
-    Ok(node.split(at_end))
+    Ok(node.split(at_end, seal))
 }
 
-fn remove(store: &mut Store, node: &mut Node, key: &Key, dead: &mut Vec<Ptr>, changed: &mut usize) -> Result<()> {
+fn remove(
+    store: &mut Store,
+    node: &mut Node,
+    key: &Key,
+    seal: u32,
+    dead: &mut Vec<Ptr>,
+    changed: &mut usize,
+) -> Result<()> {
     let children = match node {
         Node::Leaf(items) => {
             if let Ok(i) = items.binary_search_by(|i| i.0.cmp(key)) {
@@ -405,8 +426,8 @@ fn remove(store: &mut Store, node: &mut Node, key: &Key, dead: &mut Vec<Ptr>, ch
     };
     let i = child_for(children, key);
     let child = own_in_place(store, &mut children[i].1, dead, changed)?;
-    remove(store, child, key, dead, changed)?;
-    let size = child.size();
+    remove(store, child, key, seal, dead, changed)?;
+    let size = child.size(seal);
     if child.len() == 0 {
         children.remove(i);
     } else if size < UNIT / 4 && children.len() > 1 {
@@ -414,7 +435,7 @@ fn remove(store: &mut Store, node: &mut Node, key: &Key, dead: &mut Vec<Ptr>, ch
         let left = if i > 0 { i - 1 } else { 0 };
         let other = if i > 0 { left } else { 1 };
         if let Ok(other) = own_in_place(store, &mut children[other].1, dead, changed) {
-            if other.size() + size <= UNIT * 3 / 4 {
+            if other.size(seal) + size <= UNIT * 3 / 4 {
                 let Child::Memory(right) = children.remove(left + 1).1 else { unreachable!("both are in memory") };
                 let Child::Memory(left) = &mut children[left].1 else { unreachable!("both are in memory") };
                 left.join(*right);
@@ -424,7 +445,7 @@ fn remove(store: &mut Store, node: &mut Node, key: &Key, dead: &mut Vec<Ptr>, ch
     Ok(())
 }
 
-fn save(store: &mut Store, child: &mut Child) -> Result<Ptr> {
+fn save(store: &mut Store, child: &mut Child, seal: u32) -> Result<Ptr> {
     let node = match child {
         Child::Disk(ptr) => return Ok(*ptr),
         Child::Memory(node) => node,
@@ -438,25 +459,19 @@ fn save(store: &mut Store, child: &mut Child) -> Result<Ptr> {
         Node::Branch(children) => {
             for (key, child) in children {
                 let mut value = Vec::new();
-                save(store, child)?.write(&mut value);
+                save(store, child, seal)?.write(&mut value);
                 items.push((*key, value));
             }
             false
         }
     };
-    let mut data = Vec::with_capacity(UNIT);
-    data.u8(leaf as u8);
-    data.u16(items.len() as u16);
-    let mut end = HEAD + 2 * items.len();
-    for (_, value) in &items {
-        end += KEY + value.len();
-        data.u16(end as u16);
-    }
-    for (key, value) in &items {
-        key.write(&mut data);
-        data.extend_from_slice(value);
-    }
-    match store.write(&data) {
+    let data = page(leaf, &items);
+    let written = if seal == 0 {
+        store.write(&data, 0)
+    } else {
+        without_pointers(leaf, &items).and_then(|(text, inner)| store.write_node(&data, &text, &inner, seal))
+    };
+    match written {
         Ok(ptr) => {
             *child = Child::Disk(ptr);
             Ok(ptr)
@@ -469,6 +484,72 @@ fn save(store: &mut Store, child: &mut Child) -> Result<Ptr> {
             Err(e)
         }
     }
+}
+
+fn page(leaf: bool, items: &[Item]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(UNIT);
+    data.u8(leaf as u8);
+    data.u16(items.len() as u16);
+    let mut end = HEAD + 2 * items.len();
+    for (_, value) in items {
+        end += KEY + value.len();
+        data.u16(end as u16);
+    }
+    for (key, value) in items {
+        key.write(&mut data);
+        data.extend_from_slice(value);
+    }
+    data
+}
+
+/// What the value of an item starts with, if the rest of it are pointers
+fn before_pointers(leaf: bool, key: &Key, value: &[u8]) -> Option<usize> {
+    match (leaf, value.first()) {
+        (false, _) => Some(0),
+        (true, Some(1)) if is_contents(key) => Some(1),
+        _ => None,
+    }
+}
+
+/// A node with the number of its pointers in the place of each, and the pointers
+fn without_pointers(leaf: bool, items: &[Item]) -> Result<(Vec<u8>, Vec<Ptr>)> {
+    let mut all = Vec::new();
+    let mut short = Vec::new();
+    for (key, value) in items {
+        let Some(start) = before_pointers(leaf, key, value) else {
+            short.push((*key, value.clone()));
+            continue;
+        };
+        let (mut r, before) = (Reader(&value[start..]), all.len());
+        while !r.0.is_empty() {
+            all.push(Ptr::read(&mut r)?);
+        }
+        let mut value = value[..start].to_vec();
+        value.u8((all.len() - before) as u8);
+        short.push((*key, value));
+    }
+    Ok((page(leaf, &short), all))
+}
+
+/// The opposite
+pub fn with_pointers(text: &[u8], all: &[Ptr]) -> Option<Vec<u8>> {
+    let short = Page(text);
+    let leaf = short.is_leaf();
+    let mut all = all.iter();
+    let mut items = Vec::new();
+    for i in 0..short.len() {
+        let (key, value) = short.item(i).ok()?;
+        let mut long = value.to_vec();
+        if let Some(start) = before_pointers(leaf, &key, value) {
+            let n = *value.get(start)?;
+            long.truncate(start);
+            for _ in 0..n {
+                all.next()?.write(&mut long);
+            }
+        }
+        items.push((key, long));
+    }
+    all.next().is_none().then(|| page(leaf, &items))
 }
 
 /// The value of a key in a tree on the disk

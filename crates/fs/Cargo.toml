@@ -2,7 +2,8 @@
 name = "muru-fs"
 edition.workspace = true
 version.workspace = true
-description = "The file system of MuruOS: copy-on-write, checksums, snapshots, mirrors."
+description = "The file system of MuruOS: copy-on-write, checksums, encryption, snapshots, mirrors."
 
 [dependencies]
+muru-crypto = { path = "../crypto" }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }

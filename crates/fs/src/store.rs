@@ -1,4 +1,7 @@
-//! Blocks on disks: checksums, compression, copies on several disks, and a cache
+//! Blocks on disks: checksums, compression, encryption, copies on several disks, and a cache
+//!
+//! An encrypted block says nothing about files, but the pointers in a node aren't encrypted. So blocks can be checked,
+//! copied and freed by someone who doesn't have the key.
 
 use crate::bytes::{Reader, Writer};
 use crate::space::Space;
@@ -8,6 +11,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use muru_crypto::seal::{Key, Seal};
 
 pub const SECTOR: usize = 512;
 /// What the disk is divided into
@@ -129,9 +133,20 @@ pub struct Ptr {
     pub len: u32,
     pub units: u16,
     compressed: bool,
+    /// Whether it is an encrypted node of a tree, which has its pointers at its end
+    pub node: bool,
+    /// The number of the key that it is encrypted with, or 0
+    pub key: u32,
+    pub seal: Seal,
 }
 
+/// How many bytes a pointer has at most, without and with encryption
 pub const PTR: usize = 31;
+pub const SEALED_PTR: usize = PTR + 4 + 24 + 16;
+
+const COMPRESSED: u8 = 1;
+const SEALED: u8 = 2;
+const NODE: u8 = 4;
 
 impl Ptr {
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -140,18 +155,47 @@ impl Ptr {
         out.u64(self.sum);
         out.u32(self.len);
         out.u16(self.units);
-        out.u8(self.compressed as u8);
+        out.u8(self.flags());
+        if self.key != 0 {
+            out.u32(self.key);
+            out.extend_from_slice(&self.seal.nonce);
+            out.extend_from_slice(&self.seal.tag);
+        }
+    }
+
+    pub fn flags(&self) -> u8 {
+        let flag = |on: bool, flag| if on { flag } else { 0 };
+        flag(self.compressed, COMPRESSED) | flag(self.key != 0, SEALED) | flag(self.node, NODE)
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.compressed
+    }
+
+    /// Without its place, for a copy that gets one of its own
+    pub fn for_copy(flags: u8, len: u32, units: u16, key: u32, seal: Seal) -> Ptr {
+        let (compressed, node) = (flags & COMPRESSED != 0, flags & NODE != 0);
+        Ptr { len, units, compressed, node, key, seal, ..Ptr::default() }
+    }
+
+    /// What can't be changed about a block without the key: it is part of what the block that points to it proves.
+    fn proof(&self, out: &mut Vec<u8>) {
+        out.u8(self.flags());
+        out.u32(self.len);
+        out.extend_from_slice(&self.seal.nonce);
+        out.extend_from_slice(&self.seal.tag);
     }
 
     pub fn read(r: &mut Reader) -> Result<Ptr> {
-        Ok(Ptr {
-            at: r.u64()?,
-            birth: r.u64()?,
-            sum: r.u64()?,
-            len: r.u32()?,
-            units: r.u16()?,
-            compressed: r.u8()? != 0,
-        })
+        let (at, birth, sum) = (r.u64()?, r.u64()?, r.u64()?);
+        let (len, units, flags) = (r.u32()?, r.u16()?, r.u8()?);
+        let mut ptr = Ptr { at, birth, sum, ..Ptr::for_copy(flags, len, units, 0, Seal::default()) };
+        if flags & SEALED != 0 {
+            ptr.key = r.u32()?;
+            ptr.seal.nonce.copy_from_slice(r.take(24)?);
+            ptr.seal.tag.copy_from_slice(r.take(16)?);
+        }
+        Ok(ptr)
     }
 }
 
@@ -200,6 +244,8 @@ pub struct Store {
     pub raw: Raw,
     pub space: Space,
     cache: Cache,
+    /// The keys that are known, by their numbers
+    pub keys: BTreeMap<u32, Key>,
     /// The number of the commit that changes now go to
     pub commit: u64,
     /// How many units were written so far
@@ -211,20 +257,22 @@ pub struct Store {
 impl Store {
     pub fn new(raw: Raw, space: Space, commit: u64, cache: usize) -> Store {
         let cache = Cache { blocks: BTreeMap::new(), uses: BTreeMap::new(), clock: 0, size: 0, room: cache };
-        Store { raw, space, cache, commit, written: 0, repaired: 0 }
+        Store { raw, space, cache, keys: BTreeMap::new(), commit, written: 0, repaired: 0 }
     }
 
     pub fn read(&mut self, ptr: &Ptr) -> Result<Rc<[u8]>> {
         if let Some(data) = self.cache.get(ptr.at) {
             return Ok(data);
         }
-        let data = self.read_copies(ptr, false)?;
+        let data = self.fetch(ptr, false)?;
+        let data = self.open(ptr, data)?;
         self.cache.put(ptr.at, data.clone());
         Ok(data)
     }
 
-    /// Reads a block from the first disk that has it right, or checks the copy on every disk. Bad copies are replaced.
-    pub fn read_copies(&mut self, ptr: &Ptr, all: bool) -> Result<Rc<[u8]>> {
+    /// Reads a block as it is on the first disk that has it right, or checks the copy on every disk. Bad copies are
+    /// replaced.
+    pub fn fetch(&mut self, ptr: &Ptr, all: bool) -> Result<Vec<u8>> {
         let mut good: Option<Vec<u8>> = None;
         let mut bad = Vec::new();
         for disk in 0..self.raw.disks.len() {
@@ -246,17 +294,55 @@ impl Store {
             self.repaired += 1;
             self.raw.behind[disk] |= self.raw.disks[disk].write(ptr.at * SECTORS, &good).is_err();
         }
+        Ok(good)
+    }
+
+    /// Decrypts and decompresses a block.
+    fn open(&self, ptr: &Ptr, block: Vec<u8>) -> Result<Rc<[u8]>> {
         let len = ptr.len as usize;
-        if !ptr.compressed {
-            return good.get(..len).map(Rc::from).ok_or(Error::Damaged);
+        let mut r = Reader(&block);
+        let size = if ptr.compressed || ptr.node { r.u32()? as usize } else { len };
+        let text = r.take(size)?;
+        let mut open = Vec::new();
+        let mut inner = Vec::new();
+        let text = if ptr.key == 0 {
+            text
+        } else {
+            let key = self.keys.get(&ptr.key).ok_or(Error::Locked)?;
+            if ptr.node {
+                inner = pointers(&block)?;
+            }
+            open.extend_from_slice(text);
+            if !key.open(&ptr.seal, &proof(ptr, &inner), &mut open) {
+                return Err(Error::Damaged);
+            }
+            &open
+        };
+        if ptr.node {
+            return crate::tree::with_pointers(text, &inner)
+                .filter(|d| d.len() == len)
+                .map(Rc::from)
+                .ok_or(Error::Damaged);
         }
-        let mut r = Reader(&good);
-        let packed = r.u32()? as usize;
+        if !ptr.compressed {
+            return Ok(text.into());
+        }
         let mut data = alloc::vec![0; len];
-        match lz4_flex::block::decompress_into(r.take(packed)?, &mut data) {
+        match lz4_flex::block::decompress_into(text, &mut data) {
             Ok(n) if n == len => Ok(data.into()),
             _ => Err(Error::Damaged),
         }
+    }
+
+    /// The pointers in an encrypted node. This needs no key.
+    pub fn pointers(&mut self, ptr: &Ptr) -> Result<Vec<Ptr>> {
+        pointers(&self.fetch(ptr, false)?)
+    }
+
+    /// Forgets a key, and what it was used for.
+    pub fn lock(&mut self, key: u32) {
+        self.keys.remove(&key);
+        (self.cache.blocks, self.cache.uses, self.cache.size) = (BTreeMap::new(), BTreeMap::new(), 0);
     }
 
     /// A block as it is on the disk
@@ -270,25 +356,62 @@ impl Store {
         Err(Error::Damaged)
     }
 
-    /// Writes a block to a free place.
-    pub fn write(&mut self, data: &[u8]) -> Result<Ptr> {
-        let packed = lz4_flex::block::compress(data);
-        let compressed = (packed.len() + 4).div_ceil(UNIT) < data.len().div_ceil(UNIT);
+    /// Writes a part of a file, or a node that isn't encrypted, to a free place.
+    pub fn write(&mut self, data: &[u8], key: u32) -> Result<Ptr> {
+        let packed = if data.len() > UNIT { lz4_flex::block::compress(data) } else { Vec::new() };
+        let compressed = data.len() > UNIT && (packed.len() + 4).div_ceil(UNIT) < data.len().div_ceil(UNIT);
         let mut block = Vec::new();
         if compressed {
             block.u32(packed.len() as u32);
-            block.extend_from_slice(&packed);
-        } else {
-            block.extend_from_slice(data);
         }
+        let start = block.len();
+        block.extend_from_slice(if compressed { &packed } else { data });
+        let mut ptr = Ptr { len: data.len() as u32, compressed, key, ..Ptr::default() };
+        if key != 0 {
+            let known = self.keys.get(&key).ok_or(Error::Locked)?;
+            ptr.seal = known.seal(&proof(&ptr, &[]), &mut block[start..]);
+        }
+        self.place(&mut ptr, block)?;
+        self.cache.put(ptr.at, data.into());
+        Ok(ptr)
+    }
+
+    /// Writes an encrypted node. `text` is the node without its pointers, `inner`.
+    pub fn write_node(&mut self, data: &[u8], text: &[u8], inner: &[Ptr], key: u32) -> Result<Ptr> {
+        let known = self.keys.get(&key).ok_or(Error::Locked)?;
+        let mut ptr = Ptr { len: data.len() as u32, node: true, key, ..Ptr::default() };
+        let mut text = text.to_vec();
+        ptr.seal = known.seal(&proof(&ptr, inner), &mut text);
+        self.write_copy(&mut ptr, &text, inner)?;
+        self.cache.put(ptr.at, data.into());
+        Ok(ptr)
+    }
+
+    /// Writes an encrypted block that may come from another pool.
+    pub fn write_copy(&mut self, ptr: &mut Ptr, text: &[u8], inner: &[Ptr]) -> Result<()> {
+        let mut block = Vec::new();
+        if ptr.compressed || ptr.node {
+            block.u32(text.len() as u32);
+        }
+        block.extend_from_slice(text);
+        if ptr.node {
+            block.u16(inner.len() as u16);
+            inner.iter().for_each(|p| p.write(&mut block));
+        }
+        self.place(ptr, block)
+    }
+
+    /// Puts a block in a free place, and completes the pointer to it.
+    fn place(&mut self, ptr: &mut Ptr, mut block: Vec<u8>) -> Result<()> {
         block.resize(block.len().next_multiple_of(UNIT), 0);
         let units = block.len() / UNIT;
-        let at = self.space.take(&mut self.raw, units as u64)?;
-        self.raw.write(at, &block)?;
+        ptr.at = self.space.take(&mut self.raw, units as u64)?;
+        self.raw.write(ptr.at, &block)?;
         self.written += units as u64;
-        self.cache.put(at, data.into());
-        let len = data.len() as u32;
-        Ok(Ptr { at, birth: self.commit, sum: sum(&block), len, units: units as u16, compressed })
+        // What was there before
+        self.cache.remove(ptr.at);
+        (ptr.birth, ptr.sum, ptr.units) = (self.commit, sum(&block), units as u16);
+        Ok(())
     }
 
     /// Gives back a block that nothing points to any more.
@@ -297,4 +420,27 @@ impl Store {
         let new = ptr.birth == self.commit;
         self.space.give(&mut self.raw, ptr.at, ptr.units as u64, self.commit, new)
     }
+}
+
+/// What has to be the same when an encrypted block is decrypted. A node proves all that is below it.
+fn proof(ptr: &Ptr, inner: &[Ptr]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let own = Ptr { seal: Seal::default(), ..*ptr };
+    own.proof(&mut out);
+    inner.iter().for_each(|p| p.proof(&mut out));
+    out
+}
+
+/// The parts of an encrypted block: what is encrypted, and the pointers
+pub fn parts<'a>(ptr: &Ptr, block: &'a [u8]) -> Result<(&'a [u8], Vec<Ptr>)> {
+    let mut r = Reader(block);
+    let size = if ptr.compressed || ptr.node { r.u32()? } else { ptr.len };
+    Ok((r.take(size as usize)?, if ptr.node { pointers(block)? } else { Vec::new() }))
+}
+
+fn pointers(block: &[u8]) -> Result<Vec<Ptr>> {
+    let mut r = Reader(block);
+    let size = r.u32()? as usize;
+    r.take(size)?;
+    (0..r.u16()?).map(|_| Ptr::read(&mut r)).collect()
 }

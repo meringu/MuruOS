@@ -1,5 +1,6 @@
 //! Compares the file system with a simple one in memory, while disks fail in every way that they can.
 
+use muru_crypto::seal::Work;
 use muru_fs::{format, Disk, DiskError, Error, Kind, Node, Pool, ROOT_FOLDER, SECTOR, UNIT};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -110,6 +111,29 @@ fn new_pool(disks: &[&TestDisk]) -> Pool {
 
 fn open(disks: &[&TestDisk]) -> Result<Pool, Error> {
     Pool::open(disks.iter().map(|d| Box::new((*d).clone()) as _).collect(), 1, CACHE)
+}
+
+const PASSPHRASE: &[u8] = b"kia ora";
+const WORK: Work = Work { kilobytes: 8, passes: 1 };
+
+/// The file system that a test is about, which it uses without encryption and with it
+fn files(pool: &mut Pool, sealed: bool) -> u64 {
+    let name = if sealed { "safe" } else { "" };
+    if sealed && pool.number(name) == Err(Error::NotFound) {
+        pool.create_encrypted(name, PASSPHRASE, WORK).unwrap();
+    }
+    find_open(pool, name).unwrap()
+}
+
+/// Unlocks it if needed.
+fn find_open(pool: &mut Pool, name: &str) -> Result<u64, Error> {
+    if pool.find(name) == Err(Error::Locked) {
+        let id = pool.number(name).unwrap();
+        assert_eq!(pool.unlock(id, b"something else"), Err(Error::WrongPassphrase));
+        assert_eq!(pool.find(name), Err(Error::Locked));
+        pool.unlock(id, PASSPHRASE).unwrap();
+    }
+    pool.find(name)
 }
 
 /// All paths with their contents. Folders have none.
@@ -267,11 +291,15 @@ fn check(pool: &mut Pool) {
 
 #[test]
 fn random_changes() {
+    [false, true].into_iter().for_each(random_changes_with);
+}
+
+fn random_changes_with(sealed: bool) {
     for seed in 0..8 {
         let mut r = Random(seed);
         let disk = TestDisk::new(3000);
         let mut pool = new_pool(&[&disk]);
-        let mut fs = pool.find("").unwrap();
+        let mut fs = files(&mut pool, sealed);
         let mut model = State::new();
         for step in 0..1500 {
             change(&mut pool, fs, &mut model, &mut r).unwrap();
@@ -284,7 +312,7 @@ fn random_changes() {
             if r.below(200) == 0 {
                 pool.commit().unwrap();
                 pool = open(&[&disk]).unwrap();
-                fs = pool.find("").unwrap();
+                fs = files(&mut pool, sealed);
                 assert!(state(&mut pool, fs) == model, "seed {seed}, step {step}");
                 check(&mut pool);
             }
@@ -296,10 +324,14 @@ fn random_changes() {
 /// after it, whichever part of the last writes had arrived.
 #[test]
 fn power_failures() {
+    [false, true].into_iter().for_each(power_failures_with);
+}
+
+fn power_failures_with(sealed: bool) {
     let mut r = Random(1);
     let disk = TestDisk::new(1500);
     let mut pool = new_pool(&[&disk]);
-    let mut fs = pool.find("").unwrap();
+    let mut fs = files(&mut pool, sealed);
     let mut model = State::new();
     let (mut old, mut new) = (0, 0);
     for round in 0..25 {
@@ -317,7 +349,7 @@ fn power_failures() {
             let trial = disk.copy();
             let mut after = before.clone();
             let mut pool = open(&[&trial]).unwrap();
-            let fs = pool.find("").unwrap();
+            let fs = files(&mut pool, sealed);
             for _ in 0..6 {
                 change(&mut pool, fs, &mut after, &mut r).unwrap();
             }
@@ -327,7 +359,7 @@ fn power_failures() {
             let mut coin = Random(left as u64);
             trial.restart(|| coin.below(2) == 0);
             let mut pool = open(&[&trial]).unwrap();
-            let fs = pool.find("").unwrap();
+            let fs = files(&mut pool, sealed);
             let now = state(&mut pool, fs);
             if whole {
                 assert!(now == after, "round {round}, all written");
@@ -353,7 +385,7 @@ fn power_failures() {
             left += 1;
         }
         pool = open(&[&disk]).unwrap();
-        fs = pool.find("").unwrap();
+        fs = files(&mut pool, sealed);
     }
     assert!(old > 500 && new > 5, "{old} {new}");
 }
@@ -396,16 +428,21 @@ fn a_full_disk() {
 
 #[test]
 fn snapshots_stay_as_they_were() {
+    [false, true].into_iter().for_each(snapshots_stay_as_they_were_with);
+}
+
+fn snapshots_stay_as_they_were_with(sealed: bool) {
     for seed in 0..6 {
         let mut r = Random(seed);
         let disk = TestDisk::new(12_000);
         let mut pool = new_pool(&[&disk]);
         // Each file system with its state, and its snapshots with theirs
         type One = (String, State, Vec<(u64, State)>, Option<u64>);
-        let mut all: Vec<One> = vec![(String::new(), State::new(), vec![], None)];
+        let mut all: Vec<One> = vec![(if sealed { "safe" } else { "" }.into(), State::new(), vec![], None)];
+        files(&mut pool, sealed);
         for step in 0..500u64 {
             let i = r.below(all.len() as u64) as usize;
-            let fs = pool.find(&all[i].0).unwrap();
+            let fs = find_open(&mut pool, &all[i].0).unwrap();
             for _ in 0..r.below(8) {
                 change(&mut pool, fs, &mut all[i].1, &mut r).unwrap();
             }
@@ -453,7 +490,7 @@ fn snapshots_stay_as_they_were() {
             }
             if step % 25 == 0 {
                 for (name, now, snapshots, _) in &all {
-                    let fs = pool.find(name).unwrap();
+                    let fs = find_open(&mut pool, name).unwrap();
                     assert!(state(&mut pool, fs) == *now, "seed {seed}, step {step}");
                     for (id, then) in snapshots {
                         pool.open_snapshot(*id).unwrap();
@@ -466,21 +503,21 @@ fn snapshots_stay_as_they_were() {
         }
         // Without any snapshots and files, everything is free again.
         for (name, _, snapshots, _) in all.iter().rev() {
-            let fs = pool.find(name).unwrap();
+            let fs = find_open(&mut pool, name).unwrap();
             for (id, _) in snapshots {
                 pool.remove_snapshot(*id).unwrap();
             }
-            if !name.is_empty() {
+            if name.starts_with("clone") {
                 pool.destroy(fs).unwrap();
             }
         }
-        let fs = pool.find("").unwrap();
+        let fs = files(&mut pool, sealed);
         while let Some(e) = pool.list_folder(Node { fs, id: ROOT_FOLDER }, 0, 1).unwrap().pop() {
             remove_all(&mut pool, Node { fs, id: ROOT_FOLDER }, &e.name);
         }
         pool.commit().unwrap();
         check(&mut pool);
-        assert_eq!(pool.scrub().unwrap().blocks, 2, "the table, and the root folder");
+        assert_eq!(pool.scrub().unwrap().blocks, 2 + sealed as u64, "the table, and the root folders");
     }
 }
 
@@ -496,10 +533,14 @@ fn remove_all(pool: &mut Pool, folder: Node, name: &str) {
 
 #[test]
 fn two_disks_repair_each_other() {
+    [false, true].into_iter().for_each(two_disks_repair_each_other_with);
+}
+
+fn two_disks_repair_each_other_with(sealed: bool) {
     let mut r = Random(5);
     let (a, b) = (TestDisk::new(2000), TestDisk::new(2100));
     let mut pool = new_pool(&[&a, &b]);
-    let mut fs = pool.find("").unwrap();
+    let mut fs = files(&mut pool, sealed);
     let mut model = State::new();
     for round in 0..30 {
         for _ in 0..40 {
@@ -515,7 +556,7 @@ fn two_disks_repair_each_other() {
             bad.0.borrow_mut().safe[at] ^= 0x40;
         }
         pool = open(&[&a, &b]).unwrap();
-        fs = pool.find("").unwrap();
+        fs = files(&mut pool, sealed);
         assert!(state(&mut pool, fs) == model);
         check(&mut pool);
         let again = pool.scrub().unwrap();
@@ -526,12 +567,16 @@ fn two_disks_repair_each_other() {
 
 #[test]
 fn a_disk_that_was_away_catches_up() {
+    [false, true].into_iter().for_each(a_disk_that_was_away_catches_up_with);
+}
+
+fn a_disk_that_was_away_catches_up_with(sealed: bool) {
     let mut r = Random(6);
     let (a, b) = (TestDisk::new(2000), TestDisk::new(2000));
     let mut pool = new_pool(&[&a, &b]);
     let mut model = State::new();
     for round in 0..20 {
-        let fs = pool.find("").unwrap();
+        let fs = files(&mut pool, sealed);
         for _ in 0..50 {
             change(&mut pool, fs, &mut model, &mut r).unwrap();
         }
@@ -551,7 +596,7 @@ fn a_disk_that_was_away_catches_up() {
         drop(pool);
         // Now it has everything on its own.
         let mut alone = open(&[gone]).unwrap();
-        let fs = alone.find("").unwrap();
+        let fs = files(&mut alone, sealed);
         assert!(state(&mut alone, fs) == model, "round {round}");
         check(&mut alone);
         drop(alone);
@@ -562,9 +607,13 @@ fn a_disk_that_was_away_catches_up() {
 
 #[test]
 fn files_without_a_name() {
+    [false, true].into_iter().for_each(files_without_a_name_with);
+}
+
+fn files_without_a_name_with(sealed: bool) {
     let disk = TestDisk::new(500);
     let mut pool = new_pool(&[&disk]);
-    let fs = pool.find("").unwrap();
+    let fs = files(&mut pool, sealed);
     let root = Node { fs, id: ROOT_FOLDER };
     let free = pool.size().1;
     let file = pool.make(root, "a", Kind::File, 0o600).unwrap();
@@ -579,7 +628,7 @@ fn files_without_a_name() {
     // The power fails before it is closed.
     drop(pool);
     let mut pool = open(&[&disk]).unwrap();
-    let fs = pool.find("").unwrap();
+    let fs = files(&mut pool, sealed);
     assert_eq!(pool.attributes(Node { fs, id: file.id }), Err(Error::NotFound));
     pool.commit().unwrap();
     check(&mut pool);
@@ -617,10 +666,14 @@ fn quotas_and_sizes() {
 /// After `sync`, everything up to then is there, in the state after one of the changes.
 #[test]
 fn power_failures_after_sync() {
+    [false, true].into_iter().for_each(power_failures_after_sync_with);
+}
+
+fn power_failures_after_sync_with(sealed: bool) {
     let mut r = Random(9);
     let disk = TestDisk::new(3000);
     let mut pool = new_pool(&[&disk]);
-    let mut fs = pool.find("").unwrap();
+    let mut fs = files(&mut pool, sealed);
     let mut model = State::new();
     let mut from_log = 0;
     for round in 0..400 {
@@ -650,7 +703,7 @@ fn power_failures_after_sync() {
         drop(pool);
         disk.restart(|| r.below(2) == 0);
         pool = open(&[&disk]).unwrap();
-        fs = pool.find("").unwrap();
+        fs = files(&mut pool, sealed);
         model = state(&mut pool, fs);
         assert!(states.contains(&model), "round {round}");
         check(&mut pool);
@@ -681,11 +734,15 @@ fn receive_all(pool: &mut Pool, name: &str, stream: &[u8], r: &mut Random) -> Re
 
 #[test]
 fn copies_in_another_pool() {
+    [false, true].into_iter().for_each(copies_in_another_pool_with);
+}
+
+fn copies_in_another_pool_with(sealed: bool) {
     for seed in 0..6 {
         let mut r = Random(seed);
         let (a, b) = (TestDisk::new(8000), TestDisk::new(9000));
         let (mut one, mut two) = (new_pool(&[&a]), new_pool(&[&b]));
-        let fs = one.find("").unwrap();
+        let fs = files(&mut one, sealed);
         let mut model = State::new();
         let mut sent: Vec<(u64, u64, State)> = vec![];
         for round in 0..40 {
@@ -708,7 +765,7 @@ fn copies_in_another_pool() {
                 if r.below(3) == 0 {
                     two = open(&[&b]).unwrap();
                 }
-                match (two.find("copy"), sent.last()) {
+                match (find_open(&mut two, "copy"), sent.last()) {
                     (Ok(copy), Some(s)) => assert!(state(&mut two, copy) == s.2),
                     (found, _) => assert_eq!(found, Err(Error::NotFound)),
                 }
@@ -716,7 +773,7 @@ fn copies_in_another_pool() {
             let received = receive_all(&mut two, "copy", &stream, &mut r).unwrap();
             assert_eq!(receive_all(&mut two, "copy", &stream, &mut r), Err(Error::Exists));
             sent.push((snapshot, received, model.clone()));
-            let copy = two.find("copy").unwrap();
+            let copy = find_open(&mut two, "copy").unwrap();
             assert!(state(&mut two, copy) == model, "seed {seed}, round {round}");
             let root = Node { fs: copy, id: ROOT_FOLDER };
             assert_eq!(two.make(root, "new", Kind::File, 0), Err(Error::ReadOnly));
@@ -736,9 +793,9 @@ fn copies_in_another_pool() {
         // Without changes, there is next to nothing to send.
         let snapshot = one.snapshot(fs, "same", 1).unwrap();
         let stream = send_all(&mut one, sent.last().map(|s| s.0), snapshot);
-        assert!(stream.len() < 200, "{}", stream.len());
+        assert!(stream.len() < 400, "{}", stream.len());
         // Once it can be changed, it takes no more streams.
-        let copy = two.find("copy").unwrap();
+        let copy = find_open(&mut two, "copy").unwrap();
         two.set_copy(copy, false).unwrap();
         two.make(Node { fs: copy, id: ROOT_FOLDER }, "new", Kind::File, 0).unwrap();
         assert_eq!(receive_all(&mut two, "copy", &stream, &mut r), Err(Error::Different));
@@ -748,11 +805,15 @@ fn copies_in_another_pool() {
 
 #[test]
 fn a_new_disk_for_a_mirror() {
+    [false, true].into_iter().for_each(a_new_disk_for_a_mirror_with);
+}
+
+fn a_new_disk_for_a_mirror_with(sealed: bool) {
     let mut r = Random(8);
     let (a, b) = (TestDisk::new(2000), TestDisk::new(2500));
     let mut pool = new_pool(&[&a]);
     let mut model = State::new();
-    let fs = pool.find("").unwrap();
+    let fs = files(&mut pool, sealed);
     for _ in 0..300 {
         change(&mut pool, fs, &mut model, &mut r).unwrap();
     }
@@ -767,7 +828,98 @@ fn a_new_disk_for_a_mirror() {
     pool.commit().unwrap();
     drop(pool);
     let mut pool = open(&[&b]).unwrap();
-    let fs = pool.find("").unwrap();
+    let fs = files(&mut pool, sealed);
     assert!(state(&mut pool, fs) == model);
+    check(&mut pool);
+}
+
+/// Nothing of the files is on the disk, or in a stream, and nothing can be changed there without being noticed.
+#[test]
+fn encrypted_files() {
+    let (a, b) = (TestDisk::new(1000), TestDisk::new(1000));
+    let mut pool = new_pool(&[&a]);
+    let has = |data: &[u8], text: &[u8]| data.windows(text.len()).any(|w| w == text);
+    let disk = |d: &TestDisk, text: &[u8]| has(&d.0.borrow().now, text);
+    let text = b"This is a secret. ".repeat(2000);
+    let secret = b"a secret.";
+    let write = |pool: &mut Pool, fs: u64| {
+        let root = Node { fs, id: ROOT_FOLDER };
+        for (name, data) in [("small name", &text[..100]), ("large name", &text[..])] {
+            let node = pool.make(root, name, Kind::File, 0o600).unwrap();
+            pool.write(node, 0, data).unwrap();
+        }
+    };
+
+    // A file system that has files already
+    let old = pool.create("home").unwrap();
+    write(&mut pool, old);
+    pool.sync().unwrap();
+    assert!(disk(&a, secret) && disk(&a, b"small name"));
+    let before = state(&mut pool, old);
+    pool.set_quota(old, 2 << 20).unwrap();
+    let home = pool.encrypt(old, PASSPHRASE, WORK).unwrap();
+    assert_eq!((pool.find("home"), pool.limits(home)), (Ok(home), Ok((2 << 20, false))));
+    assert!(state(&mut pool, home) == before);
+    assert_eq!((pool.encryption(home), pool.encryption(old)), (Ok(Some(false)), Err(Error::NotFound)));
+    check(&mut pool);
+
+    // The log, the blocks, and a stream
+    let mut pool = new_pool(&[&a]);
+    a.0.borrow_mut().now.fill(0);
+    a.0.borrow_mut().safe.fill(0);
+    pool = {
+        drop(pool);
+        new_pool(&[&a])
+    };
+    let fs = files(&mut pool, true);
+    write(&mut pool, fs);
+    pool.sync().unwrap();
+    assert!(!disk(&a, secret) && !disk(&a, b" name"));
+    drop(pool);
+    a.restart(|| false);
+    let mut pool = open(&[&a]).unwrap();
+    assert_eq!(pool.find("safe"), Err(Error::Locked));
+    // A second start before anybody unlocks it
+    drop(pool);
+    pool = open(&[&a]).unwrap();
+    let fs = files(&mut pool, true);
+    assert!(state(&mut pool, fs) == before);
+    assert!(!disk(&a, secret) && !disk(&a, b" name"));
+    let snapshot = pool.snapshot(fs, "one", 1).unwrap();
+    pool.lock(fs).unwrap();
+    assert_eq!(pool.snapshot(fs, "two", 2), Err(Error::Locked));
+    let stream = send_all(&mut pool, None, snapshot);
+    assert!(!has(&stream, secret) && !has(&stream, b" name"));
+
+    // Another passphrase, which the copy gets too
+    assert_eq!(pool.set_passphrase(fs, b"no", b"new", WORK), Err(Error::WrongPassphrase));
+    pool.set_passphrase(fs, PASSPHRASE, b"new", WORK).unwrap();
+    assert_eq!(pool.find("safe"), Err(Error::Locked));
+    assert_eq!(pool.unlock(fs, PASSPHRASE), Err(Error::WrongPassphrase));
+    let mut two = new_pool(&[&b]);
+    receive_all(&mut two, "copy", &stream, &mut Random(1)).unwrap();
+    let copy = find_open(&mut two, "copy").unwrap();
+    assert!(state(&mut two, copy) == before);
+    pool.unlock(fs, b"new").unwrap();
+    assert_eq!(pool.find("safe"), Ok(fs));
+    let file = pool.make(Node { fs, id: ROOT_FOLDER }, "more", Kind::File, 0o600).unwrap();
+    pool.write(file, 0, b"more").unwrap();
+    let next = pool.snapshot(fs, "two", 2).unwrap();
+    let after = state(&mut pool, fs);
+    let changes = send_all(&mut pool, Some(snapshot), next);
+    assert!(changes.len() < 10_000, "{}", changes.len());
+    receive_all(&mut two, "copy", &changes, &mut Random(1)).unwrap();
+    two.lock(copy).unwrap();
+    assert_eq!(two.unlock(copy, PASSPHRASE), Err(Error::WrongPassphrase));
+    two.unlock(copy, b"new").unwrap();
+    let copy = two.find("copy").unwrap();
+    assert!(state(&mut two, copy) == after);
+
+    // It can go without the passphrase, and its key goes too.
+    pool.lock(fs).unwrap();
+    for id in [snapshot, next] {
+        pool.remove_snapshot(id).unwrap();
+    }
+    pool.destroy(fs).unwrap();
     check(&mut pool);
 }

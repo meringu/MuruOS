@@ -29,7 +29,13 @@ main!(args) =
       match file.read!("/etc/motd")
         Ok(text) -> io.print!(text)
         Error(_) -> ()
-      status(ask!(Shell(variables, 0, ["-mush"], [])))
+      shell = Shell(variables, 0, ["-mush"], [])
+      match file.list!("/home")
+        Error("Permission denied") ->
+          _ = text!(shell, "fs unlock /home")
+          ()
+        _ -> ()
+      status(ask!(shell))
     ["-c", line, ..more] -> status(text!(Shell(variables, 0, if more == [] then ["mush"] else more, []), line))
     [] ->
       shell = Shell(variables, 0, ["mush"], [])

@@ -241,7 +241,7 @@ impl FileSystem {
             value.extend_from_slice(data);
         } else {
             let mut all = Vec::new();
-            if let Err(e) = write_blocks(store, data, &mut all) {
+            if let Err(e) = write_blocks(store, data, self.info.key, &mut all) {
                 all.iter().try_for_each(|ptr| store.free(ptr))?;
                 return Err(e);
             }
@@ -300,13 +300,13 @@ pub(crate) fn is_contents(key: &Key) -> bool {
     key.kind == DATA
 }
 
-fn write_blocks(store: &mut Store, data: &[u8], out: &mut Vec<Ptr>) -> Result<()> {
-    match store.write(data) {
+fn write_blocks(store: &mut Store, data: &[u8], key: u32, out: &mut Vec<Ptr>) -> Result<()> {
+    match store.write(data, key) {
         Ok(ptr) => out.push(ptr),
         Err(Error::NoSpace) if data.len() > UNIT => {
             let half = (data.len() / 2).next_multiple_of(UNIT);
-            write_blocks(store, &data[..half], out)?;
-            write_blocks(store, &data[half..], out)?;
+            write_blocks(store, &data[..half], key, out)?;
+            write_blocks(store, &data[half..], key, out)?;
         }
         Err(e) => return Err(e),
     }
@@ -326,6 +326,11 @@ impl Pool {
 
     /// Removes the files that programs had open when the power failed.
     pub(crate) fn remove_orphans(&mut self, id: u64) -> Result<()> {
+        let key = self.info(id)?.0.key;
+        if self.is_locked(key) {
+            // `find` does it again once it is unlocked.
+            return Ok(());
+        }
         loop {
             let (fs, store) = self.files(id)?;
             let next = fs.tree.after(store, &Key::new(0, ORPHAN, 0))?.filter(|(k, _)| (k.id, k.kind) == (0, ORPHAN));

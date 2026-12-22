@@ -472,6 +472,9 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
             ("ls; cat .snapshots/first/a/b/c | tr a-z A-Z\r", "FROM THE DISK"),
             ("fs back /home@first; cat a/b/c | rev\r", "ksid eht morf"),
             ("fs scrub\r", " 0 repaired, 0 damaged"),
+            ("fs remove /home@first; fs encrypt /home\r", "Passphrase: "),
+            ("kia ora\r", "Passphrase again: "),
+            ("kia ora\r", ":~$ "),
             ("poweroff\r", "Powering off."),
         ];
         ok = talk(&mut machine(&[first, second]), &steps);
@@ -479,7 +482,8 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
     if ok && disk {
         keep_disks(&[first, second]);
         let steps = [
-            ("", ":~$ "),
+            ("", "Passphrase for /home: "),
+            ("kia ora\r", ":~$ "),
             ("cat a/b/c | tr a-z A-Z; ls\r", "FROM THE DISK"),
             ("fs scrub\r", " 0 repaired, 0 damaged"),
             ("poweroff\r", "Powering off."),

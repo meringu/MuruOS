@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod bytes;
+mod cipher;
 mod copy;
 mod files;
 mod log;
@@ -41,6 +42,10 @@ pub enum Error {
     Busy,
     /// A stream goes on from another state than the one here.
     Different,
+    /// The file system is encrypted, and nobody has given its passphrase since the start.
+    Locked,
+    /// Another passphrase
+    WrongPassphrase,
     /// No disk has a copy of a block that fits its checksum.
     Damaged,
     /// No disk of the pool can be written any more.
