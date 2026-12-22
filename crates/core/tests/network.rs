@@ -261,7 +261,7 @@ fn over_ipv6() {
                   fetch one6:81; net one6; net | grep address";
     let (_, text, _) = two(30, &server, client);
     let expected = "100000\n 100000\n1\nfetch: one6: The connection was refused\nfd00::1\naddress     ::1/128\n\
-                    address     fe80::ff:fe00:2/64\naddress     fd00::2/64\naddress     127.0.0.1/8\naddress     10.0.0.2/24\n";
+                    address     fe80::ff:fe00:2/64\naddress     fd00::2/64\naddress     10.0.0.2/24\naddress     127.0.0.1/8\n";
     assert_eq!(text, expected);
 }
 
