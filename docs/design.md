@@ -1,10 +1,11 @@
 # MuruOS design
 
-The user space of MuruOS is WebAssembly. A program is a WASI preview 1 command. The kernel contains an interpreter,
-[wasmi](https://github.com/wasmi-labs/wasmi), and a WASI import is the system call. There is no ring 3, no page table per
-program and no ELF loader. The interpreter checks every memory access, so a program can't read or change the memory of
-another one or of the kernel. On the processor of [Circuits](https://github.com/meringu/circuits) there is no
-interpreter: the processor runs WebAssembly itself, and makes the same checks.
+The user space of MuruOS is WebAssembly. A program is a WASI preview 1 command, and a WASI import is the system call.
+There is no ring 3, no page table per program and no ELF loader. Every memory access is checked, so a program can't read
+or change the memory of another one or of the kernel. On PCs the kernel compiles programs to machine code, with these
+checks in it. The other kernels contain an interpreter, [wasmi](https://github.com/wasmi-labs/wasmi). On the processor
+of [Circuits](https://github.com/meringu/circuits) neither is needed: it runs WebAssembly itself, and makes the same
+checks.
 
 ## Layout
 
@@ -13,6 +14,7 @@ interpreter: the processor runs WebAssembly itself, and makes the same checks.
 | `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), who may use them (`users`), the network (`net`), disks (`ata`, `ahci`, `nvme`), a network card (`ne2k`), virtio devices (`virtio`), what is on PCI (`pci`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/fs` | `muru-fs`, the file system; [files.md](files.md) |
 | `crates/crypto` | `muru-crypto`, random numbers and TLS |
+| `crates/native` | `muru-native`, which compiles WebAssembly to machine code |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
 | `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
@@ -30,7 +32,7 @@ and calls `Kernel::run_shell`. A new board is one more such crate.
 ## How programs run
 
 - The kernel starts `/bin/mush -l`, and starts it again if it ends. Every other program is started by the shell.
-- Every program has its own interpreter and memory. It runs until it has to wait (for a key, a pipe, the time or another
+- Every program has its own memory. It runs until it has to wait (for a key, a pipe, the time or another
   program) or until its share of about two million instructions is used up. Then the next one runs. When all of them wait,
   the processor sleeps until an interrupt.
 - The programs of a pipeline run at the same time.
@@ -64,8 +66,13 @@ snapshots, a limit and a passphrase.
 
 ## Decisions
 
-- **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
-- **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
+- **A compiler of our own.** `crates/native` translates each function in one pass, at about 30 MB/s, so `cat` starts after
+  0.3 ms and the Murulang compiler after 25 ms. The kernel keeps up to 16 MB of what it compiled, and starts the same
+  program again without compiling it. Calculating is about ten times as fast as with wasmi:
+  `cargo run --release -p muru-core --example speed` compares them. The tests of WebAssembly itself check it. What it
+  doesn't know, such as several memories, wasmi runs.
+- **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers. Only compiled
+  programs use them.
 - **One file per program.** Those in Murulang take 750 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
@@ -124,8 +131,8 @@ and write to like a pipe. If the other computer can't be found or reached within
 ### Encryption
 
 `crates/crypto` has TLS 1.3 with [rustls](https://github.com/rustls/rustls) and the ciphers of
-[RustCrypto](https://github.com/RustCrypto). It is in the kernel because programs are interpreted, which would make the
-arithmetic slow there. A program calls `encrypt` for a connection that it has, and reads and writes as before.
+[RustCrypto](https://github.com/RustCrypto). It is in the kernel because most boards interpret programs, which would
+make the arithmetic slow there. A program calls `encrypt` for a connection that it has, and reads and writes as before.
 
 - **Keys** are agreed on with X25519MLKEM768, X25519 or P-256, and the data is encrypted with ChaCha20-Poly1305 or
   AES-GCM. Servers that only have TLS 1.2 are refused.

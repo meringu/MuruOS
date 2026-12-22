@@ -3,9 +3,10 @@
 use spin::Once;
 use x86_64::instructions::segmentation::{Segment, CS};
 use x86_64::instructions::tables::load_tss;
-use x86_64::registers::control::Cr2;
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr2, Cr3, Cr4, Cr4Flags};
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::paging::{PageTable, PageTableFlags};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 
@@ -45,6 +46,40 @@ pub fn init() {
         idt
     })
     .load();
+}
+
+/// Turns on the registers for floats. Only compiled programs use them.
+pub fn start_floats() {
+    unsafe {
+        Cr0::update(|flags| {
+            flags.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
+            flags.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        });
+        Cr4::update(|flags| flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE));
+    }
+}
+
+/// Lets code run in a part of the memory. `offset` is where the bootloader has mapped the physical memory.
+///
+/// # Safety
+/// The part has to belong to the kernel.
+pub unsafe fn allow_code(offset: u64, start: u64, size: u64) {
+    let mut at = start;
+    while at < start + size {
+        let mut table = Cr3::read().0.start_address().as_u64();
+        // 512 GiB, 1 GiB, 2 MiB and 4 KiB for each entry
+        for shift in [39, 30, 21, 12] {
+            let entries = &mut *((offset + table) as *mut PageTable);
+            let entry = &mut entries[(at >> shift) as usize & 511];
+            entry.set_flags(entry.flags() - PageTableFlags::NO_EXECUTE);
+            if shift == 12 || entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                at = ((at >> shift) + 1) << shift;
+                break;
+            }
+            table = entry.addr().as_u64();
+        }
+    }
+    x86_64::instructions::tlb::flush_all();
 }
 
 trait CloneParts {

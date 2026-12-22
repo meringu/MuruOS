@@ -1,6 +1,9 @@
 //! Runs the real shell and the real programs on the host, with a scripted console.
 
+mod common;
+
 use muru_core::console::{Console, Screen, Style};
+use muru_core::engine::Engine;
 use muru_core::files::{Disk, DiskError, Files, MARK, SECTOR};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
@@ -48,6 +51,9 @@ impl Disk for TestDisk {
 }
 
 impl Host for TestHost {
+    fn engine(&mut self) -> Box<dyn Engine> {
+        common::engine()
+    }
     fn console_write(&mut self, data: &[u8]) {
         self.out.borrow_mut().extend_from_slice(data);
     }

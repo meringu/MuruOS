@@ -1,0 +1,457 @@
+//! Compiles WebAssembly to machine code, in one pass over each function
+//!
+//! A program stops when it calls a function of the kernel, has used up its share of instructions, or did something
+//! impossible, and goes on later where it was. It can only reach its own memory: each access is compared with its size.
+//!
+//! Not all of WebAssembly is supported. `Module::load` then gives `Problem::Unsupported`, and another engine can run the
+//! program.
+#![no_std]
+
+extern crate alloc;
+
+mod asm;
+mod compile;
+mod operation;
+mod x64;
+
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use asm::{shared, Asm, Stubs};
+use compile::cause;
+use operation::Operation;
+use wasmparser::{
+    ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, Operator, Payload, TypeRef, ValidPayload,
+};
+
+type Processor = x64::X64;
+
+/// Memory with code that can run. It stays where it is.
+pub trait Code {
+    fn address(&self) -> usize;
+}
+
+/// Puts code into memory where it can run.
+pub type Place<'a> = &'a dyn Fn(Vec<u8>) -> Box<dyn Code>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Problem {
+    /// The program isn't valid, or needs too much memory.
+    Wrong(String),
+    Unsupported(&'static str),
+}
+
+/// Why a program doesn't run any more
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stop {
+    /// It has had its share.
+    Share,
+    /// It called the imported function with this number, and needs an answer.
+    Call(u32),
+    Done,
+    Failed(&'static str),
+}
+
+/// The size of the stack in values, at first and at most
+const STACK: usize = 2048;
+const MOST_STACK: usize = 1 << 20;
+/// Space for return addresses besides one for each value
+const MORE_RETURNS: usize = 8;
+const PAGE: usize = 65536;
+/// The type of an entry of the table that is empty
+const NOTHING: u64 = u64::MAX;
+
+/// What was compiled, for any number of programs that run at the same time
+pub struct Module {
+    code: Box<dyn Code>,
+    size: usize,
+    stubs: Stubs,
+    globals: Vec<u64>,
+    /// The size of the memory, how large it can become, and what is in it at the start
+    memory: usize,
+    most_memory: usize,
+    data: Vec<(usize, Vec<u8>)>,
+    /// The code only reads it.
+    table: Vec<[u64; 2]>,
+    /// The name, the place, and the numbers of parameters and results of each function that is exported
+    exports: Vec<(String, usize, usize, usize)>,
+    /// For each function that is imported, how many parameters it has
+    imports: Vec<usize>,
+}
+
+pub struct Program {
+    module: Rc<Module>,
+    /// What the code and the kernel share, then the globals
+    shared: Vec<u64>,
+    memory: Vec<u8>,
+    values: Vec<u64>,
+    returns: Vec<u64>,
+}
+
+fn wrong(e: impl ToString) -> Problem {
+    Problem::Wrong(e.to_string())
+}
+
+/// The value of a constant in the module
+fn constant(e: &ConstExpr, globals: &[u64]) -> Result<u64, Problem> {
+    let mut reader = e.get_operators_reader();
+    let value = match reader.read().map_err(wrong)? {
+        Operator::I32Const { value } => value as u32 as u64,
+        Operator::I64Const { value } => value as u64,
+        Operator::F32Const { value } => value.bits() as u64,
+        Operator::F64Const { value } => value.bits(),
+        Operator::GlobalGet { global_index } => globals[global_index as usize],
+        _ => return Err(Problem::Unsupported("a constant is calculated")),
+    };
+    match reader.read().map_err(wrong)? {
+        Operator::End => Ok(value),
+        _ => Err(Problem::Unsupported("a constant is calculated")),
+    }
+}
+
+impl Module {
+    /// Compiles a program. Its memory can't grow over `most_memory` bytes. `import` is told the names of the module and
+    /// the function for each one that is imported, in the order of their numbers.
+    pub fn load(
+        wasm: &[u8],
+        import: &mut dyn FnMut(&str, &str),
+        most_memory: usize,
+        place: Place,
+    ) -> Result<Module, Problem> {
+        let unsupported = |why| Err(Problem::Unsupported(why));
+        let mut validator = wasmparser::Validator::new();
+        let mut allocations = wasmparser::FuncValidatorAllocations::default();
+        let mut module = compile::Module {
+            types: Vec::new(),
+            same: Vec::new(),
+            functions: Vec::new(),
+            imported: 0,
+            globals: Vec::new(),
+        };
+        let mut asm = Processor::default();
+        let stubs = asm.stubs();
+        let mut calls = Vec::new();
+        // Where each function starts that isn't imported
+        let mut places: Vec<usize> = Vec::new();
+        let (mut globals, mut memory, mut data, mut table) = (Vec::new(), 0, Vec::new(), Vec::new());
+        let (mut exports, mut most_memory) = (Vec::new(), most_memory);
+        // What is written once everything else is there
+        let mut elements: Vec<(usize, Vec<u32>)> = Vec::new();
+
+        for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+            let payload = payload.map_err(wrong)?;
+            let valid = validator.payload(&payload).map_err(wrong)?;
+            match payload {
+                Payload::TypeSection(types) => {
+                    for ty in types.into_iter_err_on_gc_types() {
+                        let ty = ty.map_err(|_| Problem::Unsupported("types of objects"))?;
+                        let same = module.types.iter().position(|t| *t == ty).unwrap_or(module.types.len());
+                        module.same.push(same as u32);
+                        module.types.push(ty);
+                    }
+                }
+                Payload::ImportSection(imports) => {
+                    for i in imports.into_imports() {
+                        let i = i.map_err(wrong)?;
+                        let TypeRef::Func(ty) = i.ty else { return unsupported("only functions can be imported") };
+                        import(i.module, i.name);
+                        module.functions.push(ty);
+                        module.imported += 1;
+                    }
+                }
+                Payload::FunctionSection(functions) => {
+                    for f in functions {
+                        module.functions.push(f.map_err(wrong)?);
+                    }
+                }
+                Payload::TableSection(tables) => {
+                    for t in tables {
+                        let t = t.map_err(wrong)?;
+                        if !table.is_empty() || t.ty.initial > 1 << 20 {
+                            return unsupported("several tables, or a large one");
+                        }
+                        table = alloc::vec![[0, NOTHING]; t.ty.initial as usize];
+                    }
+                }
+                Payload::MemorySection(memories) => {
+                    if memories.count() > 1 {
+                        return unsupported("several memories");
+                    }
+                    for m in memories {
+                        let m = m.map_err(wrong)?;
+                        if m.memory64 || m.shared || m.page_size_log2.is_some() {
+                            return unsupported("another kind of memory");
+                        }
+                        let size = (m.initial as usize).saturating_mul(PAGE);
+                        if size > most_memory {
+                            return Err(wrong("it needs too much memory"));
+                        }
+                        if let Some(most) = m.maximum {
+                            most_memory = most_memory.min((most as usize).saturating_mul(PAGE));
+                        }
+                        memory = size;
+                    }
+                }
+                Payload::GlobalSection(all) => {
+                    for g in all {
+                        let g = g.map_err(wrong)?;
+                        globals.push(constant(&g.init_expr, &globals)?);
+                        module.globals.push(g.ty.content_type);
+                    }
+                }
+                Payload::ExportSection(all) => {
+                    for e in all {
+                        let e = e.map_err(wrong)?;
+                        if let ExternalKind::Func = e.kind {
+                            exports.push((e.name.to_string(), e.index));
+                        }
+                    }
+                }
+                Payload::StartSection { .. } => return unsupported("a function that runs before the start"),
+                Payload::ElementSection(all) => {
+                    for e in all {
+                        let e = e.map_err(wrong)?;
+                        let (ElementKind::Active { offset_expr, .. }, ElementItems::Functions(functions)) =
+                            (e.kind, e.items)
+                        else {
+                            return unsupported("parts of tables that are copied later");
+                        };
+                        let functions = functions.into_iter().collect::<Result<Vec<u32>, _>>().map_err(wrong)?;
+                        elements.push((constant(&offset_expr, &globals)? as usize, functions));
+                    }
+                }
+                Payload::DataSection(all) => {
+                    for d in all {
+                        let d = d.map_err(wrong)?;
+                        let DataKind::Active { offset_expr, .. } = d.kind else {
+                            return unsupported("parts of the memory that are copied later");
+                        };
+                        let at = constant(&offset_expr, &globals)? as usize;
+                        if at + d.data.len() > memory {
+                            return Err(wrong("data is outside of the memory"));
+                        }
+                        data.push((at, d.data.to_vec()));
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let ValidPayload::Func(check, _) = valid else { return Err(wrong("a function isn't one")) };
+                    let mut check = check.into_validator(allocations);
+                    check.validate(&body).map_err(wrong)?;
+                    allocations = check.into_allocations();
+                    let ty = module.functions[module.imported as usize + places.len()];
+                    places.push(asm.here());
+                    compile::function(&mut asm, &module, stubs, &mut calls, &module.types[ty as usize], &body)
+                        .map_err(Problem::Unsupported)?;
+                }
+                _ => {}
+            }
+        }
+
+        let imported = module.imported;
+        for call in calls {
+            asm.patch_call(call.at, places[(call.function - imported) as usize]);
+        }
+        let counts = |f: u32| {
+            let ty = &module.types[module.functions[f as usize] as usize];
+            (ty.params().len(), ty.results().len())
+        };
+        if exports.iter().any(|e| e.1 < imported) {
+            exports.retain(|e| e.1 >= imported);
+        }
+        let exports = exports
+            .into_iter()
+            .map(|(name, f)| (name, places[(f - imported) as usize], counts(f).0, counts(f).1))
+            .collect();
+        let code = core::mem::take(asm.code());
+        let size = code.len();
+        let code = place(code);
+        for (at, functions) in elements {
+            for (i, f) in functions.into_iter().enumerate() {
+                if f < imported {
+                    return unsupported("a function of the kernel in a table");
+                }
+                let entry = table.get_mut(at + i).ok_or_else(|| wrong("the table is too small"))?;
+                let kind = module.same[module.functions[f as usize] as usize];
+                *entry = [(code.address() + places[(f - imported) as usize]) as u64, kind as u64];
+            }
+        }
+        let imports = (0..imported).map(|f| counts(f).0).collect();
+        Ok(Module { code, size, stubs, globals, memory, most_memory, data, table, exports, imports })
+    }
+
+    /// How many bytes the code has
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Program {
+    /// A new program with its own memory. `None` if there isn't enough.
+    pub fn new(module: Rc<Module>) -> Option<Program> {
+        let mut memory = Vec::new();
+        memory.try_reserve_exact(module.memory).ok()?;
+        memory.resize(module.memory, 0);
+        for (at, data) in &module.data {
+            memory[*at..at + data.len()].copy_from_slice(data);
+        }
+        let mut block = alloc::vec![0; shared::GLOBALS as usize / 8];
+        block.extend(&module.globals);
+        block[shared::TABLE as usize / 8] = module.table.as_ptr() as u64;
+        block[shared::TABLE_LENGTH as usize / 8] = module.table.len() as u64;
+        let (values, returns) = (alloc::vec![0; STACK], alloc::vec![0; STACK + MORE_RETURNS]);
+        Some(Program { module, shared: block, memory, values, returns })
+    }
+
+    fn get(&self, at: u32) -> u64 {
+        self.shared[at as usize / 8]
+    }
+
+    fn set(&mut self, at: u32, value: u64) {
+        self.shared[at as usize / 8] = value;
+    }
+
+    /// Prepares to run an exported function. `None` if there is none with this name and so many parameters.
+    pub fn start(&mut self, name: &str, arguments: &[u64]) -> Option<()> {
+        let &(_, at, params, _) = self.module.exports.iter().find(|e| e.0 == name)?;
+        if params != arguments.len() {
+            return None;
+        }
+        self.values[..params].copy_from_slice(arguments);
+        let last = self.returns.len() - 1;
+        self.returns[last] = (self.module.code.address() + self.module.stubs.done) as u64;
+        self.set(shared::NEXT, (self.module.code.address() + at) as u64);
+        self.set(shared::RETURNS, &raw const self.returns[last] as u64);
+        self.set(shared::FRAME, self.values.as_ptr() as u64);
+        self.set(shared::LIMIT, self.values.as_ptr_range().end as u64);
+        Some(())
+    }
+
+    /// The results of a function that is done
+    pub fn results(&self, name: &str) -> &[u64] {
+        let count = self.module.exports.iter().find(|e| e.0 == name).map_or(0, |e| e.3);
+        &self.values[..count]
+    }
+
+    /// The memory, which can be somewhere else after the program ran
+    pub fn memory(&mut self) -> &mut [u8] {
+        &mut self.memory
+    }
+
+    /// Where the operands of a call are on the stack
+    fn operands(&self) -> usize {
+        (self.get(shared::OPERANDS) as usize - self.values.as_ptr() as usize) / 8
+    }
+
+    /// The arguments of the call that stopped the program
+    pub fn arguments(&self, function: u32) -> &[u64] {
+        let at = self.operands();
+        &self.values[at..at + self.module.imports[function as usize]]
+    }
+
+    /// The result of the call that stopped the program
+    pub fn answer(&mut self, value: u64) {
+        let at = self.operands();
+        // A function without parameters and results can be called with a stack that is full.
+        if let Some(to) = self.values.get_mut(at) {
+            *to = value;
+        }
+    }
+
+    /// What is left of the share
+    pub fn left(&self) -> u64 {
+        (self.get(shared::FUEL) as i64).max(0) as u64
+    }
+
+    /// Goes on for about so many instructions, or until something else stops the program.
+    pub fn run(&mut self, share: u64) -> Stop {
+        self.set(shared::FUEL, share.min(i64::MAX as u64));
+        loop {
+            self.set(shared::MEMORY, self.memory.as_ptr() as u64);
+            self.set(shared::LENGTH, self.memory.len() as u64);
+            // Safety: the code was made for this block, and only writes to it, the memory and the two stacks.
+            unsafe {
+                let enter = self.module.code.address() + self.module.stubs.enter;
+                let enter: extern "C" fn(*mut u64) = core::mem::transmute(enter as *const ());
+                enter(self.shared.as_mut_ptr());
+            }
+            match self.get(shared::CAUSE) as u32 {
+                cause::DONE => return Stop::Done,
+                cause::SHARE => return Stop::Share,
+                cause::STACK => {
+                    if !self.grow_stack() {
+                        return Stop::Failed("call stack exhausted");
+                    }
+                }
+                cause::UNREACHABLE => return Stop::Failed("unreachable"),
+                cause::OUTSIDE => return Stop::Failed("out of bounds memory access"),
+                cause::BY_ZERO => return Stop::Failed("integer divide by zero"),
+                cause::OVERFLOW => return Stop::Failed(operation::TOO_LARGE),
+                cause::TABLE => return Stop::Failed("undefined element"),
+                cause::KIND => return Stop::Failed("indirect call type mismatch"),
+                n if n >= cause::IMPORT => return Stop::Call(n - cause::IMPORT),
+                n => {
+                    if let Err(why) = self.operate(Operation::from_number(n - cause::OPERATION)) {
+                        return Stop::Failed(why);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Doubles both stacks. Nothing on them says where they are.
+    fn grow_stack(&mut self) -> bool {
+        let size = self.values.len() * 2;
+        if size > MOST_STACK {
+            return false;
+        }
+        let frame = self.get(shared::FRAME) as usize - self.values.as_ptr() as usize;
+        let used = (self.returns.as_ptr_range().end as usize - self.get(shared::RETURNS) as usize) / 8;
+        let mut returns = Vec::new();
+        if returns.try_reserve_exact(size + MORE_RETURNS).is_err() || self.values.try_reserve_exact(size / 2).is_err() {
+            // The values may be somewhere else now, but the program ends.
+            return false;
+        }
+        returns.resize(size + MORE_RETURNS, 0);
+        let end = returns.len();
+        returns[end - used..].copy_from_slice(&self.returns[self.returns.len() - used..]);
+        self.returns = returns;
+        self.values.resize(size, 0);
+        self.set(shared::RETURNS, &raw const self.returns[end - used] as u64);
+        self.set(shared::FRAME, self.values.as_ptr() as u64 + frame as u64);
+        self.set(shared::LIMIT, self.values.as_ptr_range().end as u64);
+        true
+    }
+
+    fn operate(&mut self, operation: Operation) -> Result<(), &'static str> {
+        const OUTSIDE: &str = "out of bounds memory access";
+        let at = self.operands();
+        let given = |i: usize| self.values.get(at + i).copied().unwrap_or(0);
+        let (a, b, c) = (given(0), given(1), given(2));
+        let part = |at: u64, size: u64| (at as u32 as usize, at as u32 as usize + size as u32 as usize);
+        match operation {
+            Operation::Grow => {
+                let old = self.memory.len();
+                let size = old + a as u32 as usize * PAGE;
+                let fits = size <= self.module.most_memory && self.memory.try_reserve(size - old).is_ok();
+                if fits {
+                    self.memory.resize(size, 0);
+                }
+                self.values[at] = if fits { (old / PAGE) as u64 } else { u32::MAX as u64 };
+            }
+            Operation::Copy => {
+                let ((to, to_end), (from, end)) = (part(a, c), part(b, c));
+                if end > self.memory.len() || to_end > self.memory.len() {
+                    return Err(OUTSIDE);
+                }
+                self.memory.copy_within(from..end, to);
+            }
+            Operation::Fill => {
+                let (from, end) = part(a, c);
+                self.memory.get_mut(from..end).ok_or(OUTSIDE)?.fill(b as u8);
+            }
+            _ => self.values[at] = operation.calculate(a, b)?,
+        }
+        Ok(())
+    }
+}

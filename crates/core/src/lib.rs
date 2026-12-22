@@ -18,6 +18,8 @@ pub mod host;
 pub mod interpreter;
 pub mod keys;
 pub mod memory;
+#[cfg(feature = "native")]
+pub mod native;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod ne2k;
 pub mod net;

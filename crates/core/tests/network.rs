@@ -1,5 +1,8 @@
 //! Runs MuruOS on several computers at once, which are connected to each other, or one that connects to itself.
 
+mod common;
+
+use muru_core::engine::Engine;
 use muru_core::files::Files;
 use muru_core::host::Host;
 use muru_core::net::{Card, Net, Settings};
@@ -71,6 +74,9 @@ struct TestHost {
 }
 
 impl Host for TestHost {
+    fn engine(&mut self) -> Box<dyn Engine> {
+        common::engine()
+    }
     fn console_write(&mut self, data: &[u8]) {
         self.out.lock().unwrap().extend_from_slice(data);
     }

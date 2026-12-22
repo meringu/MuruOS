@@ -8,10 +8,13 @@ description = "Architecture-independent parts of MuruOS: files, WASI, programs, 
 default = ["interpreter"]
 # The engine for programs that works on every processor. A kernel with another one can leave it out.
 interpreter = ["dep:wasmi"]
+# The engine that compiles programs to machine code, for x86_64
+native = ["dep:muru-native", "interpreter"]
 
 [dependencies]
 muru-crypto = { path = "../crypto" }
 muru-fs = { path = "../fs" }
+muru-native = { path = "../native", optional = true }
 # Without "portable-dispatch" the interpreter relies on the compiler to turn its jumps from instruction to instruction into
 # tail calls. That isn't certain, and a long loop then runs out of stack.
 wasmi = { version = "2", default-features = false, optional = true, features = ["portable-dispatch", "validate"] }
@@ -24,4 +27,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
 pc-keyboard = "0.8"
 
 [dev-dependencies]
+muru-native = { path = "../native" }
+wat = "1"
+muru-core = { path = ".", features = ["native"] }
 userland = { path = "../userland" }

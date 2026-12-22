@@ -18,9 +18,11 @@ use linked_list_allocator::LockedHeap;
 use muru_core::ahci;
 use muru_core::ata;
 use muru_core::console::Console;
+use muru_core::engine::Engine;
 use muru_core::fbcon::{Framebuffer, PixelFormat};
 use muru_core::files::Disk;
 use muru_core::host::Host;
+use muru_core::native::{self, Native};
 use muru_core::ne2k;
 use muru_core::net::Card;
 use muru_core::nvme;
@@ -72,6 +74,9 @@ struct X86Host {
 }
 
 impl Host for X86Host {
+    fn engine(&mut self) -> Box<dyn Engine> {
+        Box::new(Native::new(native::in_place))
+    }
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
     }
@@ -122,6 +127,7 @@ impl Host for X86Host {
 fn kmain(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
     cpu::init();
+    cpu::start_floats();
     if let Some(fb) = boot_info.framebuffer.as_mut() {
         // The console keeps the buffer for the rest of the kernel's life.
         use bootloader_api::info::PixelFormat as P;
@@ -146,7 +152,10 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
         .expect("no usable memory");
     let size = ((region.end - region.start) as usize).min(2 << 30);
     let start = (offset + region.start) as usize;
-    unsafe { ALLOCATOR.lock().init(start as *mut u8, size) };
+    unsafe {
+        cpu::allow_code(offset, start as u64, size as u64);
+        ALLOCATOR.lock().init(start as *mut u8, size);
+    }
     muru_core::memory::set(start, size, region.start as usize);
 
     println!("MuruOS 0.3 on x86_64: {} MiB heap", size >> 20);

@@ -1,0 +1,12 @@
+[package]
+name = "muru-native"
+edition.workspace = true
+version.workspace = true
+description = "Compiles WebAssembly to machine code for x86_64."
+
+[dependencies]
+wasmparser = { version = "0.264", default-features = false, features = ["validate"] }
+libm = "0.2"
+
+[dev-dependencies]
+wast = "264"

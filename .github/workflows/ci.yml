@@ -21,7 +21,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: File system, encryption, kernel core, shell and programs
-        run: cargo test -p muru-fs -p muru-crypto -p muru-core
+        run: cargo test -p muru-fs -p muru-crypto -p muru-native -p muru-core
       - name: Boot x86_64 BIOS
         run: cargo xtask test-boot --bios
       - name: Boot x86_64 UEFI
