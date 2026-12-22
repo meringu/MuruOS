@@ -31,6 +31,8 @@ struct Node {
     parent: NodeId,
     /// Programs that have it open hold this too.
     open: Rc<()>,
+    /// `Vfs::changes` after the last change to it, or to something in it
+    changed: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -39,8 +41,7 @@ pub struct Vfs {
     free: Vec<NodeId>,
     /// Removed, but maybe still open somewhere.
     removed: Vec<NodeId>,
-    /// A folder to watch, and how often something in it has changed
-    watched: Option<NodeId>,
+    /// How many there have been
     changes: u64,
 }
 
@@ -59,31 +60,28 @@ pub enum NodeType {
 impl Vfs {
     pub fn new() -> Self {
         Vfs {
-            nodes: alloc::vec![Node { kind: Kind::Dir(BTreeMap::new()), parent: ROOT, open: Rc::new(()) }],
+            nodes: alloc::vec![Node { kind: Kind::Dir(BTreeMap::new()), parent: ROOT, open: Rc::new(()), changed: 0 }],
             free: Vec::new(),
             removed: Vec::new(),
-            watched: None,
             changes: 0,
         }
-    }
-
-    /// Counts the changes in a folder from now on.
-    pub fn watch(&mut self, folder: Option<NodeId>) {
-        self.watched = folder;
     }
 
     pub fn changes(&self) -> u64 {
         self.changes
     }
 
+    /// What `changes` was after the last change to a file, or to something in a folder
+    pub fn changed_at(&self, id: NodeId) -> u64 {
+        self.nodes[id].changed
+    }
+
     fn changed(&mut self, mut id: NodeId) {
-        let Some(watched) = self.watched else { return };
+        self.changes += 1;
+        self.nodes[id].changed = self.changes;
         while id != ROOT {
-            if id == watched {
-                self.changes += 1;
-                return;
-            }
             id = self.nodes[id].parent;
+            self.nodes[id].changed = self.changes;
         }
     }
 
@@ -109,7 +107,7 @@ impl Vfs {
             }
             open
         });
-        let node = Node { kind, parent, open: Rc::new(()) };
+        let node = Node { kind, parent, open: Rc::new(()), changed: self.changes };
         if let Some(id) = self.free.pop() {
             self.nodes[id] = node;
             id

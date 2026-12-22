@@ -146,7 +146,7 @@ fn home_is_kept_on_the_disk() {
     assert_eq!(run("ls; echo one > a; mkdir -p b/c; mv a b/c/d; rm hello; echo no > /tmp/x"), "hello\n");
     assert_eq!(run("ls; cat b/c/d; ls /tmp; echo two >> b/c/d"), "b/\none\n");
     assert_eq!(run("cat b/c/d; rm -r /home; mkdir /home; echo three > /home/e"), "one\ntwo\n");
-    let full = "/home needs 576 KB, and the disk has room for 49 KB. The last changes aren't saved.\n";
+    let full = "/home doesn't fit on the disk, which has 100 KB. The last changes aren't saved.\n";
     assert_eq!(run("cat e; ls; seq 100000 > e"), format!("three\ne\n{full}"));
     assert_eq!(run("cat e"), "three\n");
 }

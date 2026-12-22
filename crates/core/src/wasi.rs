@@ -102,7 +102,7 @@ impl System {
     }
 
     pub fn save_home(&mut self, at_once: bool) {
-        self.home.save(&mut self.fs, &mut *self.host, at_once);
+        self.home.save(&self.fs, &mut *self.host, at_once);
     }
 
     /// What a program has while another one runs.

@@ -51,14 +51,17 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, a di
 ## The disk
 
 All files are in memory. If there is a disk for MuruOS, the kernel fills `/home` from it when it starts. After a change in
-`/home`, it writes the whole folder as soon as all programs wait, every two seconds while one runs without a pause, and
-before it powers off. Everything outside `/home` is as in the image again after a restart.
+`/home`, it writes what changed as soon as all programs wait, every two seconds while one runs without a pause, and before it
+powers off. Everything outside `/home` is as in the image again after a restart.
 
-- **Which disk.** The first sector has to start with `MURUOS DISK` and a byte 1; `cargo xtask disk FILE` makes such an
+- **Which disk.** The first sector has to start with `MURUOS DISK` and a byte 2; `cargo xtask disk FILE` makes such an
   image. The kernel doesn't write to any other disk.
-- **Format.** The rest of the disk is two halves, which are written in turns. Each has a number that goes up, a length, a
-  checksum, and then all files. At the start, the half with the higher number and a right checksum is read, so if the
-  power fails during a write, the copy before it is used. `/home` can take half of the disk.
+- **Format.** A tree of blocks of 1 KB. A folder lists its files with their first blocks, and whatever points to a block has
+  its checksum. Blocks in use aren't overwritten: a change of one byte in a small file writes a new block for the file, new
+  lists for the folders above it, and then one sector that says where `/home` is now. There are two of those sectors,
+  written in turns. If the power fails during a write, the state before it is still complete.
+- **At the start**, all files are read into memory and compared with their checksums. If a block is wrong, the state
+  before the last write is used if it is complete. Otherwise the kernel says that it can't read the disk, and doesn't write to it.
 - **Drivers.** `ata` in `crates/core` for the IDE ports of PCs, which QEMU and v86 have, and `virtio` in the aarch64 kernel
   for QEMU `virt`.
 - **The website** gives v86 a disk of 8 MB and stores it in the browser's IndexedDB after each write. A second tab gets an
