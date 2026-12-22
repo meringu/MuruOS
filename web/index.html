@@ -62,8 +62,8 @@
   <h1>MuruOS</h1>
   <p>A small operating system. Its shell and programs are written in
     <a href="https://murulang.henare.dev">Murulang</a> and compiled to WebAssembly.</p>
-  <p>It runs in your browser, on an emulated PC. Files in <code>/home</code> are stored in this browser, on this device, and are
-    there again when you come back. Your commands and files aren't sent to a server.
+  <p>It runs in your browser, on an emulated PC. Its files are stored in this browser, on this device, and are there
+    again when you come back. Your commands and files aren't sent to a server.
     <code>fetch</code> loads a file from the web server that you name.</p>
   <div id="computer">
     <div id="screen"><div></div><canvas></canvas>
@@ -99,12 +99,19 @@
     <li><button type="button" disabled>less /usr/src/mush.muru</button></li>
     <li><button type="button" disabled>fetch murulang.henare.dev/examples.json | wc</button></li>
     <li><button type="button" disabled>find / -name '*.txt'</button></li>
+    <li><button type="button" disabled>fs snapshot /home@monday; ls /home/.snapshots</button></li>
+    <li><button type="button" disabled>fs</button></li>
   </ul>
   <h2>Write a program</h2>
   <p>The Murulang compiler and a text editor are part of MuruOS. <code>edit hello.muru</code> opens an example that is already
     there. Change it, and press Ctrl-R to compile and start it, which takes about 3 seconds in the emulator. If there is a
     mistake, the cursor goes to it. Ctrl-Z undoes a change, and Ctrl-X leaves the editor. The sources of the shell and the other programs are in
     <code>/usr/src</code>, and <code>muru build</code> compiles them too.</p>
+  <h2>Get an old version of a file back</h2>
+  <p><code>fs snapshot /home@monday</code> keeps all files in <code>/home</code> as they are now, and takes up only the space
+    of what you change later. Read them in <code>/home/.snapshots/monday</code>, or undo every change since then with
+    <code>fs back /home@monday</code>. Each block on the disk has a checksum, which is checked when it is read.
+    <code>fs scrub</code> checks all of them.</p>
   <h2>Files from the web</h2>
   <p><code>fetch -o FILE ADDRESS</code> saves a file, and without <code>-o</code> it is printed. The emulator turns the request
     into one of your browser, which only loads from servers that allow other websites to read them (CORS), as GitHub Pages
@@ -125,52 +132,135 @@
     status.textContent = text;
   }
 
-  // The hard disk of the PC, which holds /home. MuruOS writes only to a disk that starts with the mark.
-  const MARK = "MURUOS DISK\x02", SIZE = 8 * 1024 * 1024;
+  // The hard disk of the PC. MuruOS writes only to a disk that starts with the mark.
+  const MARK = "MURUOS DISK\x03", SIZE = 1024 * 1024 * 1024, PART = 64 * 1024;
   const settled = (request) => new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
 
-  function clear(disk) {
-    const bytes = new Uint8Array(disk);
-    bytes.fill(0);
-    bytes.set(new TextEncoder().encode(MARK));
+  // It is stored in parts, and those that were never written aren't stored. The emulator calls `load`, `set` and the ways to `get`.
+  class Disk {
+    byteLength = SIZE;
+    parts = new Map();
+    changed = new Set();
+    // `db` is null if this tab can't store anything.
+    constructor(db) {
+      this.db = db;
+    }
+    static async open() {
+      // Two tabs with the same disk would overwrite each other's files, so the first one has it until it is closed.
+      const mine = await new Promise((resolve, reject) => {
+        navigator.locks.request("muruos-disk", { ifAvailable: true }, (lock) => {
+          resolve(lock !== null);
+          return lock && new Promise(() => {});
+        }).catch(reject);
+      });
+      if (!mine) return new Disk(null);
+      const opening = indexedDB.open("muruos", 2);
+      opening.onupgradeneeded = () => opening.result.createObjectStore("parts");
+      return new Disk(await settled(opening));
+    }
+    load() {
+      this.onload({});
+    }
+    async part(n) {
+      let bytes = this.parts.get(n);
+      if (!bytes) {
+        bytes = this.db && await settled(this.db.transaction("parts").objectStore("parts").get(n));
+        // It may have been written in the meantime.
+        bytes = this.parts.get(n) ?? bytes ?? new Uint8Array(PART);
+      }
+      this.keep(n, bytes);
+      return bytes;
+    }
+    // The parts that were used last stay in memory, 128 MB of them.
+    keep(n, bytes) {
+      this.parts.delete(n);
+      this.parts.set(n, bytes);
+      if (!this.db || this.parts.size <= 2048) return;
+      for (const old of this.parts.keys()) {
+        if (this.changed.has(old)) continue;
+        this.parts.delete(old);
+        break;
+      }
+    }
+    // Calls `use` for each part, with where it is in the data and in the part.
+    async each(at, length, use) {
+      for (let done = 0; done < length;) {
+        const n = Math.floor((at + done) / PART), from = (at + done) % PART;
+        const count = Math.min(PART - from, length - done);
+        use(n, this.parts.get(n) ?? await this.part(n), from, done, count);
+        done += count;
+      }
+    }
+    get(at, length, done) {
+      const data = new Uint8Array(length);
+      this.each(at, length, (n, bytes, from, to, count) => {
+        this.keep(n, bytes);
+        data.set(bytes.subarray(from, from + count), to);
+      }).then(() => done(data), failed);
+    }
+    get_and_cache(at, length, done) {
+      this.get(at, length, done);
+    }
+    // The emulator looks for a partition table, and there is none.
+    get_from_cache() {}
+    set(at, data, done) {
+      const copy = data.slice();
+      this.each(at, copy.length, (n, bytes, from, to, count) => {
+        this.keep(n, bytes);
+        bytes.set(copy.subarray(to, to + count), from);
+        this.changed.add(n);
+      }).then(done, failed);
+      // MuruOS writes several times for one change.
+      this.waiting ??= setTimeout(() => this.store(), 200);
+    }
+    // All parts that changed are stored at once or, if the page is closed before that, none.
+    async store() {
+      clearTimeout(this.waiting);
+      this.waiting = undefined;
+      const all = [...this.changed];
+      this.changed.clear();
+      if (!this.db || !all.length) return;
+      try {
+        const change = this.db.transaction("parts", "readwrite");
+        for (const n of all) change.objectStore("parts").put(this.parts.get(n), n);
+        await new Promise((resolve, reject) => {
+          change.oncomplete = resolve;
+          change.onabort = () => reject(change.error);
+        });
+      } catch (error) {
+        all.forEach((n) => this.changed.add(n));
+        say("Your files couldn't be stored: " + error.message);
+      }
+    }
+    async erase() {
+      this.parts.clear();
+      this.changed.clear();
+      if (this.db) await settled(this.db.transaction("parts", "readwrite").objectStore("parts").clear());
+      this.set(0, new TextEncoder().encode(MARK), () => {});
+      await this.store();
+    }
   }
 
-  // Gives the disk, and a function that stores it. That is null if this tab can't.
-  async function openDisk() {
-    const fresh = new ArrayBuffer(SIZE);
-    clear(fresh);
-    // Two tabs with the same disk would overwrite each other's files, so the first one has it until it is closed.
-    const mine = await new Promise((resolve, reject) => {
-      navigator.locks.request("muruos-disk", { ifAvailable: true }, (lock) => {
-        resolve(lock !== null);
-        return lock && new Promise(() => {});
-      }).catch(reject);
-    });
-    if (!mine) return { disk: fresh, store: null, why: "MuruOS is open in another tab, so files made in this one are gone when you close it." };
-    const opening = indexedDB.open("muruos", 1);
-    opening.onupgradeneeded = () => opening.result.createObjectStore("disks");
-    const db = await settled(opening);
-    const disks = (mode) => db.transaction("disks", mode).objectStore("disks");
-    const old = await settled(disks("readonly").get("home 2"));
-    const disk = old?.byteLength === SIZE ? old : fresh;
-    return { disk, store: () => settled(disks("readwrite").put(disk, "home 2")) };
-  }
+  const failed = (error) => say("The files that this browser stores can't be read: " + error.message);
 
   async function start() {
-    const { disk, store, why } = await openDisk().catch(() => {
-      const disk = new ArrayBuffer(SIZE);
-      clear(disk);
-      return { disk, store: null, why: "This browser doesn't let the page store files, so they are gone when you close it." };
+    let why;
+    const disk = await Disk.open().catch(() => {
+      why = "This browser doesn't let the page store files, so they are gone when you close it.";
+      return new Disk(null);
     });
+    if (!disk.db) why ??= "MuruOS is open in another tab, so files made in this one are gone when you close it.";
+    // A new disk gets the mark.
+    if (!(await disk.part(0)).some((byte) => byte)) await disk.erase();
     const pc = new V86({
       wasm_path: "v86.wasm",
       bios: { url: "seabios.bin" },
       vga_bios: { url: "vgabios.bin" },
       multiboot: { url: "muruos-i686.elf" },
-      hda: { buffer: disk },
+      hda: disk,
       // A network card whose web requests become `fetch` in this page
       net_device: { type: "ne2k", relay_url: "fetch" },
       memory_size: 256 * 1024 * 1024,
@@ -190,22 +280,15 @@
     });
     pc.add_listener("download-error", () => say("A file couldn't be loaded. Reload the page to try again."));
 
-    let waiting;
-    const write = () => {
-      clearTimeout(waiting);
-      waiting = undefined;
-      return store?.().catch((error) => say("Your files couldn't be stored: " + error.message));
-    };
-    // MuruOS writes several times for one change.
-    pc.add_listener("ide-write-end", () => waiting ??= setTimeout(write, 200));
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden && waiting) write();
+      if (document.hidden) disk.store();
     });
     erase.addEventListener("click", async () => {
-      if (!confirm("Delete everything in /home and restart MuruOS? The files that come with MuruOS will be back afterwards.")) return;
-      clear(disk);
-      await write();
+      if (!confirm("Delete all files and snapshots and restart MuruOS? The files that come with MuruOS will be back afterwards.")) return;
+      pc.stop();
+      await disk.erase();
       pc.restart();
+      pc.run();
       keys.focus();
     });
 

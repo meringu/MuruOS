@@ -27,8 +27,11 @@ two
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 
-Files in `/home` are kept on an IDE disk or, on ARM, a virtio disk. All others are in memory only and are as before after
-a restart. The network needs an NE2000 card or, on ARM, a virtio one: those that emulators have. There is no driver yet for
+- **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk, and
+  sends what changed to another computer. If the power fails, files are as they were at the last `sync`, which happens
+  whenever all programs wait. [How it works](docs/files.md)
+
+Disks can be IDE or, on ARM, virtio. The network needs an NE2000 card or, on ARM, a virtio one: those that emulators have. There is no driver yet for
 SATA, NVMe, USB or SD cards, USB keyboards or other network cards, and no encryption, so no `https://`. It hasn't been tried
 on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
 
@@ -41,14 +44,14 @@ rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat
 ```
 
 ```sh
-cargo test -p muru-core                  # the kernel's core, the shell and the programs, on this computer
+cargo test -p muru-fs -p muru-core       # the file system, the kernel's core and the programs, on this computer
 cargo xtask run                          # a PC in a QEMU window
 cargo xtask test-boot                    # start a UEFI PC in QEMU and type commands; --bios for BIOS
 cargo xtask test-boot-i686               # the same for the 32-bit kernel
 cargo xtask test-boot-aarch64            # the same for ARM; --platform rpi3 for a Raspberry Pi 3
 cargo xtask image                        # disk images for a USB stick
 cargo xtask pi-image --platform rpi3     # files for the SD card of a Raspberry Pi
-cargo xtask disk home.img                # an empty disk for /home
+cargo xtask disk home.img                # an empty disk for MuruOS
 cargo xtask web                          # the website, in target/web
 ```
 
@@ -57,6 +60,7 @@ Without QEMU on this computer, it runs in a container.
 ## More
 
 - [Writing a program](docs/programs.md)
+- [The file system](docs/files.md)
 - [Design, and what is missing](docs/design.md)
 - [Starting it on real hardware](docs/hardware.md)
 

@@ -9,7 +9,8 @@ another one or of the kernel.
 
 | Folder | |
 |---|---|
-| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), `/home` on a disk (`disk`), IDE disks (`ata`), the network (`net`) and a card for it (`ne2k`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), IDE disks (`ata`), the network (`net`) and a card for it (`ne2k`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/fs` | `muru-fs`, the file system; [files.md](files.md) |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
 | `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
@@ -20,7 +21,7 @@ another one or of the kernel.
 | `web` | the page of muruos.henare.dev |
 | `xtask` | `cargo xtask ...`: builds, images, QEMU, boot tests, the website |
 
-A kernel crate implements the trait `Host` (console, clock, random numbers, a disk, a network card, idling, power off), unpacks the files and calls
+A kernel crate implements the trait `Host` (console, clock, random numbers, disks, a network card, idling, power off), and calls
 `Kernel::run_shell`. A new board is one more such crate.
 
 ## How programs run
@@ -50,22 +51,15 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, a di
 
 ## The disk
 
-All files are in memory. If there is a disk for MuruOS, the kernel fills `/home` from it when it starts. After a change in
-`/home`, it writes what changed as soon as all programs wait, every two seconds while one runs without a pause, and before it
-powers off. Everything outside `/home` is as in the image again after a restart.
+[The file system](files.md) has checksums, snapshots, mirrors and copies to other computers. All files are in it, and `/bin`
+too. The image that the kernel starts with is unpacked onto the disk once for each version of MuruOS.
 
-- **Which disk.** The first sector has to start with `MURUOS DISK` and a byte 2; `cargo xtask disk FILE` makes such an
-  image. The kernel doesn't write to any other disk.
-- **Format.** A tree of blocks of 1 KB. A folder lists its files with their first blocks, and whatever points to a block has
-  its checksum. Blocks in use aren't overwritten: a change of one byte in a small file writes a new block for the file, new
-  lists for the folders above it, and then one sector that says where `/home` is now. There are two of those sectors,
-  written in turns. If the power fails during a write, the state before it is still complete.
-- **At the start**, all files are read into memory and compared with their checksums. If a block is wrong, the state
-  before the last write is used if it is complete. Otherwise the kernel says that it can't read the disk, and doesn't write to it.
+- **Devices.** `/dev` has `null`, `zero`, `random`, `urandom` and `tty`.
+- **Memory.** A cache of 1/16 of the memory, at most 64 MB, has the blocks that were used last.
 - **Drivers.** `ata` in `crates/core` for the IDE ports of PCs, which QEMU and v86 have, and `virtio` in the aarch64 kernel
   for QEMU `virt`.
-- **The website** gives v86 a disk of 8 MB and stores it in the browser's IndexedDB after each write. A second tab gets an
-  empty disk that isn't stored.
+- **The website** gives v86 a disk of 1 GB and stores the parts of it that were written in the browser's IndexedDB. A second
+  tab gets an empty disk that isn't stored.
 
 ## The network
 

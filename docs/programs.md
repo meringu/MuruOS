@@ -18,8 +18,8 @@ main!(args) =
 `cargo test -p muru-core` compiles every program and runs it. The compiler is a library that Cargo fetches at the commit in
 `Cargo.toml`. Its warnings fail the build too.
 
-The sources are also on MuruOS, in `/usr/src`. There, `muru build /usr/src/ls.muru -o /bin/ls` replaces `ls` until the
-next start.
+The sources are also on MuruOS, in `/usr/src`. There, `muru build /usr/src/ls.muru -o /bin/ls` replaces `ls`. It
+stays that way, also when a newer MuruOS is started with the same disk.
 
 | Command on MuruOS | |
 |---|---|
@@ -78,6 +78,7 @@ done
 | `lib/tool.muru` | options, error messages, reading files or standard input piece by piece or line by line |
 | `lib/tree.muru` | paths, and going through folders |
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
+| `lib/copy.muru`, `lib/dates.muru` | copying files with their times, and writing dates |
 | `lib/system.muru` | starting programs, pipes, connections to other computers, single keys, power off |
 | `lib/keys.muru` | what a pressed key is |
 | `lib/colour.muru` | the colours of a Murulang program in the editor |
@@ -87,7 +88,9 @@ done
 
 - **Files, arguments, clocks and random numbers** come through WASI preview 1, which the standard library of Murulang uses.
   A call that MuruOS lacks gives the error `ENOSYS`.
-- **What stays:** files in `/home`, if there is a disk; `docs/design.md`.
+- **What stays:** all files but those in `/tmp`, if there is a disk; [files.md](files.md). After `sync!` in `std/io`, what
+  was written is still there if the power fails.
+- **Links, times and places in files** work as WASI has them. `std/file` and `std/io` have functions for them.
 - **The current folder** is `$PWD`. WASI has none, so a program adds it to relative paths itself, and Murulang's
   `std/file` does. The folder with the number 3 is `/`.
 - **Connections** come from `connect!(name, port)` in `lib/system.muru`, and are read and written like files. There is no
@@ -123,4 +126,5 @@ is the main program to use them.
 | `wait(program) -> i32` | waits for the end of a program, and gives its status |
 | `pipe() -> i32` | makes a pipe, and gives the end to read from; the next number is the end to write to |
 | `raw(on)` | keys come one at a time as they are pressed, without being shown |
+| `ask_storage(arguments) -> i32` | a command for the file system, as `/bin/fs` has them, with a zero byte after every argument. Gives a descriptor to read the answer from or, for `receive`, to write the stream to, which `fd_sync` ends |
 | `poweroff()` | turns the computer off |

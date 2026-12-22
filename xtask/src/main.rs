@@ -144,9 +144,11 @@ fn ovmf() -> Option<PathBuf> {
     .find(|p| p.exists())
 }
 
+/// Its name, and where the files are that were copied into it
+type Container = (String, Vec<(PathBuf, String)>);
+
 thread_local! {
-    /// Its name, and where the files are that were copied into it
-    static CONTAINER: std::cell::RefCell<Option<(String, Vec<(PathBuf, String)>)>> = const { std::cell::RefCell::new(None) };
+    static CONTAINER: std::cell::RefCell<Option<Container>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A disk for the files of MuruOS. It writes only to one that starts like this.
