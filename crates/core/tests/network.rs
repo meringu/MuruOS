@@ -184,7 +184,9 @@ fn two(loses: usize, server: &str, client: &str) -> (String, String, Files) {
         while !running.is_finished() && !String::from_utf8_lossy(&out.lock().unwrap()).contains("ready\n") {
             thread::sleep(Duration::from_millis(1));
         }
-        let (text, files) = computer(Some(two), Output::default(), Arc::default(), client);
+        // If its last frame is lost, it has to be there to send it again. The server would wait for minutes.
+        let client = if loses > 0 { format!("{client}; sleep 3") } else { client.into() };
+        let (text, files) = computer(Some(two), Output::default(), Arc::default(), &client);
         end.store(true, Relaxed);
         (running.join().unwrap(), text, files)
     })
