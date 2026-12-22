@@ -110,7 +110,7 @@ fn a_command_with_each_kind_of_key() {
 /// 5 MB in each direction, with new keys after every megabyte, and each way to agree on them
 #[test]
 fn much_data_and_new_keys() {
-    let input: Vec<u8> = (0..5_000_000u32).map(|i| ((i * i) >> 7) as u8).collect();
+    let input: Vec<u8> = (0..5_000_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
     for method in ["mlkem768x25519-sha256", "curve25519-sha256"] {
         let method = format!("KexAlgorithms={method}");
         let options = ["-o", "RekeyLimit=1M", "-o", &method, "muru@127.0.0.1", "cat"];
