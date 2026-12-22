@@ -4,12 +4,17 @@ edition.workspace = true
 version.workspace = true
 description = "Architecture-independent parts of MuruOS: files, WASI, programs, the network and the console."
 
+[features]
+default = ["interpreter"]
+# The engine for programs that works on every processor. A kernel with another one can leave it out.
+interpreter = ["dep:wasmi"]
+
 [dependencies]
 muru-crypto = { path = "../crypto" }
 muru-fs = { path = "../fs" }
 # Without "portable-dispatch" the interpreter relies on the compiler to turn its jumps from instruction to instruction into
 # tail calls. That isn't certain, and a long loop then runs out of stack.
-wasmi = { version = "2", default-features = false, features = ["portable-dispatch", "validate"] }
+wasmi = { version = "2", default-features = false, optional = true, features = ["portable-dispatch", "validate"] }
 noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
 smoltcp = { version = "0.14", default-features = false, features = [
     "alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6-slaac", "socket-tcp", "socket-udp", "socket-icmp",

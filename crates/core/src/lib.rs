@@ -10,9 +10,12 @@ pub mod ata;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod blocks;
 pub mod console;
+pub mod engine;
 pub mod fbcon;
 pub mod files;
 pub mod host;
+#[cfg(feature = "interpreter")]
+pub mod interpreter;
 pub mod keys;
 pub mod memory;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

@@ -1,5 +1,6 @@
 //! What the architecture-specific kernel provides to the portable core.
 
+use crate::engine::Engine;
 use crate::files::Disk;
 use crate::net::Card;
 use alloc::boxed::Box;
@@ -45,6 +46,13 @@ pub trait Host {
     fn card(&mut self) -> Option<Box<dyn Card>> {
         None
     }
+    /// What runs the instructions of programs. Asked for once.
+    #[cfg(feature = "interpreter")]
+    fn engine(&mut self) -> Box<dyn Engine> {
+        Box::new(crate::interpreter::Interpreter)
+    }
+    #[cfg(not(feature = "interpreter"))]
+    fn engine(&mut self) -> Box<dyn Engine>;
     /// Power off or halt. Never returns.
     fn shutdown(&mut self) -> !;
 }
@@ -53,6 +61,10 @@ pub trait Host {
 pub struct NoHost;
 
 impl Host for NoHost {
+    #[cfg(not(feature = "interpreter"))]
+    fn engine(&mut self) -> Box<dyn Engine> {
+        unreachable!("the kernel asks the hardware for it")
+    }
     fn console_write(&mut self, _: &[u8]) {}
     fn console_poll(&mut self) -> Option<u8> {
         None

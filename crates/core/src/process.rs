@@ -1,14 +1,15 @@
 //! The programs that run, and who goes next.
 //!
-//! Every program has its own interpreter. One runs until it asks for something that isn't there yet (input, room in a
+//! A program runs until it asks for something that isn't there yet (input, room in a
 //! pipe, the end of another program), or until it has had its share of time. Then it is the next one's turn.
 
+use crate::engine::{Engine, Instance, Ran};
 use crate::files::{Files, Machine, SEED};
 use crate::host::Host;
 use crate::remote::{Action, Shared};
 use crate::tty::Press;
 use crate::users::ROOT;
-use crate::wasi::{self, Fd, NoProgram, Proc, Request, System, Until};
+use crate::wasi::{self, Calls, Fd, NoProgram, Proc, Request, System, Until};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
@@ -16,10 +17,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem;
 use muru_crypto::random;
-use wasmi::{
-    CompilationMode, Config, Engine, Error, Memory, Store, TypedFunc, TypedResumableCall, TypedResumableCallHostTrap,
-    TypedResumableCallOutOfFuel, Val,
-};
 
 pub type Id = i32;
 
@@ -54,9 +51,9 @@ const NOT_YOURS: i32 = 63;
 const START: &str = "/etc/start";
 
 enum State {
-    New(TypedFunc<(), ()>),
-    Waiting(TypedResumableCallHostTrap<()>, Request),
-    Paused(TypedResumableCallOutOfFuel<()>),
+    Ready,
+    /// For the result of what it asked for
+    Waiting(Request),
     /// Ended, and nobody has asked for the status yet.
     Ended(i32),
 }
@@ -75,17 +72,25 @@ struct Program {
     /// How long it has run, in nanoseconds
     time: u64,
     /// None once it has ended, which closes its files and frees its memory.
-    run: Option<(Store<Proc>, Memory)>,
+    run: Option<Running>,
+}
+
+/// The program itself, and what it can use
+struct Running {
+    code: Box<dyn Instance>,
+    proc: Proc,
 }
 
 impl Program {
     fn is_behind(&self) -> bool {
-        self.run.as_ref().is_some_and(|r| r.0.data().behind)
+        self.run.as_ref().is_some_and(|r| r.proc.behind)
     }
 }
 
 pub struct Kernel {
     sys: System,
+    engine: Box<dyn Engine>,
+    calls: Calls,
     programs: Vec<Program>,
     next_id: Id,
     /// The result of a request about other programs, until the one that asked goes on
@@ -109,7 +114,8 @@ impl Kernel {
         let _ = fs.write_secret(SEED, &random::bytes::<64>());
         let mut sys = System::new(fs, host);
         sys.open_net();
-        Kernel { sys, programs: Vec::new(), next_id: 1, answer: None }
+        let engine = sys.host.engine();
+        Kernel { sys, engine, calls: Calls::new(), programs: Vec::new(), next_id: 1, answer: None }
     }
 
     /// The files, once nothing runs any more
@@ -269,10 +275,7 @@ impl Kernel {
     fn interrupt(&mut self, terminal: u32) -> bool {
         let here: Vec<usize> = (0..self.programs.len()).filter(|&i| self.programs[i].terminal == terminal).collect();
         let busy = |p: &Program| {
-            p.run.is_some()
-                && !p.is_behind()
-                && !p.stopped
-                && !matches!(p.state, State::Waiting(_, Request::Wait { .. }))
+            p.run.is_some() && !p.is_behind() && !p.stopped && !matches!(p.state, State::Waiting(Request::Wait { .. }))
         };
         let first = here.iter().find(|&&i| !self.programs[i].is_behind());
         if first.is_some_and(|&i| busy(&self.programs[i])) {
@@ -282,7 +285,7 @@ impl Kernel {
         for &i in &here {
             let p = &self.programs[i];
             // In a loop of short programs, it has often just ended when the shell gets to wait for it.
-            let awaited = |w: &Program| matches!(w.state, State::Waiting(_, Request::Wait { id, .. }) if id == p.id);
+            let awaited = |w: &Program| matches!(w.state, State::Waiting(Request::Wait { id, .. }) if id == p.id);
             if matches!(p.state, State::Ended(_)) && self.programs.iter().any(awaited) {
                 self.programs[i].state = State::Ended(128 + signal::INTERRUPT);
                 done = true;
@@ -295,7 +298,7 @@ impl Kernel {
         if !done {
             let behind = |id| self.programs.iter().any(|p| p.id == id && p.is_behind());
             let waits = |p: &Program| {
-                !p.is_behind() && matches!(p.state, State::Waiting(_, Request::Wait { id, .. }) if behind(id))
+                !p.is_behind() && matches!(p.state, State::Waiting(Request::Wait { id, .. }) if behind(id))
             };
             if let Some(&i) = here.iter().find(|&&i| waits(&self.programs[i])) {
                 self.programs[i].woken = true;
@@ -308,7 +311,7 @@ impl Kernel {
     /// Ctrl-Z stops what the shell waits for. If that is another shell, it stops what that one waits for.
     fn suspend(&mut self, terminal: u32) {
         let shell = self.programs.iter().rposition(|p| {
-            let waits = matches!(p.state, State::Waiting(_, Request::Wait { until: Until::Stopped, .. }));
+            let waits = matches!(p.state, State::Waiting(Request::Wait { until: Until::Stopped, .. }));
             p.terminal == terminal && !p.is_behind() && waits
         });
         let Some(shell) = shell.map(|i| self.programs[i].id) else { return };
@@ -334,8 +337,8 @@ impl Kernel {
     /// Gives a program a signal. One that hasn't asked for signals is ended by most of them.
     fn send(&mut self, i: usize, number: i32) {
         let p = &mut self.programs[i];
-        let Some((store, _)) = &p.run else { return };
-        match (number, &store.data().signals) {
+        let Some(run) = &p.run else { return };
+        match (number, &run.proc.signals) {
             (signal::CONTINUE, _) => p.stopped = false,
             (signal::STOP | signal::TERMINAL_STOP, _) => p.stopped = true,
             (signal::KILL, _) => self.end(i, 128 + number),
@@ -348,7 +351,7 @@ impl Kernel {
     /// A program can control those of the same user, and those it started. Root can control all.
     fn may_control(&self, own: Id, id: Id) -> bool {
         let find = |id| self.programs.iter().find(|p| p.id == id);
-        let user = |p: &Program| p.run.as_ref().map(|r| r.0.data().user);
+        let user = |p: &Program| p.run.as_ref().map(|r| r.proc.user);
         let (Some(asks), Some(other)) = (find(own), find(id)) else { return false };
         user(asks) == Some(ROOT) || user(asks) == user(other) || other.parent == own
     }
@@ -374,31 +377,31 @@ impl Kernel {
             Request::Front { id, front } => {
                 let family = self.family(id);
                 for p in self.programs.iter_mut().filter(|p| family.contains(&p.id)) {
-                    if let Some((store, _)) = &mut p.run {
-                        store.data_mut().behind = !front;
+                    if let Some(run) = &mut p.run {
+                        run.proc.behind = !front;
                     }
                 }
                 0
             }
             _ => {
                 let mut text = String::new();
-                for p in &self.programs {
-                    let Some((store, memory)) = &p.run else { continue };
+                for p in &mut self.programs {
+                    let Some(Running { code, proc }) = &mut p.run else { continue };
                     let state = match &p.state {
                         _ if p.stopped => 'T',
-                        State::Waiting(..) if p.id != own => 'S',
+                        State::Waiting(_) if p.id != own => 'S',
                         _ => 'R',
                     };
-                    let kilobytes = memory.data_size(store) / 1024;
-                    let (time, behind) = (p.time / 1_000_000, store.data().behind as u8);
-                    let args = store.data().args.join(" ").replace(['\t', '\n'], " ");
-                    let user = store.data().user as u64;
+                    let kilobytes = code.memory().len() / 1024;
+                    let (time, behind) = (p.time / 1_000_000, proc.behind as u8);
+                    let args = proc.args.join(" ").replace(['\t', '\n'], " ");
+                    let user = proc.user as u64;
                     let line = [p.id as u64, p.parent as u64, user, behind as u64, time, kilobytes as u64];
                     line.iter().for_each(|n| text += &format!("{n}\t"));
                     text += &format!("{state}\t{args}\n");
                 }
                 let i = self.programs.iter().position(|p| p.id == own).expect("it asks");
-                self.programs[i].run.as_mut().expect("it runs").0.data_mut().answer_with(&text)
+                self.programs[i].run.as_mut().expect("it runs").proc.answer_with(&text)
             }
         }
     }
@@ -435,9 +438,6 @@ impl Kernel {
             }
             args.splice(0..0, [interpreter, path.to_string()]);
         }
-        // What an engine has compiled is only freed with the engine, so each program has its own.
-        // A function is checked and translated when it is first called, which skips the ones that aren't.
-        let engine = Engine::new(Config::default().compilation_mode(CompilationMode::Lazy).consume_fuel(true));
         let mut proc = Proc::new(args, env, fds);
         proc.open_folders(&mut self.sys.fs);
         // What somebody at another computer runs is in the foreground there, although what started it isn't here.
@@ -451,7 +451,8 @@ impl Kernel {
         let terminal = proc.remote.as_ref().map_or(0, |r| r.borrow().id);
         proc.user = user;
         proc.id = self.next_id;
-        let (store, start, memory) = wasi::load(&engine, &image, proc)?;
+        let number = |module: &str, name: &str| self.calls.number(module, name);
+        let code = self.engine.load(&image, &number, wasi::MEMORY).map_err(|why| NoProgram(wasi::NOEXEC, why))?;
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         self.programs.push(Program {
@@ -459,11 +460,11 @@ impl Kernel {
             parent,
             terminal,
             name,
-            state: State::New(start),
+            state: State::Ready,
             stopped: false,
             woken: false,
             time: 0,
-            run: Some((store, memory)),
+            run: Some(Running { code, proc }),
         });
         Ok(id)
     }
@@ -474,7 +475,7 @@ impl Kernel {
             return false;
         }
         // Requests about other programs, which can be about this one too
-        if let State::Waiting(_, request @ (Request::Signal { .. } | Request::Front { .. } | Request::Programs)) =
+        if let State::Waiting(request @ (Request::Signal { .. } | Request::Front { .. } | Request::Programs)) =
             &self.programs[i].state
         {
             let (request, own) = (request.clone(), self.programs[i].id);
@@ -482,107 +483,88 @@ impl Kernel {
             i = self.programs.iter().position(|p| p.id == own).expect("it is still there");
             self.answer = Some(result);
         }
-        let Some((mut store, memory)) = self.programs[i].run.take() else { return true };
+        let Some(mut run) = self.programs[i].run.take() else { return true };
+        let Running { code, proc } = &mut run;
         let began = self.sys.host.monotonic_ns();
         let state = mem::replace(&mut self.programs[i].state, State::Ended(0));
         let now = self.sys.host.realtime_ns();
         self.sys.fs.set_time(now);
-        self.sys.fs.set_user(store.data().user);
-        mem::swap(&mut store.data_mut().sys, &mut self.sys);
-        let result = match state {
-            State::New(start) => {
-                let _ = store.set_fuel(SHARE);
-                start.call_resumable(&mut store, ())
-            }
-            State::Paused(call) => {
-                let _ = store.set_fuel(SHARE.max(call.required_fuel()));
-                call.resume(&mut store)
-            }
-            State::Waiting(call, request) => {
-                let result = match &request {
-                    Request::Signal { .. } | Request::Front { .. } | Request::Programs => self.answer.take(),
-                    Request::Wait { id, until } => {
-                        let own = self.programs[i].id;
-                        let woken = mem::take(&mut self.programs[i].woken);
-                        match self.programs.iter().find(|p| p.id == *id && p.parent == own) {
-                            None => Some(NO_CHILD),
-                            Some(p) if p.stopped && *until != Until::Ended => Some(STOPPED),
-                            Some(_) => {
-                                let status = self.take_status(*id);
-                                i = self.programs.iter().position(|p| p.id == own).expect("it is still there");
-                                let otherwise = match until {
-                                    _ if woken => Some(INTERRUPTED),
-                                    Until::Now => Some(RUNS),
-                                    _ => None,
-                                };
-                                status.or(otherwise)
-                            }
+        self.sys.fs.set_user(proc.user);
+        if let State::Waiting(request) = state {
+            let result = match &request {
+                Request::Signal { .. } | Request::Front { .. } | Request::Programs => self.answer.take(),
+                Request::Wait { id, until } => {
+                    let own = self.programs[i].id;
+                    let woken = mem::take(&mut self.programs[i].woken);
+                    match self.programs.iter().find(|p| p.id == *id && p.parent == own) {
+                        None => Some(NO_CHILD),
+                        Some(p) if p.stopped && *until != Until::Ended => Some(STOPPED),
+                        Some(_) => {
+                            let status = self.take_status(*id);
+                            i = self.programs.iter().position(|p| p.id == own).expect("it is still there");
+                            let otherwise = match until {
+                                _ if woken => Some(INTERRUPTED),
+                                Until::Now => Some(RUNS),
+                                _ => None,
+                            };
+                            status.or(otherwise)
                         }
                     }
-                    Request::Spawn { path, args, env, fds, behind } => {
-                        let fds = fds.map(|fd| store.data().fd(fd).cloned());
-                        let whose = (*behind || store.data().behind, store.data().user, store.data().remote.clone());
-                        // The files are with the running program.
-                        mem::swap(&mut store.data_mut().sys, &mut self.sys);
-                        let result = self.spawn(self.programs[i].id, path, args.clone(), env.clone(), fds, whose);
-                        mem::swap(&mut store.data_mut().sys, &mut self.sys);
-                        Some(result.unwrap_or_else(|e| -e.0))
-                    }
-                    other => wasi::answer_later(&mut store, memory, other),
-                };
-                match result {
-                    None => {
-                        mem::swap(&mut store.data_mut().sys, &mut self.sys);
-                        self.programs[i].state = State::Waiting(call, request);
-                        self.programs[i].run = Some((store, memory));
-                        return false;
-                    }
-                    Some(value) => {
-                        let _ = store.set_fuel(SHARE);
-                        call.resume(&mut store, &[Val::I32(value)])
-                    }
                 }
-            }
-            State::Ended(_) => unreachable!("it has nothing left to run"),
-        };
-        mem::swap(&mut store.data_mut().sys, &mut self.sys);
+                Request::Spawn { path, args, env, fds, behind } => {
+                    let fds = fds.map(|fd| proc.fd(fd).cloned());
+                    let whose = (*behind || proc.behind, proc.user, proc.remote.clone());
+                    let result = self.spawn(self.programs[i].id, path, args.clone(), env.clone(), fds, whose);
+                    Some(result.unwrap_or_else(|e| -e.0))
+                }
+                other => {
+                    mem::swap(&mut proc.sys, &mut self.sys);
+                    let result = wasi::answer_later(code.memory(), proc, other);
+                    mem::swap(&mut proc.sys, &mut self.sys);
+                    result
+                }
+            };
+            let Some(value) = result else {
+                self.programs[i].state = State::Waiting(request);
+                self.programs[i].run = Some(run);
+                return false;
+            };
+            code.answer(value as i64 as u64);
+        }
+        mem::swap(&mut proc.sys, &mut self.sys);
+        let mut later = None;
+        let calls = &self.calls;
+        let ran = code.run(SHARE, &mut |number, args, memory| calls.call(number, args, memory, proc, &mut later));
+        mem::swap(&mut proc.sys, &mut self.sys);
         self.sys.fs.set_user(ROOT);
         self.programs[i].time += self.sys.host.monotonic_ns().saturating_sub(began);
-        let next = match result {
-            Ok(TypedResumableCall::Finished(())) => Err(0),
-            Ok(TypedResumableCall::OutOfFuel(call)) => Ok(State::Paused(call)),
-            Ok(TypedResumableCall::HostTrap(call)) => match call.host_error().downcast_ref::<Request>().cloned() {
-                Some(request) => Ok(State::Waiting(call, request)),
-                None => Err(self.status(i, store.data(), call.host_error())),
-            },
-            Err(e) => Err(self.status(i, store.data(), &e)),
+        let next = match (ran, later) {
+            (Ran::Share, _) => Ok(State::Ready),
+            (Ran::Later, Some(request)) => Ok(State::Waiting(request)),
+            (Ran::Later, None) => unreachable!("a call says what it waits for"),
+            (Ran::Ended(status), _) => Err(status & 0xff),
+            (Ran::Failed(why), _) => Err(self.failed(i, proc, &why)),
         };
         match next {
             Ok(state) => {
                 self.programs[i].state = state;
-                self.programs[i].run = Some((store, memory));
+                self.programs[i].run = Some(run);
             }
             Err(status) => {
-                drop(store);
+                drop(run);
                 self.end(i, status);
             }
         }
         true
     }
 
-    /// The status of a program that ended with an error, which is also how it exits.
-    fn status(&mut self, i: usize, proc: &Proc, e: &Error) -> i32 {
-        match e.i32_exit_status() {
-            Some(status) => status & 0xff,
-            None => {
-                let name = self.programs[i].name.clone();
-                let text = format!("{name} stopped: {e}\n");
-                match &proc.remote {
-                    Some(remote) => drop(remote.borrow_mut().write(text.as_bytes(), true)),
-                    None => self.say(&text),
-                }
-                134
-            }
+    /// Says why a program crashed, and gives its status.
+    fn failed(&mut self, i: usize, proc: &Proc, why: &str) -> i32 {
+        let text = format!("{} stopped: {why}\n", self.programs[i].name);
+        match &proc.remote {
+            Some(remote) => drop(remote.borrow_mut().write(text.as_bytes(), true)),
+            None => self.say(&text),
         }
+        134
     }
 }

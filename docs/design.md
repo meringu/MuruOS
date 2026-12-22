@@ -70,6 +70,9 @@ snapshots, a limit and a passphrase.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
   and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor
   about 15.
+- **What runs the instructions** is behind the traits in `engine` of `crates/core`. `interpreter` has wasmi, which works
+  on every processor. A kernel can bring another one with `Host::engine`, and leave wasmi out with `default-features =
+  false`.
 - **The shell is an ordinary program.** It needs `spawn`, `wait`, `signal` and `pipe`, which WASI lacks, so those are in
   a module of our own, `muruos`.
 - **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C, ctrl-Z and ctrl-D), so that it is the same

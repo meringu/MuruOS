@@ -1,5 +1,6 @@
-//! WASI preview 1 on top of wasmi, with the files of [`Files`].
+//! The functions that programs can call: WASI preview 1 with the files of [`Files`], and the module `muruos`
 
+use crate::engine::Called;
 use crate::files::{
     device, Answer, Attributes, Device, Error, Files, FsError, Held, Kind, Node, Receiver, Sending, NOT_FOUND,
 };
@@ -20,10 +21,6 @@ use core::cell::{Cell, RefCell};
 use muru_crypto::random;
 use muru_crypto::ssh::{HostKey, Run};
 use muru_crypto::tls::{self, Identity, Session};
-use wasmi::{
-    Caller, Engine, Extern, ExternType, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder,
-    TypedFunc, Val,
-};
 
 const SUCCESS: i32 = 0;
 const BADF: i32 = 8;
@@ -46,7 +43,7 @@ const NOENT: i32 = 44;
 const NOSYS: i32 = 52;
 const NOTDIR: i32 = 54;
 const NOTEMPTY: i32 = 55;
-const NOEXEC: i32 = 45;
+pub const NOEXEC: i32 = 45;
 const PIPE: i32 = 64;
 const SPIPE: i32 = 70;
 const BUSY: i32 = 10;
@@ -59,7 +56,7 @@ const STALE: i32 = 72;
 const XDEV: i32 = 75;
 
 /// The most memory that one program can have.
-const MEMORY: usize = 64 << 20;
+pub const MEMORY: usize = 64 << 20;
 
 const MODULE: &str = "wasi_snapshot_preview1";
 const MURUOS: &str = "muruos";
@@ -237,7 +234,6 @@ pub struct Proc {
     pub fds: Vec<Option<Fd>>,
     pub args: Vec<String>,
     pub env: Vec<String>,
-    pub limits: StoreLimits,
     /// Descriptors that give an error where others would wait
     pub impatient: BTreeSet<i32>,
     /// In the background: keys aren't for it.
@@ -347,14 +343,6 @@ pub enum Until {
     Now,
 }
 
-impl core::fmt::Display for Request {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        write!(f, "waiting: {self:?}")
-    }
-}
-
-impl wasmi::errors::HostError for Request {}
-
 /// Why reading or writing gave nothing.
 enum Stop {
     Later,
@@ -374,7 +362,6 @@ impl Proc {
             fds: alloc::vec![stdin, stdout, stderr],
             args,
             env,
-            limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
             impatient: BTreeSet::new(),
             behind: false,
             remote: None,
@@ -639,16 +626,162 @@ impl Mem<'_> {
     }
 }
 
-type C<'a> = Caller<'a, Proc>;
+/// The program that calls, and its memory
+struct Caller<'a> {
+    memory: &'a mut [u8],
+    proc: &'a mut Proc,
+}
+
+type C<'a> = Caller<'a>;
+
+impl Caller<'_> {
+    fn data(&self) -> &Proc {
+        self.proc
+    }
+    fn data_mut(&mut self) -> &mut Proc {
+        self.proc
+    }
+}
+
+/// Why a function gives no result to the program
+enum Halt {
+    Later(Request),
+    Exit(i32),
+}
+
+type Function = Box<dyn Fn(C, &[u64]) -> Result<u64, Halt>>;
+
+/// All functions, by their numbers. The first one stands for those that MuruOS lacks.
+pub struct Calls {
+    names: Vec<(&'static str, &'static str)>,
+    functions: Vec<Function>,
+}
+
+impl Calls {
+    /// A function that isn't there gives `ENOSYS`, so a program that only mentions a feature still starts.
+    pub fn new() -> Calls {
+        let mut calls = Calls { names: Vec::new(), functions: Vec::new() };
+        calls.add("", "", |_c: C| -> i32 { NOSYS });
+        define(&mut calls);
+        calls
+    }
+
+    pub fn number(&self, module: &str, name: &str) -> usize {
+        self.names.iter().position(|&n| n == (module, name)).unwrap_or(0)
+    }
+
+    /// Calls one of them. If the result isn't there yet, `later` says what it is for.
+    pub fn call(
+        &self,
+        number: usize,
+        arguments: &[u64],
+        memory: &mut [u8],
+        proc: &mut Proc,
+        later: &mut Option<Request>,
+    ) -> Called {
+        match self.functions[number](Caller { memory, proc }, arguments) {
+            Ok(value) => Called::Value(value),
+            Err(Halt::Exit(status)) => Called::Exit(status),
+            Err(Halt::Later(request)) => {
+                *later = Some(request);
+                Called::Later
+            }
+        }
+    }
+
+    fn add<A>(&mut self, module: &'static str, name: &'static str, function: impl Typed<A> + 'static) {
+        self.names.push((module, name));
+        self.functions.push(Box::new(move |c, arguments| function.call(c, arguments)));
+    }
+}
+
+impl Default for Calls {
+    fn default() -> Self {
+        Calls::new()
+    }
+}
+
+/// A function with arguments of its own types
+trait Typed<A> {
+    fn call(&self, c: C, arguments: &[u64]) -> Result<u64, Halt>;
+}
+
+macro_rules! typed {
+    ($($name:ident)*) => {
+        impl<F, R: Outcome, $($name: Argument),*> Typed<($($name,)*)> for F
+        where
+            F: Fn(C, $($name),*) -> R,
+        {
+            #[allow(non_snake_case, unused_mut, unused_variables)]
+            fn call(&self, c: C, arguments: &[u64]) -> Result<u64, Halt> {
+                // A program that declares it with fewer arguments gives 0 for the others.
+                let mut arguments = arguments.iter().copied().chain(core::iter::repeat(0));
+                $(let $name = $name::from(arguments.next().unwrap_or(0));)*
+                self(c, $($name),*).outcome()
+            }
+        }
+    };
+}
+typed!();
+typed!(A1);
+typed!(A1 A2);
+typed!(A1 A2 A3);
+typed!(A1 A2 A3 A4);
+typed!(A1 A2 A3 A4 A5);
+typed!(A1 A2 A3 A4 A5 A6);
+typed!(A1 A2 A3 A4 A5 A6 A7);
+typed!(A1 A2 A3 A4 A5 A6 A7 A8);
+typed!(A1 A2 A3 A4 A5 A6 A7 A8 A9);
+typed!(A1 A2 A3 A4 A5 A6 A7 A8 A9 A10);
+
+trait Argument {
+    fn from(value: u64) -> Self;
+}
+
+impl Argument for i32 {
+    fn from(value: u64) -> i32 {
+        value as i32
+    }
+}
+
+impl Argument for i64 {
+    fn from(value: u64) -> i64 {
+        value as i64
+    }
+}
+
+trait Outcome {
+    fn outcome(self) -> Result<u64, Halt>;
+}
+
+impl Outcome for () {
+    fn outcome(self) -> Result<u64, Halt> {
+        Ok(0)
+    }
+}
+
+impl Outcome for i32 {
+    fn outcome(self) -> Result<u64, Halt> {
+        // An `i64` that isn't known here gets a number below 0 too.
+        Ok(self as i64 as u64)
+    }
+}
+
+impl Outcome for i64 {
+    fn outcome(self) -> Result<u64, Halt> {
+        Ok(self as u64)
+    }
+}
+
+impl<T: Outcome> Outcome for Result<T, Halt> {
+    fn outcome(self) -> Result<u64, Halt> {
+        self?.outcome()
+    }
+}
 
 /// Run `f` with the guest's linear memory and the process; maps any panic-free failure to FAULT.
 fn with<R>(c: &mut C, f: impl FnOnce(Mem, &mut Proc) -> Option<R>) -> Result<R, i32> {
-    let mem = match c.get_export("memory") {
-        Some(Extern::Memory(m)) => m,
-        _ => return Err(FAULT),
-    };
-    let (data, p) = mem.data_and_store_mut(&mut *c);
-    f(Mem(data), p).ok_or(FAULT)
+    f(Mem(c.memory), c.proc).ok_or(FAULT)
 }
 
 fn ret(r: Result<i32, i32>) -> i32 {
@@ -659,60 +792,54 @@ fn ret(r: Result<i32, i32>) -> i32 {
 
 // --- the preview1 surface -------------------------------------------------
 
-fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
-    l.func_wrap(MODULE, "args_sizes_get", |mut c: C, argc: i32, size: i32| -> i32 {
+fn define(l: &mut Calls) {
+    l.add(MODULE, "args_sizes_get", |mut c: C, argc: i32, size: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let total: usize = p.args.iter().map(|a| a.len() + 1).sum();
             m.put_u32(argc, p.args.len() as u32)?;
             m.put_u32(size, total as u32)?;
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "args_get", |mut c: C, argv: i32, buf: i32| -> i32 {
+    });
+    l.add(MODULE, "args_get", |mut c: C, argv: i32, buf: i32| -> i32 {
         ret(with(&mut c, |mut m, p| write_strings(&mut m, &p.args, argv, buf)))
-    })?;
-    l.func_wrap(MODULE, "environ_sizes_get", |mut c: C, n: i32, size: i32| -> i32 {
+    });
+    l.add(MODULE, "environ_sizes_get", |mut c: C, n: i32, size: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let total: usize = p.env.iter().map(|a| a.len() + 1).sum();
             m.put_u32(n, p.env.len() as u32)?;
             m.put_u32(size, total as u32)?;
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "environ_get", |mut c: C, envp: i32, buf: i32| -> i32 {
+    });
+    l.add(MODULE, "environ_get", |mut c: C, envp: i32, buf: i32| -> i32 {
         ret(with(&mut c, |mut m, p| write_strings(&mut m, &p.env, envp, buf)))
-    })?;
-    l.func_wrap(MODULE, "clock_res_get", |mut c: C, _id: i32, out: i32| -> i32 {
+    });
+    l.add(MODULE, "clock_res_get", |mut c: C, _id: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, _| {
             m.put_u64(out, 1000)?;
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "clock_time_get", |mut c: C, id: i32, _prec: i64, out: i32| -> i32 {
+    });
+    l.add(MODULE, "clock_time_get", |mut c: C, id: i32, _prec: i64, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let t = if id == 0 { p.sys.host.realtime_ns() } else { p.sys.host.monotonic_ns() };
             m.put_u64(out, t)?;
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "random_get", |mut c: C, buf: i32, len: i32| -> i32 {
+    });
+    l.add(MODULE, "random_get", |mut c: C, buf: i32, len: i32| -> i32 {
         ret(with(&mut c, |mut m, _| {
             random::fill(m.get_mut(buf, len)?);
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "sched_yield", |_c: C| -> i32 { SUCCESS })?;
-    l.func_wrap(MODULE, "proc_exit", |_c: C, code: i32| -> Result<(), wasmi::Error> {
-        Err(wasmi::Error::i32_exit(code))
-    })?;
+    });
+    l.add(MODULE, "sched_yield", |_c: C| -> i32 { SUCCESS });
+    l.add(MODULE, "proc_exit", |_c: C, code: i32| -> Result<(), Halt> { Err(Halt::Exit(code)) });
 
-    l.func_wrap(MODULE, "fd_write", |c: C, fd: i32, iovs: i32, n: i32, out: i32| {
-        ask(c, Request::Write { fd, iovs, n, out })
-    })?;
-    l.func_wrap(MODULE, "fd_read", |c: C, fd: i32, iovs: i32, n: i32, out: i32| {
-        ask(c, Request::Read { fd, iovs, n, out })
-    })?;
-    l.func_wrap(MODULE, "fd_close", |mut c: C, fd: i32| -> i32 {
+    l.add(MODULE, "fd_write", |c: C, fd: i32, iovs: i32, n: i32, out: i32| ask(c, Request::Write { fd, iovs, n, out }));
+    l.add(MODULE, "fd_read", |c: C, fd: i32, iovs: i32, n: i32, out: i32| ask(c, Request::Read { fd, iovs, n, out }));
+    l.add(MODULE, "fd_close", |mut c: C, fd: i32| -> i32 {
         let p = c.data_mut();
         p.impatient.remove(&fd);
         match usize::try_from(fd).ok().and_then(|i| p.fds.get_mut(i)) {
@@ -722,8 +849,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             }
             _ => BADF,
         }
-    })?;
-    l.func_wrap(MODULE, "fd_seek", |mut c: C, fd: i32, off: i64, whence: i32, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_seek", |mut c: C, fd: i32, off: i64, whence: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             Some(match p.fd(fd).cloned() {
                 Some(Fd::File(open)) => {
@@ -749,20 +876,20 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 None => BADF,
             })
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_tell", |mut c: C, fd: i32, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_tell", |mut c: C, fd: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             Some(match p.fd(fd) {
                 Some(Fd::File(open)) => {
-                    m.put_u64(out, open.offset.get())?;
+                    m.put_u64(out, open.offset.get());
                     SUCCESS
                 }
                 Some(_) => SPIPE,
                 None => BADF,
             })
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_fdstat_get", |mut c: C, fd: i32, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_fdstat_get", |mut c: C, fd: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let Some(f) = p.fd(fd).cloned() else { return Some(BADF) };
             let ft = filetype(&f);
@@ -777,8 +904,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             b[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_fdstat_set_flags", |mut c: C, fd: i32, flags: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_fdstat_set_flags", |mut c: C, fd: i32, flags: i32| -> i32 {
         let p = c.data_mut();
         match p.fd(fd) {
             None => return BADF,
@@ -787,11 +914,11 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Some(_) => _ = p.impatient.remove(&fd),
         }
         SUCCESS
-    })?;
-    l.func_wrap(MODULE, "fd_fdstat_set_rights", |_c: C, _fd: i32, _a: i64, _b: i64| -> i32 { SUCCESS })?;
-    l.func_wrap(MODULE, "fd_sync", |mut c: C, fd: i32| -> i32 { sync(c.data_mut(), fd) })?;
-    l.func_wrap(MODULE, "fd_datasync", |mut c: C, fd: i32| -> i32 { sync(c.data_mut(), fd) })?;
-    l.func_wrap(MODULE, "fd_pread", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_fdstat_set_rights", |_c: C, _fd: i32, _a: i64, _b: i64| -> i32 { SUCCESS });
+    l.add(MODULE, "fd_sync", |mut c: C, fd: i32| -> i32 { sync(c.data_mut(), fd) });
+    l.add(MODULE, "fd_datasync", |mut c: C, fd: i32| -> i32 { sync(c.data_mut(), fd) });
+    l.add(MODULE, "fd_pread", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let Some(Fd::File(open)) = p.fd(fd).cloned() else { return Some(SPIPE) };
             if !open.reads {
@@ -808,8 +935,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             m.put_u32(out, done as u32)?;
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_pwrite", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_pwrite", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let Some(Fd::File(open)) = p.fd(fd).cloned() else { return Some(SPIPE) };
             if !open.writes {
@@ -819,16 +946,16 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             m.put_u32(out, data.len() as u32)?;
             Some(p.sys.fs.write(open.node, at as u64, &data).map_or_else(errno, |_| SUCCESS))
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_advise", |_c: C, _fd: i32, _o: i64, _l: i64, _a: i32| -> i32 { SUCCESS })?;
-    l.func_wrap(MODULE, "fd_allocate", |mut c: C, fd: i32, at: i64, len: i64| -> i32 {
+    });
+    l.add(MODULE, "fd_advise", |_c: C, _fd: i32, _o: i64, _l: i64, _a: i32| -> i32 { SUCCESS });
+    l.add(MODULE, "fd_allocate", |mut c: C, fd: i32, at: i64, len: i64| -> i32 {
         let p = c.data_mut();
         let Some(Fd::File(open)) = p.fd(fd).cloned().filter(can_write) else { return BADF };
         let Some(end) = (at as u64).checked_add(len as u64) else { return INVAL };
         let longer = p.sys.fs.size(open.node).and_then(|size| p.sys.fs.set_size(open.node, size.max(end)));
         longer.map_or_else(errno, |_| SUCCESS)
-    })?;
-    l.func_wrap(MODULE, "fd_prestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_prestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             Some(match p.fd(fd) {
                 Some(Fd::Dir { preopen: Some(name), .. }) => {
@@ -841,8 +968,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 _ => BADF,
             })
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_prestat_dir_name", |mut c: C, fd: i32, buf: i32, len: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_prestat_dir_name", |mut c: C, fd: i32, buf: i32, len: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             Some(match p.fd(fd) {
                 Some(Fd::Dir { preopen: Some(name), .. }) => {
@@ -854,8 +981,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 _ => BADF,
             })
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_filestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_filestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let Some(f) = p.fd(fd).cloned() else { return Some(BADF) };
             let node = match &f {
@@ -870,8 +997,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             };
             put_filestat(&mut m, out, node, p.sys.fs.attributes(node))
         }))
-    })?;
-    l.func_wrap(MODULE, "fd_filestat_set_size", |mut c: C, fd: i32, size: i64| -> i32 {
+    });
+    l.add(MODULE, "fd_filestat_set_size", |mut c: C, fd: i32, size: i64| -> i32 {
         let p = c.data_mut();
         match p.fd(fd).cloned() {
             Some(Fd::File(open)) if !open.writes => INVAL,
@@ -879,16 +1006,16 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Some(_) => INVAL,
             None => BADF,
         }
-    })?;
-    l.func_wrap(MODULE, "fd_filestat_set_times", |mut c: C, fd: i32, _: i64, modified: i64, flags: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_filestat_set_times", |mut c: C, fd: i32, _: i64, modified: i64, flags: i32| -> i32 {
         let p = c.data_mut();
         match p.fd(fd).cloned() {
             Some(Fd::File(open)) => set_times(p, Ok(open.node), modified, flags),
             Some(Fd::Dir { node, .. }) => set_times(p, Ok(node), modified, flags),
             _ => BADF,
         }
-    })?;
-    l.func_wrap(
+    });
+    l.add(
         MODULE,
         "path_filestat_set_times",
         |mut c: C, fd: i32, follow: i32, path: i32, n: i32, _: i64, modified: i64, flags: i32| -> i32 {
@@ -898,8 +1025,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 Some(set_times(p, node, modified, flags))
             }))
         },
-    )?;
-    l.func_wrap(MODULE, "fd_renumber", |mut c: C, from: i32, to: i32| -> i32 {
+    );
+    l.add(MODULE, "fd_renumber", |mut c: C, from: i32, to: i32| -> i32 {
         let p = c.data_mut();
         let Some(f) = p.fd(from).cloned() else { return BADF };
         if p.fd(to).is_none() {
@@ -912,8 +1039,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         }
         p.fds[from as usize] = None;
         SUCCESS
-    })?;
-    l.func_wrap(MODULE, "fd_readdir", |mut c: C, fd: i32, buf: i32, len: i32, cookie: i64, out: i32| -> i32 {
+    });
+    l.add(MODULE, "fd_readdir", |mut c: C, fd: i32, buf: i32, len: i32, cookie: i64, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let node = match p.dir_node(fd) {
                 Ok(n) => n,
@@ -956,9 +1083,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             m.put_u32(out, used as u32)?;
             Some(SUCCESS)
         }))
-    })?;
+    });
 
-    l.func_wrap(
+    l.add(
         MODULE,
         "path_open",
         |mut c: C,
@@ -983,8 +1110,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 })
             }))
         },
-    )?;
-    l.func_wrap(MODULE, "path_filestat_get", |mut c: C, dirfd: i32, follow: i32, pp: i32, pl: i32, out: i32| -> i32 {
+    );
+    l.add(MODULE, "path_filestat_get", |mut c: C, dirfd: i32, follow: i32, pp: i32, pl: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let path = m.str(pp, pl)?;
             let node = match p.path(dirfd, &path, follow & 1 != 0) {
@@ -993,26 +1120,26 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             };
             put_filestat(&mut m, out, node, p.sys.fs.attributes(node))
         }))
-    })?;
-    l.func_wrap(MODULE, "path_create_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
+    });
+    l.add(MODULE, "path_create_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let path = m.str(pp, pl)?;
             Some(path_op(p, dirfd, &path, |fs, d, n| fs.make(d, n, Kind::Folder).map(|_| ())))
         }))
-    })?;
-    l.func_wrap(MODULE, "path_remove_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
+    });
+    l.add(MODULE, "path_remove_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let path = m.str(pp, pl)?;
             Some(path_op(p, dirfd, &path, |fs, d, n| fs.remove(d, n, true)))
         }))
-    })?;
-    l.func_wrap(MODULE, "path_unlink_file", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
+    });
+    l.add(MODULE, "path_unlink_file", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let path = m.str(pp, pl)?;
             Some(path_op(p, dirfd, &path, |fs, d, n| fs.remove(d, n, false)))
         }))
-    })?;
-    l.func_wrap(MODULE, "path_rename", |mut c: C, fd1: i32, p1: i32, l1: i32, fd2: i32, p2: i32, l2: i32| -> i32 {
+    });
+    l.add(MODULE, "path_rename", |mut c: C, fd1: i32, p1: i32, l1: i32, fd2: i32, p2: i32, l2: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let (a, b) = (m.str(p1, l1)?, m.str(p2, l2)?);
             let (b1, b2) = match (p.dir_node(fd1), p.dir_node(fd2)) {
@@ -1026,8 +1153,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             })();
             Some(r.map_or_else(errno, |_| SUCCESS))
         }))
-    })?;
-    l.func_wrap(MODULE, "path_readlink", |mut c: C, fd: i32, path: i32, n: i32, to: i32, len: i32, out: i32| -> i32 {
+    });
+    l.add(MODULE, "path_readlink", |mut c: C, fd: i32, path: i32, n: i32, to: i32, len: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let path = m.str(path, n)?;
             let link = match p.path(fd, &path, false).and_then(|node| p.sys.fs.read_link(node).map_err(errno)) {
@@ -1039,14 +1166,14 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             m.put_u32(out, n as u32)?;
             Some(SUCCESS)
         }))
-    })?;
-    l.func_wrap(MODULE, "path_symlink", |mut c: C, to: i32, tn: i32, fd: i32, path: i32, n: i32| -> i32 {
+    });
+    l.add(MODULE, "path_symlink", |mut c: C, to: i32, tn: i32, fd: i32, path: i32, n: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let (to, path) = (m.str(to, tn)?, m.str(path, n)?);
             Some(path_op(p, fd, &path, |fs, folder, name| fs.make_link(folder, name, &to)))
         }))
-    })?;
-    l.func_wrap(
+    });
+    l.add(
         MODULE,
         "path_link",
         |mut c: C, fd: i32, follow: i32, old: i32, on: i32, new_fd: i32, new: i32, nn: i32| -> i32 {
@@ -1059,59 +1186,51 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 Some(path_op(p, new_fd, &new, |fs, folder, name| fs.add_name(node, folder, name)))
             }))
         },
-    )?;
+    );
 
-    l.func_wrap(
-        MODULE,
-        "poll_oneoff",
-        |mut c: C, input: i32, output: i32, nsubs: i32, out: i32| -> Result<i32, wasmi::Error> {
-            let asked = with(&mut c, |m, p| {
-                let mut events = Vec::new();
-                for i in 0..nsubs {
-                    let sub = m.get(input.wrapping_add(i * 48), 48)?;
-                    let number = |at: usize| u64::from_le_bytes(sub[at..at + 8].try_into().expect("8 bytes"));
-                    let fd = number(16) as i32;
-                    let what = match sub[8] {
-                        0 => {
-                            // Either a time from now, or one on the clock for it
-                            let now = match (sub[40] & 1 != 0, sub[16]) {
-                                (false, _) => p.sys.host.monotonic_ns(),
-                                (true, 0) => p.sys.host.monotonic_ns().wrapping_sub(p.sys.host.realtime_ns()),
-                                (true, _) => 0,
-                            };
-                            let time = number(24);
-                            Awaited::Time(if sub[40] & 1 != 0 {
-                                now.wrapping_add(time)
-                            } else {
-                                now.saturating_add(time)
-                            })
-                        }
-                        1 => Awaited::Read(fd),
-                        _ => Awaited::Write(fd),
-                    };
-                    events.push(Event { userdata: sub[..8].try_into().expect("8 bytes"), what });
-                }
-                Some(events)
-            });
-            match asked {
-                Ok(events) if events.is_empty() => Ok(INVAL),
-                Ok(events) => ask(c, Request::Poll { events, to: output, out }),
-                Err(e) => Ok(e),
+    l.add(MODULE, "poll_oneoff", |mut c: C, input: i32, output: i32, nsubs: i32, out: i32| -> Result<i32, Halt> {
+        let asked = with(&mut c, |m, p| {
+            let mut events = Vec::new();
+            for i in 0..nsubs {
+                let sub = m.get(input.wrapping_add(i * 48), 48)?;
+                let number = |at: usize| u64::from_le_bytes(sub[at..at + 8].try_into().expect("8 bytes"));
+                let fd = number(16) as i32;
+                let what = match sub[8] {
+                    0 => {
+                        // Either a time from now, or one on the clock for it
+                        let now = match (sub[40] & 1 != 0, sub[16]) {
+                            (false, _) => p.sys.host.monotonic_ns(),
+                            (true, 0) => p.sys.host.monotonic_ns().wrapping_sub(p.sys.host.realtime_ns()),
+                            (true, _) => 0,
+                        };
+                        let time = number(24);
+                        Awaited::Time(if sub[40] & 1 != 0 { now.wrapping_add(time) } else { now.saturating_add(time) })
+                    }
+                    1 => Awaited::Read(fd),
+                    _ => Awaited::Write(fd),
+                };
+                events.push(Event { userdata: sub[..8].try_into().expect("8 bytes"), what });
             }
-        },
-    )?;
+            Some(events)
+        });
+        match asked {
+            Ok(events) if events.is_empty() => Ok(INVAL),
+            Ok(events) => ask(c, Request::Poll { events, to: output, out }),
+            Err(e) => Ok(e),
+        }
+    });
 
     // What MuruOS has besides WASI, for its shell.
-    l.func_wrap(MURUOS, "pipe", |mut c: C| -> i32 {
+    l.add(MURUOS, "pipe", |mut c: C| -> i32 {
         let p = c.data_mut();
         let (from, to) = pipe();
         p.alloc_pair(Fd::PipeRead(from), Fd::PipeWrite(to))
-    })?;
-    l.func_wrap(MODULE, "sock_accept", |c: C, fd: i32, flags: i32, out: i32| {
+    });
+    l.add(MODULE, "sock_accept", |c: C, fd: i32, flags: i32, out: i32| {
         let Some(Fd::Port(at)) = c.data().fd(fd).cloned() else { return Ok(NOTSOCK) };
         ask(c, Request::Accept { fd, at, impatient: flags & NONBLOCK != 0, out: Some(out) })
-    })?;
-    l.func_wrap(MODULE, "sock_recv", |mut c: C, fd: i32, iovs: i32, n: i32, flags: i32, out: i32, about: i32| {
+    });
+    l.add(MODULE, "sock_recv", |mut c: C, fd: i32, iovs: i32, n: i32, flags: i32, out: i32, about: i32| {
         if !matches!(c.data().fd(fd), Some(Fd::Socket(_))) {
             return Ok(NOTSOCK);
         }
@@ -1123,14 +1242,14 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             return Ok(FAULT);
         }
         ask(c, Request::Read { fd, iovs, n, out })
-    })?;
-    l.func_wrap(MODULE, "sock_send", |c: C, fd: i32, iovs: i32, n: i32, _flags: i32, out: i32| {
+    });
+    l.add(MODULE, "sock_send", |c: C, fd: i32, iovs: i32, n: i32, _flags: i32, out: i32| {
         if !matches!(c.data().fd(fd), Some(Fd::Socket(_))) {
             return Ok(NOTSOCK);
         }
         ask(c, Request::Write { fd, iovs, n, out })
-    })?;
-    l.func_wrap(MODULE, "sock_shutdown", |mut c: C, fd: i32, how: i32| -> i32 {
+    });
+    l.add(MODULE, "sock_shutdown", |mut c: C, fd: i32, how: i32| -> i32 {
         let p = c.data_mut();
         let Some(Fd::Socket(connection)) = p.fd(fd).cloned() else { return NOTSOCK };
         // 1 is for reading, and 2 for writing.
@@ -1138,8 +1257,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             net.finish(&connection);
         }
         SUCCESS
-    })?;
-    l.func_wrap(MURUOS, "dial", |mut c: C, name: i32, n: i32, port: i32| {
+    });
+    l.add(MURUOS, "dial", |mut c: C, name: i32, n: i32, port: i32| {
         let asked = with(&mut c, |m, p| {
             let name = p.sys.address_of(m.str(name, n)?);
             let now = p.sys.host.monotonic_ns();
@@ -1153,9 +1272,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Ok(Ok(request)) => ask(c, request),
             Ok(Err(e)) | Err(e) => Ok(-e),
         }
-    })?;
+    });
     // The addresses of another computer. Gives a descriptor to read them from, a line for each.
-    l.func_wrap(MURUOS, "find", |mut c: C, name: i32, n: i32| {
+    l.add(MURUOS, "find", |mut c: C, name: i32, n: i32| {
         let asked = with(&mut c, |m, p| {
             let name = p.sys.address_of(m.str(name, n)?);
             let now = p.sys.host.monotonic_ns();
@@ -1166,9 +1285,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Ok(Ok(request)) => ask(c, request),
             Ok(Err(e)) | Err(e) => Ok(-e),
         }
-    })?;
+    });
     // How many microseconds a computer takes to answer, or a number below 0. The time to wait is in milliseconds.
-    l.func_wrap(MURUOS, "ping", |mut c: C, address: i32, n: i32, patience: i32| {
+    l.add(MURUOS, "ping", |mut c: C, address: i32, n: i32, patience: i32| {
         let asked = with(&mut c, |m, p| {
             let address = m.str(address, n)?;
             let now = p.sys.host.monotonic_ns();
@@ -1179,10 +1298,10 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Ok(Ok(to)) => ask(c, Request::Ping { to }),
             Ok(Err(e)) | Err(e) => Ok(-e),
         }
-    })?;
+    });
     // Opens a port for datagrams (UDP), or one that is free if it is 0. Each read gives one, after a line with the address
     // and the port that it is from, and each write sends one that starts with such a line.
-    l.func_wrap(MURUOS, "datagrams", |mut c: C, port: i32| -> i32 {
+    l.add(MURUOS, "datagrams", |mut c: C, port: i32| -> i32 {
         let p = c.data_mut();
         if (1..1024).contains(&port) && p.user != ROOT {
             return -ACCES;
@@ -1192,16 +1311,16 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Some(mailbox) => p.alloc_fd(Fd::Socket(mailbox)),
             None => -ADDRINUSE,
         }
-    })?;
+    });
     // What the network of this computer is: a descriptor to read lines from
-    l.func_wrap(MURUOS, "network", |mut c: C| -> i32 {
+    l.add(MURUOS, "network", |mut c: C| -> i32 {
         let p = c.data_mut();
         let Some(net) = &mut p.sys.net else { return -NETDOWN };
         let text = net.describe();
         p.answer_with(&text)
-    })?;
+    });
     // Waits for connections to a port. `sock_accept` takes them.
-    l.func_wrap(MURUOS, "listen", |mut c: C, port: i32| -> i32 {
+    l.add(MURUOS, "listen", |mut c: C, port: i32| -> i32 {
         let p = c.data_mut();
         if (1..1024).contains(&port) && p.user != ROOT {
             return -ACCES;
@@ -1211,15 +1330,15 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Some(door) => p.alloc_fd(Fd::Port(door)),
             None => -ADDRINUSE,
         }
-    })?;
+    });
     // The next connection to a port, or below 0 the number of a problem
-    l.func_wrap(MURUOS, "accept", |c: C, fd: i32| {
+    l.add(MURUOS, "accept", |c: C, fd: i32| {
         let Some(Fd::Port(at)) = c.data().fd(fd).cloned() else { return Ok(-NOTSOCK) };
         ask(c, Request::Accept { fd, at, impatient: false, out: None })
-    })?;
+    });
     // Encrypts a connection that another computer made, with the certificates and the key of this one. This doesn't wait:
     // reading and writing do, until both sides have agreed on the keys. The result is like that of `encrypt`.
-    l.func_wrap(MURUOS, "encrypt_as", |mut c: C, fd: i32, certs: i32, n: i32, key: i32, key_n: i32| -> i32 {
+    l.add(MURUOS, "encrypt_as", |mut c: C, fd: i32, certs: i32, n: i32, key: i32, key_n: i32| -> i32 {
         let done = with(&mut c, |m, p| {
             let identity = Identity::new(m.get(certs, n)?, m.get(key, key_n)?);
             let Some(Fd::Socket(to)) = p.fd(fd).cloned() else { return Some(-NOTSOCK) };
@@ -1235,10 +1354,10 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             })
         });
         done.unwrap_or_else(|e| -e)
-    })?;
+    });
     // Encrypts a connection with TLS, if the other computer has a certificate for this name. Gives 0, below 0 the number of
     // a problem, or a descriptor to read what is wrong.
-    l.func_wrap(MURUOS, "encrypt", |mut c: C, fd: i32, name: i32, n: i32| {
+    l.add(MURUOS, "encrypt", |mut c: C, fd: i32, name: i32, n: i32| {
         let asked = with(&mut c, |m, p| {
             let name = m.str(name, n)?;
             let Some(Fd::Socket(to)) = p.fd(fd).cloned() else { return Some(Err(-NOTSOCK)) };
@@ -1259,9 +1378,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Ok(Err(e)) => Ok(e),
             Err(e) => Ok(-e),
         }
-    })?;
+    });
     // A command for the storage, as texts with a 0 after each. Gives a descriptor to read the answer from.
-    l.func_wrap(MURUOS, "ask_storage", |mut c: C, args: i32, n: i32| -> i32 {
+    l.add(MURUOS, "ask_storage", |mut c: C, args: i32, n: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let args = m.strings(args, n)?;
             // 0 means that there is no snapshot.
@@ -1274,9 +1393,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 Err(e) => -errno(e),
             })
         }))
-    })?;
+    });
     // From now on this program is that of another user. Root needs no password for it, unless `strict` is 1.
-    l.func_wrap(MURUOS, "become", |mut c: C, name: i32, n: i32, password: i32, pn: i32, strict: i32| -> i32 {
+    l.add(MURUOS, "become", |mut c: C, name: i32, n: i32, password: i32, pn: i32, strict: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let (name, password) = (m.str(name, n)?, m.str(password, pn)?);
             let Some(user) = users::find(&mut p.sys.fs, &name) else { return Some(-NOENT) };
@@ -1289,9 +1408,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             p.sys.fs.set_user(user);
             Some(SUCCESS)
         }))
-    })?;
+    });
     // Another password for a user, or none if it is empty. Root doesn't need the old one, and nobody can change others'.
-    l.func_wrap(MURUOS, "set_password", |mut c: C, name: i32, n: i32, old: i32, on: i32, new: i32, nn: i32| -> i32 {
+    l.add(MURUOS, "set_password", |mut c: C, name: i32, n: i32, old: i32, on: i32, new: i32, nn: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let (name, old, new) = (m.str(name, n)?, m.str(old, on)?, m.str(new, nn)?);
             let fs = &mut p.sys.fs;
@@ -1304,32 +1423,32 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 }
             })
         }))
-    })?;
-    l.func_wrap(MURUOS, "user", |c: C| -> i32 { c.data().user as i32 })?;
+    });
+    l.add(MURUOS, "user", |c: C| -> i32 { c.data().user as i32 });
     // The number of the owner of a file, above 16 bits for the mode
-    l.func_wrap(MURUOS, "owner", |mut c: C, fd: i32, follow: i32, path: i32, n: i32| -> i64 {
+    l.add(MURUOS, "owner", |mut c: C, fd: i32, follow: i32, path: i32, n: i32| -> i64 {
         let about = with(&mut c, |m, p| {
             let path = m.str(path, n)?;
             Some(p.path(fd, &path, follow & 1 != 0).and_then(|node| p.sys.fs.attributes(node).map_err(errno)))
         });
         about.flatten().map_or_else(|e| -e as i64, |a| (a.user as i64) << 16 | a.mode as i64)
-    })?;
-    l.func_wrap(MURUOS, "set_mode", |mut c: C, fd: i32, path: i32, n: i32, mode: i32| -> i32 {
+    });
+    l.add(MURUOS, "set_mode", |mut c: C, fd: i32, path: i32, n: i32, mode: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let path = m.str(path, n)?;
             let node = p.path(fd, &path, true);
             Some(node.and_then(|n| p.sys.fs.set_mode(n, mode as u16).map_err(errno)).map_or_else(|e| e, |_| SUCCESS))
         }))
-    })?;
-    l.func_wrap(MURUOS, "set_owner", |mut c: C, fd: i32, path: i32, n: i32, user: i32| -> i32 {
+    });
+    l.add(MURUOS, "set_owner", |mut c: C, fd: i32, path: i32, n: i32, user: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let path = m.str(path, n)?;
             // A symbolic link itself, not what it leads to
             let node = p.path(fd, &path, false);
             Some(node.and_then(|n| p.sys.fs.set_owner(n, user as u32).map_err(errno)).map_or_else(|e| e, |_| SUCCESS))
         }))
-    })?;
-    l.func_wrap(MURUOS, "raw", |mut c: C, on: i32| {
+    });
+    l.add(MURUOS, "raw", |mut c: C, on: i32| {
         if c.data().behind {
             return;
         }
@@ -1342,20 +1461,20 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         let mut shown = Vec::new();
         sys.interrupting |= sys.tty.set_single_keys(on != 0, &mut shown);
         sys.host.console_write(&shown);
-    })?;
+    });
     // The columns of the terminal times 65536, and its rows
-    l.func_wrap(MURUOS, "size", |c: C| -> i32 {
+    l.add(MURUOS, "size", |c: C| -> i32 {
         let p = c.data();
         let remote = p.remote.as_ref().and_then(|r| r.borrow().screen.clone());
         let (columns, rows) = remote.map_or_else(|| p.sys.host.size(), |s| (s.columns as usize, s.rows as usize));
         // A client that doesn't know says 0.
         let (columns, rows) = (if columns == 0 { 80 } else { columns }, if rows == 0 { 25 } else { rows });
         (columns.min(9999) << 16 | rows.min(9999)) as i32
-    })?;
+    });
     // Somebody at another computer logs in over a connection with SSH. The key is the secret one of this computer. Gives a
     // descriptor for what that one types and gets to see, with the one after it for error messages, once it is clear who it
     // is, or below 0 the number of a problem. The connection isn't usable for anything else after that.
-    l.func_wrap(MURUOS, "admit", |mut c: C, fd: i32, key: i32, n: i32| {
+    l.add(MURUOS, "admit", |mut c: C, fd: i32, key: i32, n: i32| {
         let asked = with(&mut c, |m, p| {
             let Ok(key) = <&[u8; 32]>::try_from(m.get(key, n)?) else { return Some(Err(INVAL)) };
             if p.user != ROOT {
@@ -1373,10 +1492,10 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Ok(Ok(request)) => ask(c, request),
             Ok(Err(e)) | Err(e) => Ok(-e),
         }
-    })?;
+    });
     // Who that is and what for, in lines: the name, what kind of terminal or nothing, and `shell`, `command` or `service`.
     // The rest is the command or the name of the service.
-    l.func_wrap(MURUOS, "guest", |mut c: C, fd: i32| -> i32 {
+    l.add(MURUOS, "guest", |mut c: C, fd: i32| -> i32 {
         let p = c.data_mut();
         let Some(Fd::Remote(remote, _)) = p.fd(fd).cloned() else { return -BADF };
         let remote = remote.borrow();
@@ -1388,30 +1507,30 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         };
         let user = remote.user.clone().unwrap_or_default();
         p.answer_with(&format!("{user}\n{kind}\n{what}\n{which}"))
-    })?;
+    });
     // Tells the client the status of what it wanted to run, and ends the connection.
-    l.func_wrap(MURUOS, "dismiss", |mut c: C, fd: i32, status: i32| -> i32 {
+    l.add(MURUOS, "dismiss", |mut c: C, fd: i32, status: i32| -> i32 {
         let p = c.data_mut();
         let Some(Fd::Remote(remote, _)) = p.fd(fd).cloned() else { return BADF };
         remote.borrow_mut().finish(status, p.sys.host.monotonic_ns());
         SUCCESS
-    })?;
+    });
     // The public part of a key of this computer: the line for a file such as `known_hosts`, and the fingerprint
-    l.func_wrap(MURUOS, "host_key", |mut c: C, key: i32, n: i32| -> i32 {
+    l.add(MURUOS, "host_key", |mut c: C, key: i32, n: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let Ok(key) = <&[u8; 32]>::try_from(m.get(key, n)?) else { return Some(-INVAL) };
             let key = HostKey::new(key);
             Some(p.answer_with(&format!("{}\n{}\n", key.line(), key.fingerprint())))
         }))
-    })?;
-    l.func_wrap(MURUOS, "poweroff", |mut c: C| -> () {
+    });
+    l.add(MURUOS, "poweroff", |mut c: C| -> () {
         let sys = &mut c.data_mut().sys;
         let result = sys.fs.commit();
         sys.report(result);
         sys.host.console_write(b"Powering off.\n");
         sys.host.shutdown()
-    })?;
-    l.func_wrap(MURUOS, "wait", |c: C, id: i32, how: i32| {
+    });
+    l.add(MURUOS, "wait", |c: C, id: i32, how: i32| {
         // 0 until it has ended, 1 also until ctrl-Z stops it, and 2 not at all
         let until = match how {
             0 => Until::Ended,
@@ -1419,17 +1538,17 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             _ => Until::Now,
         };
         ask(c, Request::Wait { id, until })
-    })?;
-    l.func_wrap(MURUOS, "signal", |c: C, id: i32, number: i32| ask(c, Request::Signal { id, number }))?;
-    l.func_wrap(MURUOS, "front", |c: C, id: i32, on: i32| ask(c, Request::Front { id, front: on != 0 }))?;
-    l.func_wrap(MURUOS, "programs", |c: C| ask(c, Request::Programs))?;
-    l.func_wrap(MURUOS, "id", |c: C| -> i32 { c.data().id })?;
-    l.func_wrap(MURUOS, "signals", |mut c: C| -> i32 {
+    });
+    l.add(MURUOS, "signal", |c: C, id: i32, number: i32| ask(c, Request::Signal { id, number }));
+    l.add(MURUOS, "front", |c: C, id: i32, on: i32| ask(c, Request::Front { id, front: on != 0 }));
+    l.add(MURUOS, "programs", |c: C| ask(c, Request::Programs));
+    l.add(MURUOS, "id", |c: C| -> i32 { c.data().id });
+    l.add(MURUOS, "signals", |mut c: C| -> i32 {
         let p = c.data_mut();
         let signals = p.signals.get_or_insert_default().clone();
         p.alloc_fd(Fd::Signals(signals))
-    })?;
-    l.func_wrap(
+    });
+    l.add(
         MURUOS,
         "spawn",
         |mut c: C, path: i32, pn: i32, args: i32, an: i32, env: i32, en: i32, i: i32, o: i32, e: i32, behind: i32| {
@@ -1447,12 +1566,11 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 Err(e) => Ok(-e),
             }
         },
-    )?;
-    Ok(())
+    );
 }
 
 /// Answers a request, or stops the program until there is an answer.
-fn ask(mut c: C, request: Request) -> Result<i32, wasmi::Error> {
+fn ask(mut c: C, request: Request) -> Result<i32, Halt> {
     // Some descriptors give an error where others would wait.
     let fd = match request {
         Request::Read { fd, .. } | Request::Write { fd, .. } | Request::Accept { fd, .. } => fd,
@@ -1461,7 +1579,7 @@ fn ask(mut c: C, request: Request) -> Result<i32, wasmi::Error> {
     match with(&mut c, |mut m, p| Some(answer(&mut m, p, &request))) {
         Ok(Some(result)) | Err(result) => Ok(result),
         Ok(None) if c.data().impatient.contains(&fd) => Ok(AGAIN),
-        Ok(None) => Err(wasmi::Error::host(request)),
+        Ok(None) => Err(Halt::Later(request)),
     }
 }
 
@@ -1532,9 +1650,8 @@ fn answer(m: &mut Mem, p: &mut Proc, request: &Request) -> Option<i32> {
 }
 
 /// The same for a program that stopped before.
-pub fn answer_later(store: &mut Store<Proc>, memory: Memory, request: &Request) -> Option<i32> {
-    let (data, p) = memory.data_and_store_mut(store);
-    answer(&mut Mem(data), p, request)
+pub fn answer_later(memory: &mut [u8], proc: &mut Proc, request: &Request) -> Option<i32> {
+    answer(&mut Mem(memory), proc, request)
 }
 
 fn write(m: &mut Mem, p: &mut Proc, fd: i32, iovs: i32, n: i32) -> Result<usize, Stop> {
@@ -1701,45 +1818,6 @@ fn path_open(
 
 /// Why a program can't start: the number to give back, and what is wrong with it.
 pub struct NoProgram(pub i32, pub String);
-
-/// A program that can start: what it owns, its first function and its memory.
-pub type Loaded = (Store<Proc>, TypedFunc<(), ()>, Memory);
-
-/// Makes a program ready to run from its first instruction.
-pub fn load(engine: &Engine, wasm: &[u8], proc: Proc) -> Result<Loaded, NoProgram> {
-    let problem = |e: &dyn ToString| NoProgram(NOEXEC, e.to_string());
-    let mut store = Store::new(engine, proc);
-    store.limiter(|p| &mut p.limits);
-    let module = Module::new(engine, wasm).map_err(|e| problem(&e))?;
-    let mut linker = <Linker<Proc>>::new(engine);
-    define(&mut linker).map_err(|e| problem(&e))?;
-
-    // Anything else the module imports gets a stub that returns ENOSYS, so a program that only
-    // mentions a feature (sockets, say) still loads.
-    for imp in module.imports() {
-        if let ExternType::Func(ty) = imp.ty() {
-            let ty = ty.clone();
-            // Fails with "duplicate definition" for the functions we do implement; that is fine.
-            let _ = linker.func_new(imp.module(), imp.name(), ty, |_c, _params, results| {
-                for r in results.iter_mut() {
-                    *r = match r {
-                        Val::I64(_) => Val::I64(NOSYS as i64),
-                        _ => Val::I32(NOSYS),
-                    };
-                }
-                Ok(())
-            });
-        }
-    }
-
-    let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| problem(&e))?;
-    let start = instance.get_typed_func::<(), ()>(&store, "_start").map_err(|_| problem(&"it has no `_start`"))?;
-    let memory = match instance.get_memory(&store, "memory") {
-        Some(m) => m,
-        None => Memory::new(&mut store, MemoryType::new(0, Some(0))).map_err(|e| problem(&e))?,
-    };
-    Ok((store, start, memory))
-}
 
 #[cfg(test)]
 mod tests {
