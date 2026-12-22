@@ -4,15 +4,22 @@ extern crate alloc;
 extern crate std;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod ahci;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod ata;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod blocks;
 pub mod console;
 pub mod fbcon;
 pub mod files;
 pub mod host;
 pub mod keys;
+pub mod memory;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod ne2k;
 pub mod net;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod nvme;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod pc;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

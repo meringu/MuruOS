@@ -33,8 +33,8 @@ two
   what you choose with a passphrase, and sends what changed to another computer. If the power fails, files are as they were at the last `sync`, which happens
   whenever all programs wait. [How it works](docs/files.md)
 
-Disks and network cards can be virtio, which virtual machines have, and on PCs also IDE disks and an NE2000 card. There is no
-driver yet for SATA, NVMe, USB or SD cards, USB keyboards or other network cards. It hasn't been tried on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
+Disks and network cards can be virtio, which virtual machines have, and on PCs also NVMe, SATA and IDE disks and an NE2000
+card. There is no driver yet for USB or SD cards, USB keyboards or other network cards. It hasn't been tried on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
 
 ## Build and run
 

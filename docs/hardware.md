@@ -14,9 +14,9 @@ sudo dd if=target/images/muruos-x86_64-uefi.img of=/dev/sdX bs=4M conv=fsync   #
 - Legacy/CSM machine: use the `bios` image.
 - Output: the firmware framebuffer, mirrored to COM1 (115200 8N1) if the machine has one.
 - Input: PS/2 keyboard, or the serial port. A USB keyboard works only where the firmware emulates PS/2 after boot.
-- Files are kept only on a disk at the old IDE ports, which has to be made for MuruOS: `cargo xtask disk
-  home.img`, then `dd` as above. This erases that disk. SATA, NVMe and USB disks have no driver yet.
-  In a virtual machine, use a virtio disk.
+- Files are kept on an NVMe, SATA (AHCI), virtio or IDE disk, which has to be made for MuruOS: `cargo xtask disk home.img`,
+  then `dd` as above. This erases that disk. USB disks have no driver yet. MuruOS writes only to disks that were made like
+  this.
 - Try it first in QEMU: `cargo xtask run` (or `--bios`); `cargo xtask test-boot` is the scripted check.
 
 ## Raspberry Pi 3 / Zero 2 W / 4 / 400 / CM4

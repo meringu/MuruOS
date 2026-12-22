@@ -26,6 +26,14 @@ impl Function {
         self.set(4, self.get(4) & 0xffff | 0x407);
     }
 
+    /// Where part `n` of its memory is, as the firmware has decided. `None` if there is none, or if it has ports instead.
+    pub fn memory(&self, n: u32) -> Option<u64> {
+        let low = self.get(0x10 + n * 4);
+        let high = if low & 6 == 4 { self.get(0x14 + n * 4) } else { 0 };
+        let address = (low & !15) as u64 | (high as u64) << 32;
+        (low & 1 == 0 && address != 0).then_some(address)
+    }
+
     /// Where the capabilities of one kind are in the configuration
     pub fn capabilities(&self, kind: u32) -> Vec<u32> {
         let mut found = Vec::new();
@@ -46,6 +54,11 @@ impl Function {
         }
         found
     }
+}
+
+/// All of one kind: its class, subclass and how to use it, a byte each
+pub fn of_class(class: u32) -> Vec<Function> {
+    all().into_iter().filter(|f| f.get(8) >> 8 == class).collect()
 }
 
 /// Everything on the first bus, and on those behind it

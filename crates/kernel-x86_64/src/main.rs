@@ -15,6 +15,7 @@ use bootloader_api::info::MemoryRegionKind;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
+use muru_core::ahci;
 use muru_core::ata;
 use muru_core::console::Console;
 use muru_core::fbcon::{Framebuffer, PixelFormat};
@@ -22,6 +23,7 @@ use muru_core::files::Disk;
 use muru_core::host::Host;
 use muru_core::ne2k;
 use muru_core::net::Card;
+use muru_core::nvme;
 use muru_core::pc::{self, Clock};
 use muru_core::process::Kernel;
 use muru_core::virtio::Bus;
@@ -93,6 +95,8 @@ impl Host for X86Host {
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         let mut disks = ata::find();
+        disks.extend(ahci::find());
+        disks.extend(nvme::find());
         disks.extend(Bus::Pci.disks());
         disks
     }
@@ -143,7 +147,7 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
     let size = ((region.end - region.start) as usize).min(2 << 30);
     let start = (offset + region.start) as usize;
     unsafe { ALLOCATOR.lock().init(start as *mut u8, size) };
-    muru_core::virtio::set_memory(start, size, region.start as usize);
+    muru_core::memory::set(start, size, region.start as usize);
 
     println!("MuruOS 0.3 on x86_64: {} MiB heap", size >> 20);
 

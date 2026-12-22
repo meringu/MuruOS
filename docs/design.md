@@ -9,7 +9,7 @@ another one or of the kernel.
 
 | Folder | |
 |---|---|
-| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), the network (`net`), IDE disks (`ata`), a network card (`ne2k`), virtio devices (`virtio`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), the network (`net`), disks (`ata`, `ahci`, `nvme`), a network card (`ne2k`), virtio devices (`virtio`), what is on PCI (`pci`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/fs` | `muru-fs`, the file system; [files.md](files.md) |
 | `crates/crypto` | `muru-crypto`, random numbers and TLS |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
@@ -58,7 +58,8 @@ too. The image that the kernel starts with is unpacked onto the disk once for ea
 
 - **Devices.** `/dev` has `null`, `zero`, `random`, `urandom` and `tty`.
 - **Memory.** A cache of 1/16 of the memory, at most 64 MB, has the blocks that were used last.
-- **Drivers.** `ata` for the IDE ports of PCs, which QEMU and v86 have, and `virtio` for virtual machines.
+- **Drivers.** `ata` for the IDE ports of PCs, which QEMU and v86 have, `virtio` for virtual machines, `nvme`, and `ahci` for
+  SATA. Each waits until the disk has done one request before it sends the next.
 - **The website** gives v86 a disk of 1 GB and stores the parts of it that were written in the browser's IndexedDB. A second
   tab gets an empty disk that isn't stored.
 
@@ -101,7 +102,7 @@ configuration of the device, because their memory can be far above 4 GB. The ker
 
 ## Missing
 
-1. **More disks.** SD cards on the Pi, NVMe and AHCI on PCs. FAT32, to exchange files with other systems.
+1. **More disks.** SD cards on the Pi, and USB. FAT32, to exchange files with other systems.
 2. **More of the network.** IPv6, and drivers for the cards of real computers. The Pi 3 needs USB for it, the
    Pi 4 a driver of its own.
 3. **USB keyboards.** PCs read PS/2, which many BIOS machines also imitate for USB. A Pi has only the serial port.

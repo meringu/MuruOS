@@ -236,7 +236,8 @@ fn virtio(bus: &str, disks: &[String]) -> Vec<String> {
     args
 }
 
-/// With a BIOS it is an older computer, with IDE disks and an NE2000. With UEFI it is a virtual machine with virtio.
+/// With a BIOS it is an older computer, with IDE disks and an NE2000. With UEFI it is a newer one: the first disk for files is
+/// NVMe with blocks of 4096 bytes, the second SATA, and the network virtio.
 fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, disks: &[String]) -> Vec<String> {
     let mut args: Vec<String> = vec!["-m".into(), "512M".into(), "-serial".into(), serial.into(), "-no-reboot".into()];
     if !display {
@@ -250,7 +251,14 @@ fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, disks: &[String]
         args.extend(drives(disks));
     } else {
         args.extend(drives(&disks[..1]));
-        args.extend(virtio("pci", &disks[1..]));
+        args.extend(virtio("pci", &[]));
+        let homes =
+            [("nvme,serial=home,logical_block_size=4096,physical_block_size=4096", ""), ("ide-hd", ",bus=sata.0")];
+        args.extend(["-device".into(), "ahci,id=sata".into()]);
+        for (n, (disk, (device, bus))) in disks[1..].iter().zip(homes).enumerate() {
+            args.extend(["-drive".into(), format!("if=none,id=home{n},format=raw,file={disk}")]);
+            args.extend(["-device".into(), format!("{device},drive=home{n}{bus}")]);
+        }
     }
     args
 }
@@ -344,8 +352,12 @@ fn qemu_i386(elf: &Path, homes: &[&Path], serial: &str) -> Command {
     qemu("qemu-system-i386", &[(elf, "/kernel.elf")], homes, |files, disks| {
         let mut args: Vec<String> =
             ["-m", "512M", "-display", "none", "-no-reboot", "-serial", serial].map(String::from).into();
+        // As on the website, but the second disk is virtio.
         args.extend(network("ne2k_pci"));
-        args.extend(drives(disks));
+        args.extend(drives(&disks[..disks.len().min(1)]));
+        for disk in disks.iter().skip(1) {
+            args.extend(["-drive".into(), format!("if=virtio,format=raw,file={disk}")]);
+        }
         args.extend(["-kernel".into(), files[0].clone()]);
         args
     })

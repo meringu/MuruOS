@@ -2,12 +2,13 @@
 //! RISC-V, and on PCI in a PC. The kernel asks them whether something is done.
 
 use crate::files::{Disk, DiskError};
+use crate::memory::{finish_writes, physical, Registers};
 use crate::net::Card;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::{fence, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, Ordering};
 
 const NETWORK: u32 = 1;
 const DISK: u32 = 2;
@@ -25,7 +26,7 @@ impl Bus {
     fn find(&self, kind: u32) -> Vec<Device> {
         match *self {
             Bus::Memory { first, step, places } => (0..places)
-                .map(|n| Registers(first + n * step))
+                .map(|n| Fixed(Registers::new(first + n * step)))
                 .filter(|r| r.kind() == Some(kind))
                 .map(Device::Memory)
                 .collect(),
@@ -51,40 +52,9 @@ impl Bus {
     }
 }
 
-/// Where the memory is that the kernel gives out: its address here, how long it is, and by how much its physical address is
-/// lower. A kernel for which both are the same doesn't set it.
-static START: AtomicUsize = AtomicUsize::new(0);
-static LEN: AtomicUsize = AtomicUsize::new(usize::MAX);
-static LOWER: AtomicUsize = AtomicUsize::new(0);
-
-pub fn set_memory(start: usize, len: usize, physical: usize) {
-    START.store(start, Ordering::Relaxed);
-    LEN.store(len, Ordering::Relaxed);
-    LOWER.store(start - physical, Ordering::Relaxed);
-}
-
-/// The address that a device uses for this one. `None` if it isn't in the memory that the kernel gives out.
-fn physical(address: usize) -> Option<u64> {
-    let at = address.checked_sub(START.load(Ordering::Relaxed))?;
-    (at < LEN.load(Ordering::Relaxed)).then(|| (address - LOWER.load(Ordering::Relaxed)) as u64)
-}
-
-/// Makes what was written to memory visible to a device, before it is told to look.
-fn finish_writes() {
-    fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("dsb sy")
-    };
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("fence iorw, iorw")
-    };
-}
-
 #[derive(Clone, Copy)]
 enum Device {
-    Memory(Registers),
+    Memory(Fixed),
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Pci(pci::Device),
 }
@@ -136,9 +106,9 @@ impl Device {
 
 /// A device whose registers are in memory
 #[derive(Clone, Copy)]
-struct Registers(usize);
+struct Fixed(Registers);
 
-impl Registers {
+impl Fixed {
     const MAGIC: usize = 0x00;
     const VERSION: usize = 0x04;
     const KIND: usize = 0x08;
@@ -156,60 +126,51 @@ impl Registers {
     const SHARED: [usize; 3] = [0x80, 0x90, 0xa0];
     const ABOUT: usize = 0x100;
 
-    fn get(&self, at: usize) -> u32 {
-        unsafe { read_volatile((self.0 + at) as *const u32) }
-    }
-
-    fn set(&self, at: usize, value: u32) {
-        unsafe { write_volatile((self.0 + at) as *mut u32, value) }
-    }
-
     fn kind(&self) -> Option<u32> {
-        (self.get(Self::MAGIC) == 0x7472_6976 && self.get(Self::VERSION) == 2).then(|| self.get(Self::KIND))
+        (self.0.get(Self::MAGIC) == 0x7472_6976 && self.0.get(Self::VERSION) == 2).then(|| self.0.get(Self::KIND))
     }
 
     fn status(&self) -> u32 {
-        self.get(Self::STATUS)
+        self.0.get(Self::STATUS)
     }
 
     fn set_status(&self, status: u32) {
-        self.set(Self::STATUS, status)
+        self.0.set(Self::STATUS, status)
     }
 
     fn offered(&self, part: u32) -> u32 {
-        self.set(Self::OFFERED_PART, part);
-        self.get(Self::OFFERED)
+        self.0.set(Self::OFFERED_PART, part);
+        self.0.get(Self::OFFERED)
     }
 
     fn want(&self, part: u32, features: u32) {
-        self.set(Self::WANTED_PART, part);
-        self.set(Self::WANTED, features);
+        self.0.set(Self::WANTED_PART, part);
+        self.0.set(Self::WANTED, features);
     }
 
     fn about(&self, at: usize) -> u32 {
-        self.get(Self::ABOUT + at)
+        self.0.get(Self::ABOUT + at)
     }
 
     /// Gives how to tell the device about new requests. `None` if the queue would be too long for it.
     fn queue(&self, number: u32, shared: [u64; 3]) -> Option<Bell> {
-        self.set(Self::QUEUE, number);
-        if self.get(Self::QUEUE_MOST) < SIZE as u32 {
+        self.0.set(Self::QUEUE, number);
+        if self.0.get(Self::QUEUE_MOST) < SIZE as u32 {
             return None;
         }
-        self.set(Self::QUEUE_SIZE, SIZE as u32);
+        self.0.set(Self::QUEUE_SIZE, SIZE as u32);
         for (at, address) in Self::SHARED.into_iter().zip(shared) {
-            self.set(at, address as u32);
-            self.set(at + 4, (address >> 32) as u32);
+            self.0.set_long(at, address);
         }
-        self.set(Self::QUEUE_READY, 1);
-        Some(Bell::Memory(self.0 + Self::NOTIFY))
+        self.0.set(Self::QUEUE_READY, 1);
+        Some(Bell::Memory(self.0, Self::NOTIFY))
     }
 }
 
 /// Where the number of a queue is written after new requests were added to it
 #[derive(Clone, Copy)]
 enum Bell {
-    Memory(usize),
+    Memory(Registers, usize),
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Pci(pci::Window, u32),
 }
@@ -217,7 +178,7 @@ enum Bell {
 impl Bell {
     fn ring(&self, queue: u32) {
         match *self {
-            Bell::Memory(at) => unsafe { write_volatile(at as *mut u32, queue) },
+            Bell::Memory(registers, at) => registers.set(at, queue),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Bell::Pci(window, at) => window.set(at, 2, queue),
         }

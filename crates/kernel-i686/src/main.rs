@@ -13,12 +13,14 @@ use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
+use muru_core::ahci;
 use muru_core::ata;
 use muru_core::console::Console;
 use muru_core::files::Disk;
 use muru_core::host::Host;
 use muru_core::ne2k;
 use muru_core::net::Card;
+use muru_core::nvme;
 use muru_core::pc::{self, Clock};
 use muru_core::process::Kernel;
 use muru_core::virtio::Bus;
@@ -97,6 +99,8 @@ impl Host for I686Host {
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         let mut disks = ata::find();
+        disks.extend(ahci::find());
+        disks.extend(nvme::find());
         disks.extend(Bus::Pci.disks());
         disks
     }
