@@ -33,20 +33,23 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, disk
   program) or until its share of about two million instructions is used up. Then the next one runs. When all of them wait,
   the processor sleeps until an interrupt.
 - The programs of a pipeline run at the same time.
-- Ctrl-C ends the programs that the shell waits for, but not the shell.
+- Ctrl-C ends the programs that the shell waits for, but not the shell. Ctrl-Z stops them: they get no turns until `fg` or
+  `bg`. Programs in the background don't get keys.
+- A signal ends a program, unless it has asked for signals: then it reads them like a file, a byte for each. There are no
+  handlers that interrupt what it does.
 - A removed file stays readable for the programs that have it open.
 
 ## Decisions
 
 - **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
 - **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
-- **One file per program.** Those in Murulang take 450 KB together at most, which a test checks, so they don't need to
+- **One file per program.** Those in Murulang take 500 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
   and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor about 15.
-- **The shell is an ordinary program.** It needs `spawn`, `wait` and `pipe`, which WASI lacks, so those are in a module of
+- **The shell is an ordinary program.** It needs `spawn`, `wait`, `signal` and `pipe`, which WASI lacks, so those are in a module of
   our own, `muruos`.
-- **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C and ctrl-D), so that it is the same for every
+- **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C, ctrl-Z and ctrl-D), so that it is the same for every
   program and on every console. The shell asks for single keys and edits its line itself.
 - **Memory.** On x86 the kernel uses the largest free region that the boot loader reports. On aarch64 it is always the
   256 MB after the kernel, and on riscv64 the first 256 MB of the machine.
@@ -108,5 +111,4 @@ configuration of the device, because their memory can be far above 4 GB. The ker
 3. **USB keyboards.** PCs read PS/2, which many BIOS machines also imitate for USB. A Pi has only the serial port.
 4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.
 5. **Raspberry Pi 5**, and asking a Pi how much memory it has.
-6. **Jobs in the background** (`&`) in the shell.
-7. **A Murulang compiler in Murulang.**
+6. **A Murulang compiler in Murulang.**

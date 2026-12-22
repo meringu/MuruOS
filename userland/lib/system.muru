@@ -5,10 +5,22 @@ import std/io
 import std/list
 
 # Starts a program: its file, its arguments and environment with a `\0` after each, and what it reads from, writes to and
-# writes errors to. Gives its number, or below 0 the number of a problem.
-host spawn! : (bytes, bytes, bytes, i32, i32, i32) -> i32 from "muruos"
-# Waits for a program to end, and gives its status
-host wait! : i32 -> i32 from "muruos"
+# writes errors to. The last one is whether it runs in the background, where it gets no keys. Gives its number, or below 0
+# the number of a problem.
+host spawn! : (bytes, bytes, bytes, i32, i32, i32, bool) -> i32 from "muruos"
+# Waits for a program to end, and gives its status, or below 0 why there is none. The second number is 0 to wait until it has
+# ended, 1 to wait also until ctrl-Z stops it, and 2 to only ask.
+host wait! : (i32, i32) -> i32 from "muruos"
+# Sends a signal to a program and to those that it has started
+host signal! : (i32, i32) -> i32 from "muruos"
+# Brings a program to the foreground, or puts it into the background
+host front! : (i32, bool) -> i32 from "muruos"
+# Gives the number of a stream with a line for each program
+host programs! : i32 from "muruos"
+# The number of this program
+host id! : i32 from "muruos"
+# From now on, signals don't end this program. Gives the number of a stream that has a byte for each.
+host signals! : i32 from "muruos"
 # Makes a pipe, and gives the end to read from. The number after it is the end to write to.
 host pipe! : i32 from "muruos"
 # Whether keys come one at a time, as they are pressed, or in lines that can be edited first
@@ -30,8 +42,15 @@ host poweroff! : () from "muruos"
 host ask_storage! : bytes -> i32 from "muruos"
 
 export start! : (bytes, [bytes], [bytes], (io.Stream, io.Stream, io.Stream)) -> Result(i32)
-start!(path, args, environment, (io.Stream(input), io.Stream(output), io.Stream(errors))) =
-  id = spawn!(path, ended(args, ""), ended(environment, ""), input, output, errors)
+start!(path, args, environment, streams) = launch!(path, args, environment, streams, false)
+
+# The same in the background, where the program gets no keys
+export start_behind! : (bytes, [bytes], [bytes], (io.Stream, io.Stream, io.Stream)) -> Result(i32)
+start_behind!(path, args, environment, streams) = launch!(path, args, environment, streams, true)
+
+launch! : (bytes, [bytes], [bytes], (io.Stream, io.Stream, io.Stream), bool) -> Result(i32)
+launch!(path, args, environment, (io.Stream(input), io.Stream(output), io.Stream(errors)), behind) =
+  id = spawn!(path, ended(args, ""), ended(environment, ""), input, output, errors, behind)
   if id >= 0 then Ok(id) else Error(if id == -45 then "Not a program" else "Can't be started")
 
 ended : ([bytes], bytes) -> bytes
@@ -39,7 +58,75 @@ ended([], out) = out
 ended([text, ..rest], out) = ended(rest, out ++ text ++ "\0")
 
 export finish! : i32 -> i32
-finish!(id) = wait!(id)
+finish!(id) = wait!(id, 0)
+
+# How a program is: ended with a status, stopped by ctrl-Z, still running, or not known because ctrl-C was pressed
+type State = Ended(i32) | Stopped | Runs | Unknown
+
+# Waits until a program has ended or is stopped
+export watch! : i32 -> State
+watch!(id) = state(wait!(id, 1))
+
+# Only asks how a program is
+export look! : i32 -> State
+look!(id) = state(wait!(id, 2))
+
+state : i32 -> State
+state(-2) = Stopped
+state(-3) = Runs
+state(-4) = Unknown
+state(-1) = Ended(127)
+state(n) = Ended(n)
+
+# Sends a signal to a program and to those that it has started
+export send! : (i32, i32) -> Result(())
+send!(id, number) =
+  match signal!(id, number)
+    0 -> Ok(())
+    -28 -> Error("There is no such signal")
+    _ -> Error("There is no such program")
+
+export to_front! : (i32, bool) -> ()
+to_front!(id, front) =
+  _ = front!(id, front)
+  ()
+
+export own_id! : i32
+own_id! = id!
+
+# After this, signals don't end this program, but for number 9. The stream has a byte for each one that comes.
+export take_signals! : io.Stream
+take_signals! = io.Stream(signals!)
+
+# The state is `R` for one that runs, `S` for one that waits, and `T` for a stopped one.
+type Program =
+  Program(id : i32, parent : i32, behind : bool, milliseconds : i64, kilobytes : i64, state : bytes, command : bytes)
+
+export all_programs! : [Program]
+all_programs! =
+  stream = io.Stream(programs!)
+  text = io.read_all!(stream)
+  io.close!(stream)
+  match text
+    Ok(lines) -> list.map(bytes.lines(lines), program)
+    Error(_) -> []
+
+program : bytes -> Program
+program(line) =
+  match bytes.split(line, '\t')
+    [id, parent, behind, time, size, state, command] ->
+      Program(i32(number(id)), i32(number(parent)), behind == "1", number(time), number(size), state, command)
+    _ -> Program(0, 0, false, 0, 0, "", line)
+
+number : bytes -> i64
+number(text) =
+  match bytes.to_int(text)
+    Some(n) -> n
+    None -> 0
+
+# The signals by name
+export signal_names : [(bytes, i32)]
+signal_names = [("HUP", 1), ("INT", 2), ("KILL", 9), ("USR1", 10), ("USR2", 12), ("TERM", 15), ("CONT", 18), ("STOP", 19), ("TSTP", 20)]
 
 # The end to read from, and the end to write to
 export pair! : (io.Stream, io.Stream)
@@ -112,16 +199,16 @@ secret_line!(before) =
       match typed(keys, before)
         More(text) -> secret_line!(text)
         Done(text) -> Some(text)
-        Stopped -> None
+        Refused -> None
 
-type Typed = More(bytes) | Done(bytes) | Stopped
+type Typed = More(bytes) | Done(bytes) | Refused
 
 typed : (bytes, bytes) -> Typed
 typed("", text) = More(text)
 typed([key, ..rest], text) =
   match key
     '\r' | '\n' -> Done(text)
-    3 | 4 -> Stopped
+    3 | 4 -> Refused
     8 | 127 -> typed(rest, without_last(text))
     _ -> typed(rest, text ++ byte(key))
 

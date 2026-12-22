@@ -9,6 +9,15 @@ use alloc::vec::Vec;
 /// Ctrl-D
 const END: u8 = 4;
 
+/// What a key does to the programs that run
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Press {
+    /// Ctrl-C
+    End,
+    /// Ctrl-Z
+    Stop,
+}
+
 #[derive(Default)]
 pub struct Tty {
     /// The line being typed.
@@ -39,7 +48,10 @@ impl Tty {
         // The shell shows whole lines when it gets to them.
         let mut stop = false;
         for key in early {
-            stop |= self.feed(key, &mut NoHost);
+            stop |= self.feed(key, &mut NoHost) == Some(Press::End);
+        }
+        if stop {
+            host.console_write(b"^C\n");
         }
         host.console_write(&self.line);
         stop
@@ -49,22 +61,22 @@ impl Tty {
         self.single_keys
     }
 
-    /// Handles a key. True for Ctrl-C, which stops the running programs.
-    pub fn feed(&mut self, key: u8, host: &mut dyn Host) -> bool {
+    /// Handles a key.
+    pub fn feed(&mut self, key: u8, host: &mut dyn Host) -> Option<Press> {
         if self.single_keys {
             self.ready.push_back(key);
-            return false;
+            return None;
         }
         match (self.escape, key) {
             (1, _) => {
                 self.escape = if key == b'[' { 2 } else { 0 };
-                return false;
+                return None;
             }
             (2, _) => {
                 if (0x40..=0x7e).contains(&key) {
                     self.escape = 0;
                 }
-                return false;
+                return None;
             }
             _ => {}
         }
@@ -86,7 +98,12 @@ impl Tty {
                 host.console_write(b"^C\n");
                 self.line.clear();
                 self.ready.clear();
-                return true;
+                return Some(Press::End);
+            }
+            0x1a => {
+                host.console_write(b"^Z\n");
+                self.line.clear();
+                return Some(Press::Stop);
             }
             0x1b => self.escape = 1,
             b'\t' | 0x20.. => {
@@ -95,7 +112,7 @@ impl Tty {
             }
             _ => {}
         }
-        false
+        None
     }
 
     /// Removes the last letter, which can be several bytes.

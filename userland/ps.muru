@@ -1,0 +1,35 @@
+# ps: the programs that run. `&` before a command means that it is in the background.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/list
+
+main!(args) =
+  _ = tool.options!(args, "", "ps")
+  io.print!("   ID PARENT     TIME  MEMORY STATE    COMMAND\n")
+  list.each!(system.all_programs!, program =>
+    columns =
+      [
+        bytes.pad_left(bytes.from_int(i64(program.id)), 5),
+        bytes.pad_left(bytes.from_int(i64(program.parent)), 6),
+        bytes.pad_left(time(program.milliseconds), 8),
+        bytes.pad_left(tool.human(program.kilobytes * 1024), 7),
+        bytes.pad_right(state(program.state), 8),
+        (if program.behind then "& " else "") ++ program.command
+      ]
+    io.print!(bytes.join(columns, " ") ++ "\n"))
+  0
+
+# Seconds, with a tenth
+time : i64 -> bytes
+time(milliseconds) =
+  bytes.from_int(milliseconds / 1000) ++ "." ++ bytes.from_int(milliseconds % 1000 / 100) ++ "s"
+
+state : bytes -> bytes
+state(letter) =
+  match letter
+    "R" -> "runs"
+    "S" -> "waits"
+    _ -> "stopped"

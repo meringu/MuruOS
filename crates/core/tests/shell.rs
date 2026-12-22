@@ -54,9 +54,9 @@ impl Host for TestHost {
         if self.early {
             self.input.pop_front()
         } else {
-            // Ctrl-C also comes while programs run.
+            // Ctrl-C and ctrl-Z also come while programs run.
             self.busy += 1;
-            if self.busy > 5000 && self.input.front() == Some(&3) {
+            if self.busy > 5000 && matches!(self.input.front(), Some(3 | 0x1a)) {
                 self.busy = 0;
                 return self.input.pop_front();
             }
@@ -221,9 +221,132 @@ fn status_and_lists() {
     ]);
     assert_eq!(o, "recovered\nok\n0\nmush: nosuchcmd: command not found\n127\n1\n");
     assert_eq!(typed(&["/bin/mush", "-c", "exit 7"], "").1, 7);
-    for wrong in ["echo a |", "| cat", "&& x", "echo 'a", "echo >", "echo & "] {
+    for wrong in ["echo a |", "| cat", "&& x", "echo 'a", "echo >", "& x", "f() {", "case x in", "echo $((1 +"] {
         assert_eq!(run(&["echo not run", wrong]).lines().count(), 1, "{wrong}");
     }
+}
+
+#[test]
+fn functions() {
+    let o = run(&[
+        "greet() { echo hello $1; return 3; echo no; }",
+        "greet world; echo $?",
+        "f() { local x=2; y=3; echo $x $# \"$@\"; }",
+        "x=1; f a 'b c'; echo $x $y",
+        "count() {",
+        "  if [ $1 -gt 0 ]; then echo $1; count $(($1 - 1)); fi",
+        "}",
+        "count 3 | tac",
+        "greet file > out; cat out; which greet",
+        "echo $(greet inside)",
+        "unset greet; greet",
+    ]);
+    let expected = "hello world\n3\n2 2 a b c\n1 3\n1\n2\n3\nhello file\ngreet: a function\nhello inside\n\
+                    mush: greet: command not found\n";
+    assert_eq!(o, expected);
+}
+
+#[test]
+fn case_loops_and_groups() {
+    let o = run(&[
+        "for f in a.txt b.rs c7 d; do case $f in *.txt|*.md) echo text;; *.rs) echo rust;; c[0-9]) echo digit;; *) echo other;; esac; done",
+        "for i in 1 2 3 4 5; do if [ $i = 2 ]; then continue; fi; if [ $i = 4 ]; then break; fi; echo $i; done",
+        "for a in 1 2; do for b in 1 2; do if [ $b = 2 ]; then continue 2; fi; echo $a$b; done; done",
+        "{ echo one; echo two; } | wc -l",
+        "x=1; (x=2; cd /tmp; echo $x); echo $x; pwd",
+        "! true; echo $?; ! false && echo yes",
+    ]);
+    assert_eq!(o, "text\nrust\ndigit\nother\n1\n3\n11\n21\n      2\n2\n1\n/home\n1\nyes\n");
+}
+
+#[test]
+fn arithmetic() {
+    let o = run(&[
+        "x=5; echo $((x * 2 + 1)) $(( (1 + 2) * 3 )) $((7 / 2)) $((-7 % 3)) $((x > 3 && x < 5)) $((1 << 4 | 1))",
+        "i=0; while [ $i -lt 3 ]; do i=$((i + 1)); done; echo $i",
+        "echo $((1 / 0))",
+    ]);
+    let (first, rest) = o.split_once("\nmush: ").unwrap();
+    assert_eq!(first, "11 9 3 -1 0 17\n3");
+    assert!(rest.lines().count() <= 2, "{o}");
+}
+
+#[test]
+fn parts_of_variables() {
+    let o = run(&[
+        "f=a/b.tar.gz; echo ${f##*/} ${f%.*} ${f%%.*} ${f#*/} ${#f}",
+        "echo ${nothing:-default} ${f:+set} [${nothing:+set}]",
+    ]);
+    assert_eq!(o, "b.tar.gz a/b.tar a/b b.tar.gz 10\ndefault set []\n");
+}
+
+#[test]
+fn read_takes_a_line() {
+    let o = run(&[
+        "printf 'one two three\\nfour\\n' > f",
+        "while read a b; do echo \"$b,$a\"; done < f",
+        "echo x y | { read v; echo \"<$v>\"; }",
+        "read v < /dev/null; echo $?",
+    ]);
+    assert_eq!(o, "two three,one\n,four\n<x y>\n1\n");
+}
+
+#[test]
+fn redirects_of_errors() {
+    let o = run(&[
+        "ls nope > out 2>&1; wc -l < out",
+        "ls nope 2>&1 | wc -l",
+        "echo wrong >&2 | cat",
+        "ls nope &> both; wc -l < both",
+    ]);
+    assert_eq!(o, "      1\n      1\nwrong\n      1\n");
+}
+
+#[test]
+fn programs_in_the_background() {
+    let o = run(&[
+        "sleep 0.2 && echo later &",
+        "echo first",
+        "wait; echo $?",
+        "sleep 100 & p=$!",
+        "ps | grep -c '& sleep 100$'",
+        "kill $p; wait $p; echo $?",
+        "sleep 100 & kill -9 $!; wait $!; echo $?",
+        "(exit 7) & wait $!; echo $?",
+        "seq 3 | tac & wait",
+        "cat & wait; echo $?",
+        "kill 9999; kill -NOPE 1",
+    ]);
+    let expected = "first\nlater\n0\n1\n143\n137\n7\n3\n2\n1\n0\n";
+    assert!(o.starts_with(expected), "{o}");
+    assert_eq!(o[expected.len()..].lines().count(), 2, "{o}");
+}
+
+#[test]
+fn a_program_can_take_signals() {
+    let system = std::fs::read_to_string("../../userland/lib/system.muru").unwrap();
+    let program = "import \"lib/system.muru\"\nimport std/bytes\nimport std/io\nmain! =\n  signals = system.take_signals!\n  \
+                   io.print!(\"ready\\n\")\n  next!(signals)\nnext!(signals) =\n  match io.read_at_most!(signals, 1)\n    \
+                   Ok([15, ..]) -> 5\n    Ok([n, ..]) ->\n      io.print!(bytes.from_int(i64(n)) ++ \"\\n\")\n      \
+                   next!(signals)\n    _ -> 1\n";
+    let line = "muru build s.muru > /dev/null; ./s.wasm & sleep 0.1; kill -HUP $!; kill -INT $!; sleep 0.1; kill $!; \
+                wait $!; echo $?; ./s.wasm & sleep 0.1; kill -9 $!; wait $!; echo $?";
+    let files = [("lib/system.muru", system.as_str()), ("s.muru", program)];
+    let o = start_with(&["/bin/mush", "-c", line], "", false, &files).0;
+    assert_eq!(o, "ready\n1\n2\n5\nready\n137\n");
+}
+
+#[test]
+fn ctrl_z_stops_a_program() {
+    let o = typed(&["/bin/mush"], "sleep 1000\n\x1ajobs\nbg\njobs\nfg\n\x03echo status $?\nexit 4\n");
+    assert_eq!(o.1, 4, "{}", o.0);
+    for part in ["^Z", "[1] Stopped     sleep 1000", "[1] Running     sleep 1000", "^C", "status 130"] {
+        assert!(o.0.contains(part), "{part}: {}", o.0);
+    }
+    // Ctrl-C leaves what is in the background alone, and the end of a job is shown.
+    let o = typed(&["/bin/mush"], "sleep 1000 &\nsleep 500\n\x03jobs\nkill %1\ntrue\necho rest $(ps | wc -l)\nexit\n");
+    assert!(o.0.contains("[1] Running     sleep 1000"), "{}", o.0);
+    assert!(o.0.contains("[1] Status 143  sleep 1000"), "{}", o.0);
 }
 
 #[test]
@@ -587,7 +710,7 @@ fn ctrl_c_ends_programs() {
 
 #[test]
 fn files_stay_readable_after_rm() {
-    assert_eq!(run(&["seq 3 > f; cat f | (cat)"]).lines().count(), 1);
+    assert_eq!(run(&["seq 3 > f; cat f | (cat; rm f; cat f)"]), "1\n2\n3\ncat: f: No such file or directory\n");
     assert_eq!(run(&["seq 30000 > f", "cat f | sort -n | tail -1; rm f; touch g; cat g; ls"]), "30000\ng\n");
 }
 
@@ -647,6 +770,7 @@ fn programs_work() {
         ("echo a b c | wc; echo > e; wc -c e e", "      1       3       6\n      1 e\n      1 e\n      2 total\n"),
         ("echo Kia ora, world! | xxd", "00000000: 4b69 6120 6f72 612c 2077 6f72 6c64 210a  Kia ora, world!.\n"),
         ("which ls cd nope; sleep 0.01; true; echo $?", "/bin/ls\ncd: a command of the shell\n0\n"),
+        ("ps | cut -c1-12,31- | head -1", "   ID PARENTSTATE    COMMAND\n"),
         ("clear", "\x1b[2J\x1b[H"),
     ];
     for (line, want) in cases {
@@ -659,7 +783,7 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 7_000 && all < 450_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 500_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 

@@ -1,0 +1,132 @@
+# Whole numbers in the shell: what is between `$((` and `))`
+
+import std/bytes
+import std/list
+
+# The value, and what is left of the text
+type Read = Value(i64, bytes) | Wrong(bytes)
+
+# `variable` gives the text of a variable, which counts as 0 if it isn't a number.
+export value! : (bytes, bytes ->! bytes) -> Result(i64)
+value!(text, variable!) =
+  match choice!(text, variable!)
+    Wrong(why) -> Error(why)
+    Value(n, rest) ->
+      left = bytes.trim(rest)
+      if left == "" then Ok(n) else Error("`" ++ left ++ "` isn't expected in a calculation")
+
+# `a ? b : c`
+choice! : (bytes, bytes ->! bytes) -> Read
+choice!(text, variable!) =
+  match level!(text, 0, variable!)
+    Value(test, rest) if starts(rest, "?") ->
+      match choice!(after(rest, 1), variable!)
+        Value(yes, more) if starts(more, ":") ->
+          match choice!(after(more, 1), variable!)
+            Value(no, end) -> Value(if test != 0 then yes else no, end)
+            Wrong(why) -> Wrong(why)
+        Value(_, _) -> Wrong("there is no : after ?")
+        Wrong(why) -> Wrong(why)
+    result -> result
+
+# The signs, those that bind least first. A longer sign comes before one that it starts with.
+levels : [[bytes]]
+levels =
+  [["||"], ["&&"], ["|"], ["^"], ["&"], ["==", "!="], ["<=", ">=", "<", ">"], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]]
+
+level! : (bytes, i32, bytes ->! bytes) -> Read
+level!(text, n, variable!) =
+  if n == len(levels) then
+    one!(bytes.trim(text), variable!)
+  else
+    match level!(text, n + 1, variable!)
+      Value(left, rest) -> more!(left, bytes.trim(rest), n, variable!)
+      Wrong(why) -> Wrong(why)
+
+more! : (i64, bytes, i32, bytes ->! bytes) -> Read
+more!(left, text, n, variable!) =
+  match list.find(levels[n], sign => bytes.starts_with(text, sign) and not longer(text, sign))
+    None -> Value(left, text)
+    Some(sign) ->
+      match level!(after(text, len(sign)), n + 1, variable!)
+        Wrong(why) -> Wrong(why)
+        Value(right, rest) ->
+          if right == 0 and (sign == "/" or sign == "%") then Wrong("division by 0")
+          else more!(apply(left, sign, right), bytes.trim(rest), n, variable!)
+
+# `|` isn't the start of `||`, nor `<` of `<<`.
+longer : (bytes, bytes) -> bool
+longer(text, sign) =
+  len(sign) == 1 and len(text) > 1 and text[1] == sign[0] and bytes.find("|&<>", sign[0]) != None
+
+apply : (i64, bytes, i64) -> i64
+apply(a, sign, b) =
+  match sign
+    "||" -> truth(a != 0 or b != 0)
+    "&&" -> truth(a != 0 and b != 0)
+    "|" -> a | b
+    "^" -> a ^ b
+    "&" -> a & b
+    "==" -> truth(a == b)
+    "!=" -> truth(a != b)
+    "<=" -> truth(a <= b)
+    ">=" -> truth(a >= b)
+    "<" -> truth(a < b)
+    ">" -> truth(a > b)
+    "<<" -> a << b
+    ">>" -> a >> b
+    "+" -> a + b
+    "-" -> a - b
+    "*" -> a * b
+    "/" -> if b == -1 then 0 - a else a / b
+    _ -> a % b
+
+truth : bool -> i64
+truth(yes) = if yes then 1 else 0
+
+# A number, a variable, or something in parentheses
+one! : (bytes, bytes ->! bytes) -> Read
+one!("", _) = Wrong("a calculation isn't complete")
+one!("(" ++ rest, variable!) =
+  match choice!(rest, variable!)
+    Value(n, end) if starts(end, ")") -> Value(n, after(end, 1))
+    Value(_, _) -> Wrong("a ( has no )")
+    Wrong(why) -> Wrong(why)
+one!([sign, ..rest], variable!) if bytes.find("-+!~", sign) != None =
+  match one!(bytes.trim(rest), variable!)
+    Wrong(why) -> Wrong(why)
+    Value(n, end) ->
+      match sign
+        '-' -> Value(0 - n, end)
+        '!' -> Value(truth(n == 0), end)
+        '~' -> Value(n ^ -1, end)
+        _ -> Value(n, end)
+one!(text, variable!) =
+  n = word_end(text, 0)
+  word = slice(text, 0, n)
+  rest = slice(text, n, len(text))
+  if n == 0 then
+    Wrong("`" ++ text ++ "` isn't expected in a calculation")
+  else if bytes.is_digit(word[0]) then
+    match bytes.to_int(word)
+      Some(value) -> Value(value, rest)
+      None -> Wrong(word ++ " isn't a whole number")
+  else
+    match bytes.to_int(bytes.trim(variable!(word)))
+      Some(value) -> Value(value, rest)
+      None -> Value(0, rest)
+
+word_end : (bytes, i32) -> i32
+word_end(text, at) =
+  if at < len(text) and in_word(text[at]) then word_end(text, at + 1) else at
+
+in_word : i32 -> bool
+in_word(b) = bytes.is_digit(b) or b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
+
+starts : (bytes, bytes) -> bool
+starts(text, sign) = bytes.starts_with(bytes.trim(text), sign)
+
+after : (bytes, i32) -> bytes
+after(text, n) =
+  all = bytes.trim(text)
+  slice(all, n, len(all))

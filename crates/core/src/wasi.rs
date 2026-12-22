@@ -8,7 +8,7 @@ use crate::net::{Connection, Net, Settings};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
 use crate::tty::Tty;
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -107,7 +107,11 @@ pub enum Fd {
     /// A stream with a snapshot, to read or to write. `fd_sync` puts what was written in place.
     Send(Rc<RefCell<Box<Sending>>>),
     Receive(Rc<RefCell<Option<Box<Receiver>>>>),
+    /// The signals that the program got, a byte each
+    Signals(Signals),
 }
+
+pub type Signals = Rc<RefCell<VecDeque<u8>>>;
 
 /// An open file. Programs that got it from another one share the position in it.
 pub struct Open {
@@ -191,6 +195,11 @@ pub struct Proc {
     pub limits: StoreLimits,
     /// Descriptors that give an error where others would wait
     pub impatient: BTreeSet<i32>,
+    /// In the background: keys aren't for it.
+    pub behind: bool,
+    /// Where signals go, if it has asked for them. Without this they end it.
+    pub signals: Option<Signals>,
+    pub id: i32,
 }
 
 /// What a program waits for with `poll_oneoff`
@@ -230,7 +239,20 @@ pub enum Request {
     },
     Wait {
         id: i32,
+        until: Until,
     },
+    /// Sends a signal to a program and those that it has started. 0 only asks whether there is such a program.
+    Signal {
+        id: i32,
+        number: i32,
+    },
+    /// Brings a program to the foreground, or puts it into the background.
+    Front {
+        id: i32,
+        front: bool,
+    },
+    /// A list of all programs
+    Programs,
     Connect {
         to: Arc<Connection>,
     },
@@ -250,7 +272,18 @@ pub enum Request {
         args: Vec<String>,
         env: Vec<String>,
         fds: [i32; 3],
+        behind: bool,
     },
+}
+
+/// What waiting for a program is about
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Until {
+    Ended,
+    /// Or until ctrl-Z stops it
+    Stopped,
+    /// Only asks
+    Now,
 }
 
 impl core::fmt::Display for Request {
@@ -282,6 +315,9 @@ impl Proc {
             env,
             limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
             impatient: BTreeSet::new(),
+            behind: false,
+            signals: None,
+            id: 0,
         }
     }
 
@@ -306,6 +342,11 @@ impl Proc {
 
     pub fn fd(&self, fd: i32) -> Option<&Fd> {
         self.fds.get(usize::try_from(fd).ok()?)?.as_ref()
+    }
+
+    /// Gives a program a text to read.
+    pub fn answer_with(&mut self, text: &str) -> i32 {
+        self.alloc_fd(Fd::Text(text.into(), Rc::default()))
     }
 
     fn alloc_fd(&mut self, f: Fd) -> i32 {
@@ -348,13 +389,14 @@ impl Proc {
                 }
                 result.map(|_| data.len()).map_err(|e| errno(e).into())
             }
-            Fd::PipeRead(_) | Fd::Text(..) | Fd::Send(_) | Fd::Port(_) => Err(BADF.into()),
+            Fd::PipeRead(_) | Fd::Text(..) | Fd::Send(_) | Fd::Port(_) | Fd::Signals(_) => Err(BADF.into()),
             Fd::Dir { .. } => Err(ISDIR.into()),
         }
     }
 
     fn read_fd(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, Stop> {
         match self.fd(fd).ok_or(BADF)?.clone() {
+            Fd::Console if self.behind => Err(Stop::Later),
             Fd::Console => self.sys.tty.read(buf).ok_or(Stop::Later),
             Fd::PipeRead(end) => end.read(buf).ok_or(Stop::Later),
             Fd::Socket(c) => match &mut self.sys.net {
@@ -380,6 +422,15 @@ impl Proc {
                 let n = rest.len().min(buf.len());
                 buf[..n].copy_from_slice(&rest[..n]);
                 at.set(at.get() + n);
+                Ok(n)
+            }
+            Fd::Signals(all) => {
+                let mut all = all.borrow_mut();
+                let n = all.len().min(buf.len());
+                buf.iter_mut().zip(all.drain(..n)).for_each(|(to, from)| *to = from);
+                if n == 0 && !buf.is_empty() {
+                    return Err(Stop::Later);
+                }
                 Ok(n)
             }
             Fd::Send(s) => self.sys.fs.read_stream(&mut s.borrow_mut(), buf).map_err(|e| errno(e).into()),
@@ -432,7 +483,9 @@ impl Proc {
     fn ready(&mut self, fd: i32, write: bool) -> Option<Result<usize, i32>> {
         let Some(f) = self.fd(fd).cloned() else { return Some(Err(BADF)) };
         let ready = match (f, write) {
+            (Fd::Console, false) if self.behind => None,
             (Fd::Console, false) => self.sys.tty.ready(),
+            (Fd::Signals(all), false) => Some(all.borrow().len()).filter(|&n| n > 0),
             (Fd::PipeRead(end), false) => end.ready(),
             (Fd::PipeWrite(end), true) => end.ready(),
             (Fd::Socket(c) | Fd::Port(c), false) => self.sys.net.as_mut().and_then(|net| net.ready_to_read(&c)),
@@ -1086,6 +1139,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         }))
     })?;
     l.func_wrap(MURUOS, "raw", |mut c: C, on: i32| {
+        if c.data().behind {
+            return;
+        }
         let sys = &mut c.data_mut().sys;
         // The shell asks for the next command, so what an earlier Ctrl-C was for has ended.
         sys.interrupting &= on == 0;
@@ -1098,17 +1154,35 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         sys.host.console_write(b"Powering off.\n");
         sys.host.shutdown()
     })?;
-    l.func_wrap(MURUOS, "wait", |c: C, id: i32| ask(c, Request::Wait { id }))?;
+    l.func_wrap(MURUOS, "wait", |c: C, id: i32, how: i32| {
+        // 0 until it has ended, 1 also until ctrl-Z stops it, and 2 not at all
+        let until = match how {
+            0 => Until::Ended,
+            1 => Until::Stopped,
+            _ => Until::Now,
+        };
+        ask(c, Request::Wait { id, until })
+    })?;
+    l.func_wrap(MURUOS, "signal", |c: C, id: i32, number: i32| ask(c, Request::Signal { id, number }))?;
+    l.func_wrap(MURUOS, "front", |c: C, id: i32, on: i32| ask(c, Request::Front { id, front: on != 0 }))?;
+    l.func_wrap(MURUOS, "programs", |c: C| ask(c, Request::Programs))?;
+    l.func_wrap(MURUOS, "id", |c: C| -> i32 { c.data().id })?;
+    l.func_wrap(MURUOS, "signals", |mut c: C| -> i32 {
+        let p = c.data_mut();
+        let signals = p.signals.get_or_insert_default().clone();
+        p.alloc_fd(Fd::Signals(signals))
+    })?;
     l.func_wrap(
         MURUOS,
         "spawn",
-        |mut c: C, path: i32, pn: i32, args: i32, an: i32, env: i32, en: i32, i: i32, o: i32, e: i32| {
+        |mut c: C, path: i32, pn: i32, args: i32, an: i32, env: i32, en: i32, i: i32, o: i32, e: i32, behind: i32| {
             let asked = with(&mut c, |m, _| {
                 Some(Request::Spawn {
                     path: m.str(path, pn)?,
                     args: m.strings(args, an)?,
                     env: m.strings(env, en)?,
                     fds: [i, o, e],
+                    behind: behind != 0,
                 })
             });
             match asked {

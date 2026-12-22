@@ -95,9 +95,10 @@ mod muruos {
             input: i32,
             output: i32,
             errors: i32,
+            behind: i32,
         ) -> i32;
         #[link_name = "wait"]
-        fn host_wait(program: i32) -> i32;
+        fn host_wait(program: i32, how: i32) -> i32;
     }
 
     /// Starts a program on the same console or pipes as this one. Gives its number, or the number of the problem.
@@ -114,6 +115,7 @@ mod muruos {
                 0,
                 1,
                 2,
+                0,
             )
         };
         if program >= 0 {
@@ -125,7 +127,7 @@ mod muruos {
 
     #[cfg(target_arch = "wasm32")]
     pub fn wait(program: i32) -> i32 {
-        unsafe { host_wait(program) }
+        unsafe { host_wait(program, 0) }
     }
 
     // Only so that `cargo clippy --workspace` can look at this crate

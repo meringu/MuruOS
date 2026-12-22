@@ -1,12 +1,14 @@
 # The words and signs of the shell, and the commands that they make
 
+import std/bytes
 import std/list
 
-# A piece of a word: text as it is, `*` or `?`, the name of a variable, or commands whose output takes its place
-type Part = Text(bytes) | Wild(bytes) | Variable(bytes) | Output(bytes)
-# A word also has how many bytes of the text are left after it.
-type Token = Word([Part], i32) | Sign(bytes)
-# What it is (`<`, `>`, `>>`, `2>` or `2>>`), and the file
+# A piece of a word: text as it is, `*` or `?`, the name of a variable, commands whose output takes its place, a
+# calculation, or `${NAME:-TEXT}` and the like: the name, the sign and the text
+type Part = Text(bytes) | Wild(bytes) | Variable(bytes) | Output(bytes) | Sum(bytes) | Changed(bytes, bytes, bytes)
+# Both also have how many bytes of the text are left after them.
+type Token = Word([Part], i32) | Sign(bytes, i32)
+# What it is (`<`, `>`, `>>`, `2>`, `2>>`, `&>`, `2>&1` or `>&2`), and the file for all but the last two
 type Redirect = Redirect(bytes, [Part])
 # One program of a pipeline, or a command such as `for` with its text
 type Stage = Stage([[Part]], [Redirect]) | Block(Command, bytes, [Redirect])
@@ -18,6 +20,17 @@ type Command =
   | For(bytes, [[Part]], [Step])
   # What has to work, or not to work, before each turn
   | While(bool, [Step], [Step])
+  # A word, and for each case its patterns and what to do
+  | Case([Part], [([[Part]], [Step])])
+  # Between `{` and `}`
+  | Group([Step])
+  # Between `(` and `)`: the text, for a shell of its own
+  | Apart(bytes)
+  # The name of a function, what it does, and the text of all of it
+  | Function(bytes, [Step], bytes)
+  | Not(Command)
+  # With `&`: what it is, and its text
+  | Behind(Command, bytes)
 # A command, and what has to be before it: `;`, `&&` or `||`
 type Step = Step(bytes, Command)
 # A part that was read, and what is after it. Or what is wrong: `More` if more lines could make it right.
@@ -26,7 +39,7 @@ type Parsed(a) = Good(a, [Token]) | More(bytes) | Wrong(bytes)
 export parse : bytes -> Parsed([Step])
 parse(text) =
   match scan(text, [], false, [])
-    Good(_, tokens) -> steps(tokens, text, [], ";", [])
+    Good(_, tokens) -> steps(tokens, text, [], ";", len(text), [])
     More(why) -> More(why)
     Wrong(why) -> Wrong(why)
 
@@ -41,12 +54,17 @@ scan("#" ++ rest, _, false, out) =
 scan("~", _, false, out) = Good((), out ++ [Word([Variable("HOME")], 0)])
 scan(['~', next, ..rest], _, false, out) if next == '/' or next == ' ' or next == '\n' or next == ';' =
   scan(byte(next) ++ rest, [Variable("HOME")], true, out)
-scan("2>>" ++ rest, _, false, out) = scan(rest, [], false, out ++ [Sign("2>>")])
-scan("2>" ++ rest, _, false, out) = scan(rest, [], false, out ++ [Sign("2>")])
+scan("2>&1" ++ rest, _, false, out) = scan(rest, [], false, out ++ [Sign("2>&1", len(rest))])
+scan("2>>" ++ rest, _, false, out) = scan(rest, [], false, out ++ [Sign("2>>", len(rest))])
+scan("2>" ++ rest, _, false, out) = scan(rest, [], false, out ++ [Sign("2>", len(rest))])
+scan("1>" ++ rest, _, false, out) = scan(">" ++ rest, [], false, out)
 scan("&&" ++ rest, parts, started, out) = sign("&&", rest, parts, started, out)
+scan("&>" ++ rest, parts, started, out) = sign("&>", rest, parts, started, out)
 scan("||" ++ rest, parts, started, out) = sign("||", rest, parts, started, out)
+scan(";;" ++ rest, parts, started, out) = sign(";;", rest, parts, started, out)
+scan(">&2" ++ rest, parts, started, out) = sign(">&2", rest, parts, started, out)
 scan(">>" ++ rest, parts, started, out) = sign(">>", rest, parts, started, out)
-scan("&" ++ _, _, _, _) = Wrong("programs can't run in the background (&)")
+scan([b, ..rest], parts, started, out) if b == '&' or b == '(' or b == ')' = sign(byte(b), rest, parts, started, out)
 scan([b, ..rest], parts, started, out) if b == '|' or b == ';' or b == '<' or b == '>' or b == '\n' =
   sign(byte(b), rest, parts, started, out)
 scan("\\", _, _, _) = More("there is nothing after the last \\")
@@ -61,7 +79,7 @@ scan("\"" ++ rest, parts, _, out) = quoted(rest, add(parts, ""), out)
 scan("$(" ++ rest, parts, _, out) =
   match closing(rest, 0, 0)
     -1 -> More("a $( has no )")
-    n -> scan(slice(rest, n + 1, len(rest)), parts ++ [Output(slice(rest, 0, n))], true, out)
+    n -> scan(slice(rest, n + 1, len(rest)), parts ++ [output(slice(rest, 0, n))], true, out)
 scan("$" ++ rest, parts, _, out) =
   (part, more) = variable(rest)
   scan(more, parts ++ [part], true, out)
@@ -70,10 +88,16 @@ scan([b, ..rest], parts, _, out) = scan(rest, add(parts, byte(b)), true, out)
 
 sign : (bytes, bytes, [Part], bool, [Token]) -> Parsed(())
 sign(text, rest, parts, started, out) =
-  scan(rest, [], false, ended(parts, started, len(text) + len(rest), out) ++ [Sign(text)])
+  scan(rest, [], false, ended(parts, started, len(text) + len(rest), out) ++ [Sign(text, len(rest))])
 
 ended : ([Part], bool, i32, [Token]) -> [Token]
 ended(parts, started, left, out) = if started then out ++ [Word(parts, left)] else out
+
+# `$((...))` is a calculation.
+output : bytes -> Part
+output(text) =
+  n = len(text)
+  if n > 1 and text[0] == '(' and text[n - 1] == ')' then Sum(slice(text, 1, n - 1)) else Output(text)
 
 # Where the `)` is that ends `$(`. Those between quotes don't count.
 closing : (bytes, i32, i32) -> i32
@@ -97,7 +121,7 @@ quoted(['\\', b, ..rest], parts, out) if b == '"' or b == '\\' or b == '$' = quo
 quoted("$(" ++ rest, parts, out) =
   match closing(rest, 0, 0)
     -1 -> More("a $( has no )")
-    n -> quoted(slice(rest, n + 1, len(rest)), parts ++ [Output(slice(rest, 0, n))], out)
+    n -> quoted(slice(rest, n + 1, len(rest)), parts ++ [output(slice(rest, 0, n))], out)
 quoted("$" ++ rest, parts, out) =
   (part, more) = variable(rest)
   quoted(more, parts ++ [part], out)
@@ -119,11 +143,42 @@ variable : bytes -> (Part, bytes)
 variable("{" ++ rest) =
   match end_of(rest, '}', 0)
     -1 -> (Text("${"), rest)
-    n -> (Variable(slice(rest, 0, n)), slice(rest, n + 1, len(rest)))
-variable([b, ..rest]) if b == '?' or b == '#' or b == '@' or b >= '0' and b <= '9' = (Variable(byte(b)), rest)
+    n -> (changed(slice(rest, 0, n)), slice(rest, n + 1, len(rest)))
+variable([b, ..rest]) if b == '?' or b == '#' or b == '@' or b == '!' or b == '$' or b >= '0' and b <= '9' = (Variable(byte(b)), rest)
 variable(text) =
   n = name_end(text, 0)
   if n == 0 then (Text("$"), text) else (Variable(slice(text, 0, n)), slice(text, n, len(text)))
+
+# What is between `${` and `}`
+changed : bytes -> Part
+changed("#" ++ name) if name != "" = Changed(name, "len", "")
+changed(text) =
+  n = if text != "" and bytes.find("?#@!$", text[0]) != None then 1 else name_end(text, 0)
+  name = slice(text, 0, n)
+  match slice(text, n, len(text))
+    "" -> Variable(name)
+    ":-" ++ rest -> Changed(name, ":-", rest)
+    ":+" ++ rest -> Changed(name, ":+", rest)
+    "##" ++ rest -> Changed(name, "##", rest)
+    "#" ++ rest -> Changed(name, "#", rest)
+    "%%" ++ rest -> Changed(name, "%%", rest)
+    "%" ++ rest -> Changed(name, "%", rest)
+    _ -> Text("${" ++ text ++ "}")
+
+# Text in which only `$` means something, such as what is between `$((` and `))`
+export parts_of : bytes -> [Part]
+parts_of(text) = parts_after(text, [])
+
+parts_after : (bytes, [Part]) -> [Part]
+parts_after("", out) = out
+parts_after("$(" ++ rest, out) =
+  match closing(rest, 0, 0)
+    -1 -> add(out, "$(" ++ rest)
+    n -> parts_after(slice(rest, n + 1, len(rest)), out ++ [output(slice(rest, 0, n))])
+parts_after("$" ++ rest, out) =
+  (part, more) = variable(rest)
+  parts_after(more, out ++ [part])
+parts_after([b, ..rest], out) = parts_after(rest, add(out, byte(b)))
 
 export name_end : (bytes, i32) -> i32
 name_end(text, at) =
@@ -135,17 +190,19 @@ in_name(b) = b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b >= '0' and b <=
 end_of : (bytes, i32, i32) -> i32
 end_of(text, b, at) = if at >= len(text) then -1 else if text[at] == b then at else end_of(text, b, at + 1)
 
-# The commands up to one of the words in `ends`, or up to the end if there are none
-steps : ([Token], bytes, [bytes], bytes, [Step]) -> Parsed([Step])
-steps([], _, ends, before, out) =
+# The commands up to one of the words or signs in `ends`, or up to the end if there are none. `start` is how much of the text
+# is left where the commands begin that `&&` and `||` connect.
+steps : ([Token], bytes, [bytes], bytes, i32, [Step]) -> Parsed([Step])
+steps([], _, ends, before, _, out) =
   if before != ";" then More("there is no command after " ++ before)
   else if ends == [] then Good(out, [])
   else More("there is no `" ++ ends[len(ends) - 1] ++ "`")
-steps([Sign("\n"), ..rest], text, ends, before, out) = steps(rest, text, ends, before, out)
-steps([Sign(";"), ..rest], text, ends, before, out) =
-  if before == ";" then steps(rest, text, ends, before, out) else Wrong("there is no command after " ++ before)
-steps([Sign("&&" | "||"), ..], _, _, _, _) = Wrong("there is no command before && or ||")
-steps(tokens, text, ends, before, out) =
+steps([Sign("\n", left), ..rest], text, ends, before, start, out) =
+  steps(rest, text, ends, before, if before == ";" then left else start, out)
+steps([Sign(";", left), ..rest], text, ends, before, _, out) =
+  if before == ";" then steps(rest, text, ends, before, left, out) else Wrong("there is no command after " ++ before)
+steps([Sign("&&" | "||" | "&", _), ..], _, _, _, _, _) = Wrong("there is no command before &&, || or &")
+steps(tokens, text, ends, before, start, out) =
   if list.contains(ends, keyword(tokens)) then
     if before == ";" then Good(out, tokens) else Wrong("there is no command after " ++ before)
   else
@@ -155,46 +212,113 @@ steps(tokens, text, ends, before, out) =
       Good(command, rest) ->
         all = out ++ [Step(before, command)]
         match rest
-          [Sign(sign), ..more] -> steps(more, text, ends, if sign == "\n" then ";" else sign, all)
+          [Sign("&", left), ..more] ->
+            steps(more, text, ends, ";", left, behind(all, bytes.trim(slice(text, len(text) - start, len(text) - left - 1))))
+          [Sign("\n" | ";", left), ..more] -> steps(more, text, ends, ";", left, all)
+          [Sign(sign, _), ..more] if sign == "&&" or sign == "||" -> steps(more, text, ends, sign, start, all)
+          [Sign(_, _), ..] if list.contains(ends, keyword(rest)) -> Good(all, rest)
           [_, ..] -> Wrong("there is no ; before the next command")
-          [] -> steps([], text, ends, ";", all)
+          [] -> steps([], text, ends, ";", start, all)
+
+# The last command, and those that `&&` and `||` connect it to, run in the background.
+behind : ([Step], bytes) -> [Step]
+behind(all, text) =
+  n = chain_start(all, len(all) - 1)
+  command =
+    match slice(all, n, len(all))
+      [Step(_, one)] -> one
+      several -> Group(several)
+  slice(all, 0, n) ++ [Step(";", Behind(command, text))]
+
+chain_start : ([Step], i32) -> i32
+chain_start(all, n) =
+  match all[n]
+    Step(";", _) -> n
+    _ -> chain_start(all, n - 1)
+
+# The commands after the first token
+inside : ([Token], bytes, [bytes]) -> Parsed([Step])
+inside([first, ..rest], text, ends) = steps(rest, text, ends, ";", left_after(first), [])
+inside([], text, ends) = steps([], text, ends, ";", 0, [])
+
+left_after : Token -> i32
+left_after(Word(_, left)) = left
+left_after(Sign(_, left)) = left
 
 # The word that the tokens start with, if it is a single one without variables
 keyword : [Token] -> bytes
 keyword([Word([Text(text)], _), ..]) = text
+keyword([Sign(sign, _), ..]) if sign == "(" or sign == ")" or sign == ";;" = sign
 keyword(_) = ""
 
 pipeline : ([Token], bytes, [Stage]) -> Parsed(Command)
+pipeline([Word([Text("!")], _), ..rest], text, []) =
+  match pipeline(rest, text, [])
+    Good(command, after) -> Good(Not(command), after)
+    More(why) -> More(why)
+    Wrong(why) -> Wrong(why)
 pipeline(tokens, text, stages) =
   match stage(tokens, text)
     More(why) -> More(why)
     Wrong(why) -> Wrong(why)
-    Good(_, [Sign("|")]) -> More("there is no command after |")
-    Good(next, [Sign("|"), ..rest]) -> pipeline(without_ends(rest), text, stages ++ [next])
+    Good(_, [Sign("|", _)]) -> More("there is no command after |")
+    Good(next, [Sign("|", _), ..rest]) -> pipeline(without_ends(rest), text, stages ++ [next])
     Good(Block(command, _, []), rest) if stages == [] -> Good(command, rest)
     Good(next, rest) -> Good(Pipeline(stages ++ [next]), rest)
 
 without_ends : [Token] -> [Token]
-without_ends([Sign("\n"), ..rest]) = without_ends(rest)
+without_ends([Sign("\n", _), ..rest]) = without_ends(rest)
 without_ends(tokens) = tokens
 
 stage : ([Token], bytes) -> Parsed(Stage)
+stage([Word([Text(name)], left), Sign("(", _), Sign(")", _), ..rest], text) =
+  match without_ends(rest)
+    [Word([Text("{")], from), ..more] ->
+      match steps(more, text, ["}"], ";", from, [])
+        Good(body, [Word(_, end), ..after]) ->
+          whole = slice(text, len(text) - left - len(name), len(text) - end)
+          Good(Block(Function(name, body, whole), whole, []), after)
+        Good(_, _) -> Wrong("there is no }")
+        More(why) -> More(why)
+        Wrong(why) -> Wrong(why)
+    [] -> More("there is no { after " ++ name ++ "()")
+    _ -> Wrong("there is no { after " ++ name ++ "()")
 stage(tokens, text) =
   match keyword(tokens)
     "" -> simple(tokens, [], [])
-    "if" -> block(cases(slice(tokens, 1, len(tokens)), text, []), tokens, text)
+    "if" -> block(cases(tokens, text, []), tokens, text)
     "for" -> block(for_each(slice(tokens, 1, len(tokens)), text), tokens, text)
-    word if word == "while" or word == "until" ->
-      block(repeated(word == "while", slice(tokens, 1, len(tokens)), text), tokens, text)
-    word if list.contains(["then", "elif", "else", "fi", "do", "done"], word) ->
+    "case" -> block(case_of(slice(tokens, 1, len(tokens)), text), tokens, text)
+    "{" -> block(group(inside(tokens, text, ["}"])), tokens, text)
+    "(" ->
+      match inside(tokens, text, [")"])
+        Good(steps, rest) ->
+          between = slice(text, len(text) - left_after(tokens[0]), len(text) - left_after(rest[0]) - 1)
+          if steps == [] then Wrong("there is no command between ( and )")
+          else block(Good(Apart(between), rest), tokens, text)
+        More(why) -> More(why)
+        Wrong(why) -> Wrong(why)
+    word if word == "while" or word == "until" -> block(repeated(word == "while", tokens, text), tokens, text)
+    word if list.contains(["then", "elif", "else", "fi", "do", "done", "esac", "}", ")", ";;"], word) ->
       Wrong("there is nothing that this `" ++ word ++ "` belongs to")
     _ -> simple(tokens, [], [])
 
+group : Parsed([Step]) -> Parsed(Command)
+group(Good([], _)) = Wrong("there is no command between { and }")
+group(Good(steps, rest)) = Good(Group(steps), rest)
+group(More(why)) = More(why)
+group(Wrong(why)) = Wrong(why)
+
 # A command that ends with a word of its own, which `rest` still starts with, and the redirects after it
 block : (Parsed(Command), [Token], bytes) -> Parsed(Stage)
-block(Good(command, [Word(_, end), ..rest]), [Word([Text(first)], left), ..], text) =
+block(Good(command, [end, ..rest]), [first, ..], text) =
+  start =
+    match first
+      Word([Text(word)], left) -> left + len(word)
+      Sign(sign, left) -> left + len(sign)
+      Word(_, left) -> left
   match redirects(rest, [])
-    Good(files, after) -> Good(Block(command, slice(text, len(text) - left - len(first), len(text) - end), files), after)
+    Good(files, after) -> Good(Block(command, slice(text, len(text) - start, len(text) - left_after(end)), files), after)
     More(why) -> More(why)
     Wrong(why) -> Wrong(why)
 block(Wrong(why), _, _) = Wrong(why)
@@ -211,20 +335,19 @@ redirects(tokens, out) =
 
 cases : ([Token], bytes, [([Step], [Step])]) -> Parsed(Command)
 cases(tokens, text, before) =
-  match steps(tokens, text, ["then"], ";", [])
+  match inside(tokens, text, ["then"])
     More(why) -> More(why)
     Wrong(why) -> Wrong(why)
     Good(test, rest) ->
-      match steps(slice(rest, 1, len(rest)), text, ["elif", "else", "fi"], ";", [])
+      match inside(rest, text, ["elif", "else", "fi"])
         More(why) -> More(why)
         Wrong(why) -> Wrong(why)
         Good(body, end) ->
           all = before ++ [(test, body)]
-          after = slice(end, 1, len(end))
           match keyword(end)
-            "elif" -> cases(after, text, all)
+            "elif" -> cases(end, text, all)
             "else" ->
-              match steps(after, text, ["fi"], ";", [])
+              match inside(end, text, ["fi"])
                 Good(other, last) -> Good(If(all, other), last)
                 More(why) -> More(why)
                 Wrong(why) -> Wrong(why)
@@ -239,9 +362,43 @@ for_each([Word([Text(name)], _), Word([Text("in")], _), ..rest], text) =
 for_each(tokens, _) =
   if len(tokens) < 2 then More("`for` needs a name, `in` and words") else Wrong("`for` needs a name, `in` and words")
 
+# After `case`
+case_of : ([Token], bytes) -> Parsed(Command)
+case_of([Word(word, _), ..rest], text) =
+  match without_ends(rest)
+    [Word([Text("in")], _), ..more] -> choices(without_ends(more), text, word, [])
+    [] -> More("there is no `in`")
+    _ -> Wrong("there is no `in`")
+case_of([], _) = More("`case` needs a word and `in`")
+case_of(_, _) = Wrong("`case` needs a word and `in`")
+
+choices : ([Token], bytes, [Part], [([[Part]], [Step])]) -> Parsed(Command)
+choices([], _, _, _) = More("there is no `esac`")
+choices(tokens, text, word, out) =
+  if keyword(tokens) == "esac" then
+    Good(Case(word, out), tokens)
+  else
+    match patterns(if keyword(tokens) == "(" then slice(tokens, 1, len(tokens)) else tokens, [])
+      More(why) -> More(why)
+      Wrong(why) -> Wrong(why)
+      Good(all, rest) ->
+        match inside(rest, text, [";;", "esac"])
+          More(why) -> More(why)
+          Wrong(why) -> Wrong(why)
+          Good(body, end) ->
+            after = if keyword(end) == ";;" then without_ends(slice(end, 1, len(end))) else end
+            choices(after, text, word, out ++ [(all, body)])
+
+# The patterns of a case. What is left starts with the `)` after them.
+patterns : ([Token], [[Part]]) -> Parsed([[Part]])
+patterns([Word(parts, _), Sign("|", _), ..rest], out) = patterns(rest, out ++ [parts])
+patterns([Word(parts, _), ..rest], out) if keyword(rest) == ")" = Good(out ++ [parts], rest)
+patterns([] | [Word(_, _)], _) = More("there is no ) after the pattern")
+patterns(_, _) = Wrong("there is no ) after the pattern")
+
 repeated : (bool, [Token], bytes) -> Parsed(Command)
 repeated(wanted, tokens, text) =
-  match steps(tokens, text, ["do"], ";", [])
+  match inside(tokens, text, ["do"])
     Good(test, rest) -> looped(rest, text, body => While(wanted, test, body))
     More(why) -> More(why)
     Wrong(why) -> Wrong(why)
@@ -249,12 +406,12 @@ repeated(wanted, tokens, text) =
 # From `do` to `done`
 looped : ([Token], bytes, [Step] -> Command) -> Parsed(Command)
 looped([], _, _) = More("there is no `do`")
-looped([Sign("\n" | ";"), ..rest], text, command) = looped(rest, text, command)
+looped([Sign("\n" | ";", _), ..rest], text, command) = looped(rest, text, command)
 looped(tokens, text, command) =
   if keyword(tokens) != "do" then
     Wrong("there is no `do`")
   else
-    match steps(slice(tokens, 1, len(tokens)), text, ["done"], ";", [])
+    match inside(tokens, text, ["done"])
       Good(body, rest) -> Good(command(body), rest)
       More(why) -> More(why)
       Wrong(why) -> Wrong(why)
@@ -262,12 +419,14 @@ looped(tokens, text, command) =
 # A program with its arguments and redirects
 simple : ([Token], [[Part]], [Redirect]) -> Parsed(Stage)
 simple([Word(parts, _), ..rest], words, files) = simple(rest, words ++ [parts], files)
-simple([Sign(sign), Word(parts, _), ..rest], words, files) if is_file_sign([Sign(sign)]) =
+simple([Sign(sign, _), ..rest], words, files) if sign == "2>&1" or sign == ">&2" =
+  simple(rest, words, files ++ [Redirect(sign, [])])
+simple([Sign(sign, left), Word(parts, _), ..rest], words, files) if is_file_sign([Sign(sign, left)]) =
   simple(rest, words, files ++ [Redirect(sign, parts)])
 simple(tokens, words, files) =
   if is_file_sign(tokens) then
     match tokens
-      [Sign(sign), ..] -> Wrong("there is no file after " ++ sign)
+      [Sign(sign, _), ..] -> Wrong("there is no file after " ++ sign)
       _ -> Wrong("there is no file")
   else if words == [] and files == [] then
     Wrong("there is no command before |")
@@ -279,5 +438,5 @@ is_word([Word(_, _), ..]) = true
 is_word(_) = false
 
 is_file_sign : [Token] -> bool
-is_file_sign([Sign("<" | ">" | ">>" | "2>" | "2>>"), ..]) = true
+is_file_sign([Sign("<" | ">" | ">>" | "2>" | "2>>" | "&>", _), ..]) = true
 is_file_sign(_) = false

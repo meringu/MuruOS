@@ -77,11 +77,20 @@ for program in "$@"; do
 done
 ```
 
-- `if` with `elif` and `else`, `for NAME in WORDS`, `while` and `until` work as in other shells. There are no functions, no
-  `case`, no arithmetic (`$((1 + 1))`), and no programs in the background (`&`).
+- **Commands:** `if` with `elif` and `else`, `for NAME in WORDS`, `while`, `until`, `case`, `{ ...; }`, `( ... )` and `!`
+  work as in other shells, as do `break`, `continue`, `eval`, `shift` and `source`.
+- **Functions:** `greet() { echo hello $1; }`. `return` ends one, and `local NAME=VALUE` gives a variable its old value back
+  at the end. A function in a pipeline, with a redirect or in the background runs in a shell of its own.
+- **Variables:** `$((NAME * 2))` calculates with whole numbers of 64 bits. `${NAME:-other}` is for an empty variable, and
+  `${NAME:+other}` for one that isn't. `${#NAME}` is its length. `${NAME#PATTERN}` and `${NAME%PATTERN}` leave out the
+  shortest start or end that fits, `##` and `%%` the longest.
+- **Input and output:** `read NAME...` takes one line. Redirects are `<`, `>`, `>>`, `2>`, `&>`, `2>&1` and `>&2`.
+- **Background:** `COMMAND &` doesn't wait for the command, and `$!` is its number. `jobs`, `fg`, `bg`, `wait` and `kill` take
+  `%1` or such a number. Ctrl-Z stops the command in the foreground until `fg` or `bg`. `ps` lists all programs.
+- Not there: here-documents (`<<`), arrays, `trap` and `$IFS`.
 - A variable is always one word, even if it has spaces and there are no quotes around it. `$(...)` without quotes becomes
   a word for each word that was printed.
-- A loop or `if` that is part of a pipeline or has a redirect runs in a shell of its own, so its `cd` and its variables end
+- A loop, `if` or `case` that is part of a pipeline or has a redirect runs in a shell of its own, so its `cd` and its variables end
   with it.
 
 ## What the programs share
@@ -95,7 +104,7 @@ done
 | `lib/system.muru` | starting programs, pipes, connections to other computers, single keys, power off |
 | `lib/keys.muru` | what a pressed key is |
 | `lib/colour.muru` | the colours of a Murulang program in the editor |
-| `lib/syntax.muru`, `lib/editor.muru` | the commands and the line editor of the shell |
+| `lib/syntax.muru`, `lib/arithmetic.muru`, `lib/editor.muru` | the commands, the sums and the line editor of the shell |
 
 ## What the kernel provides
 
@@ -132,6 +141,8 @@ done
 | 127 | there is no such program |
 | 130 | ctrl-C ended it |
 | 134 | it crashed |
+| 137, 143 | `kill -9` or `kill` ended it. Other signals also give 128 and their number |
+| 148 | ctrl-Z stopped it, and `fg` continues it |
 
 ## The `muruos` module
 
@@ -140,8 +151,13 @@ is the main program to use them.
 
 | Function | |
 |---|---|
-| `spawn(file, arguments, environment, in, out, errors) -> i32` | starts a program; the texts are an address and a length each, with a zero byte after every argument. Gives its number, or a WASI error number below zero |
-| `wait(program) -> i32` | waits for the end of a program, and gives its status |
+| `spawn(file, arguments, environment, in, out, errors, behind) -> i32` | starts a program; the texts are an address and a length each, with a zero byte after every argument. With `behind` 1 it is in the background, where it gets no keys. Gives its number, or a WASI error number below zero |
+| `wait(program, how) -> i32` | gives the status of a program that this one started. With `how` 0 it waits for the end, with 1 also until ctrl-Z stops the program, and with 2 it doesn't wait. -1: no such program, -2: stopped, -3: still runs, -4: ctrl-C was pressed |
+| `signal(program, number) -> i32` | sends a signal to a program and all that it started. 0, or an error number below zero |
+| `signals() -> i32` | gives a descriptor with a byte for each signal that comes. From then on signals don't end this program, except 9 |
+| `front(program, on) -> i32` | brings a program and all that it started to the foreground, or puts them into the background |
+| `programs() -> i32` | gives a descriptor with a line for each program: number, parent, 1 if in the background, milliseconds, kilobytes, state, arguments, with tabs between them |
+| `id() -> i32` | the number of this program |
 | `pipe() -> i32` | makes a pipe, and gives the end to read from; the next number is the end to write to |
 | `dial(name, port) -> i32` | connects to another computer, and gives a descriptor or a WASI error number below zero |
 | `encrypt(descriptor, name) -> i32` | encrypts a connection with TLS. 0 if both sides agreed, otherwise an error number below zero, or a descriptor to read the reason from |

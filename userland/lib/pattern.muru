@@ -86,9 +86,18 @@ member(_, "") = false
 member(b, [from, '-', to, ..rest]) = b >= from and b <= to or member(b, rest)
 member(b, [one, ..rest]) = b == one or member(b, rest)
 
-# Whether a whole name fits a pattern with `*` and `?`
+# Whether a whole name fits a pattern with `*`, `?`, and sets such as `[a-z]` or `[!a-z]`
 export name_fits : (bytes, bytes) -> bool
 name_fits("", name) = name == ""
 name_fits("*" ++ rest, name) = name_fits(rest, name) or name != "" and name_fits("*" ++ rest, slice(name, 1, len(name)))
 name_fits("?" ++ rest, name) = name != "" and name_fits(rest, slice(name, 1, len(name)))
+name_fits("[" ++ rest, name) if set_length(rest, 1) > 0 =
+  n = set_length(rest, 1)
+  opposite = rest[0] == '!' or rest[0] == '^'
+  set = slice(rest, if opposite then 1 else 0, n)
+  name != "" and member(name[0], set) != opposite and name_fits(slice(rest, n + 1, len(rest)), slice(name, 1, len(name)))
 name_fits([b, ..rest], name) = name != "" and name[0] == b and name_fits(rest, slice(name, 1, len(name)))
+
+# Where the `]` is, or -1
+set_length : (bytes, i32) -> i32
+set_length(rest, at) = if at >= len(rest) then -1 else if rest[at] == ']' then at else set_length(rest, at + 1)

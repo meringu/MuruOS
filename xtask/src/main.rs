@@ -501,6 +501,7 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
         ("cd; muru build hello.muru; ./hello.wasm Pi\r", "Kia ora, Pi!"),
         ("sleep 1000\r", "sleep 1000"),
         ("\x03", "^C"),
+        ("sleep 1000 & jobs; kill %1; wait %1; echo status $?\r", "status 143"),
         ("ls /bin | wc -l; echo $?\r", &count),
     ];
     if net {
