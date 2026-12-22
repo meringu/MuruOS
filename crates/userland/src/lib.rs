@@ -29,6 +29,15 @@ pub fn folder_of(program: &str) -> &'static str {
     }
 }
 
+/// Where a program is in the files of the system or its package. `env` is also where scripts for other systems look for it.
+pub fn paths_of(program: &str) -> Vec<String> {
+    let mut paths = vec![format!("{}/{program}", folder_of(program))];
+    if program == "env" {
+        paths.push("usr/bin/env".into());
+    }
+    paths
+}
+
 /// The files of the packages in `PACKAGES`, made from what `programs` gives. Their paths are below `/usr`.
 pub fn own_packages(programs: &[(String, Vec<u8>)], version: &str) -> Vec<packages::Package> {
     let package = |&(name, about, wanted): &(&str, &str, &[&str])| {

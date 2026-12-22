@@ -30,7 +30,8 @@ started with the same disk.
 | `muru build FILE.muru [-o OUT.wasm]` | compiles it to a file |
 | `muru check FILE.muru` | only looks for errors |
 
-A program that starts with the line `#!/usr/bin/muru` can be started by its name: `./hello.muru`.
+A program that starts with the line `#!/usr/bin/env muru` can be started by its name: `./hello.muru`.
+`env` looks for `muru` in the folders of `$PATH`.
 
 ## Programs in other languages
 
@@ -135,7 +136,8 @@ done
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more
   is an error, which is how `yes | head` ends.
 - **Memory** ends at 64 MB per program.
-- **A file that starts with `#!/bin/mush`** is run by that program. `#!/usr/bin/muru` works the same way.
+- **A file that starts with `#!/bin/mush`** is run by that program. One argument can come after it, as in
+  `#!/usr/bin/env muru`. `env` is in `/bin` and in `/usr/bin`, where scripts from other systems expect it.
 - **The screen** has `$COLUMNS` columns and `$LINES` rows, which the shell asks for before each command. It understands
   these escape sequences:
 

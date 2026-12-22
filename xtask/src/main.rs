@@ -84,6 +84,10 @@ fn initramfs(website: bool) -> PathBuf {
     pack(&mut tar, &root().join("rootfs"), "");
     tar_entry(&mut tar, "bin", &[], true);
     pack(&mut tar, &programs, "bin");
+    for entry in fs::read_dir(&programs).unwrap().flatten() {
+        let more = userland::paths_of(&entry.file_name().to_string_lossy()).split_off(1);
+        more.iter().for_each(|path| tar_entry(&mut tar, path, &fs::read(entry.path()).unwrap(), false));
+    }
     if WITH_COMPILER.load(Relaxed) {
         tar_entry(&mut tar, "usr/bin/muru", &fs::read(root().join("target/programs/muru")).unwrap(), false);
     }

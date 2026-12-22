@@ -135,7 +135,7 @@ fn machine(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)], disks
     let mut image = Vec::new();
     pack(&mut image, "tmp/", b"");
     for (name, wasm) in programs() {
-        pack(&mut image, &format!("{}/{name}", userland::folder_of(name)), wasm);
+        userland::paths_of(name).iter().for_each(|path| pack(&mut image, path, wasm));
     }
     pack(&mut image, "etc/hostname", b"muruos\n");
     pack(&mut image, "etc/users", b"root:0:/\nmuru:1000:/home\n");
@@ -905,6 +905,10 @@ fn programs_work() {
         ("mkdir d; touch 'd/a b' d/c; find d -type f -print0 | xargs -0 rm; ls d; seq 12000 | xargs | wc -l", "      3\n"),
         ("timeout 0.05 sleep 9; echo $?; timeout 5 false; echo $?; timeout 0.05 yes | tail -n 0; time true 2>&1 | tr 0-9 n", "124\n1\nn.nnn s\n"),
         ("env A=1 B=2 printenv B; env -x; echo $?", "2\nenv: -x: No such program\n127\n"),
+        (
+            "echo 'echo $0 $# $2' > a; for i in '/usr/bin/env mush' '/bin/env  mush ' '/bin/env no' '/no'; do (echo \"#!$i\"; cat a) > s; ./s 1 'x y'; echo $?; done",
+            "/home/s 2 x y\n0\n/home/s 2 x y\n0\nenv: no: No such program\n127\nmush: ./s: Can't be started\n126\n",
+        ),
         // Programs run on one core of a 32-bit computer.
         ("nproc", if cfg!(target_arch = "x86") { "1\n" } else { "3\n" }),
         ("printf Kia | base64; printf 'Kia o' | base64; echo S2lh | base64 -d; echo; seq 99 > a; base64 a | head -1 | wc -c; base64 a | base64 -d | cmp - a && echo same", "S2lh\nS2lhIG8=\nKia\n     77\nsame\n"),

@@ -435,15 +435,18 @@ impl Kernel {
         };
         let name = args.first().cloned().unwrap_or_default();
         let mut image = read(&mut self.sys.fs, path)?;
-        // `#!/bin/mush` on the first line: that program runs this file.
+        // `#!/bin/mush` on the first line: that program runs this file. After a space there can be one argument for it, as in
+        // `#!/usr/bin/env muru`.
         if let Some(rest) = image.strip_prefix(b"#!") {
             let line = rest.split(|&b| b == b'\n').next().unwrap_or(&[]);
-            let interpreter = String::from_utf8_lossy(line).trim().to_string();
-            image = read(&mut self.sys.fs, &interpreter)?;
+            let line = String::from_utf8_lossy(line).trim().to_string();
+            let (interpreter, argument) = line.split_once([' ', '\t']).unwrap_or((&line, ""));
+            image = read(&mut self.sys.fs, interpreter)?;
             if !args.is_empty() {
                 args.remove(0);
             }
-            args.splice(0..0, [interpreter, path.to_string()]);
+            let argument = Some(argument.trim()).filter(|a| !a.is_empty());
+            args.splice(0..0, [Some(interpreter), argument, Some(path)].into_iter().flatten().map(String::from));
         }
         let mut proc = Proc::new(args, env, fds);
         proc.open_folders(&mut self.sys.fs);

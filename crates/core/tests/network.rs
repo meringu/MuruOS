@@ -109,7 +109,7 @@ fn image() -> &'static [u8] {
     IMAGE.get_or_init(|| {
         let mut image = Vec::new();
         for (name, wasm) in userland::programs().unwrap_or_else(|e| panic!("{e}")) {
-            pack(&mut image, &format!("{}/{name}", userland::folder_of(&name)), &wasm);
+            userland::paths_of(&name).iter().for_each(|path| pack(&mut image, path, &wasm));
         }
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         for file in std::fs::read_dir(here.join("../../userland/lib")).unwrap().flatten() {
@@ -364,25 +364,25 @@ pkg: greet: one/longer/greet-1.4-35c1923e.tar: The file is too large
 1
 Kia ora koutou
 pkg: ls: MuruOS has a program with the name ls
-edit  greet  muru  sftp  snake  sshd  web
+edit  env  greet  muru  sftp  snake  sshd  web
 tools 1 is installed now
-a  b  edit  greet  muru  sftp  snake  sshd  web
+a  b  edit  env  greet  muru  sftp  snake  sshd  web
 d
 b
 tools 2 is installed now
-a  e  edit  greet  muru  sftp  snake  sshd  web
+a  e  edit  env  greet  muru  sftp  snake  sshd  web
 new a
 pkg: tools: The archive isn't one that pkg can read
 pkg: tools: /usr/bin/greet is there already, and isn't from this package
 tools  4    3.5K  Two programs (2 is installed)
 new a
 lib/
-edit  greet  muru  sftp  snake  sshd  web
+edit  env  greet  muru  sftp  snake  sshd  web
 one/one 100
 pkg: one/one: The list is older than the last one from there
 pkg: greet: It isn't in a list that can be used. `pkg` shows them
 0
-edit  muru  sftp  snake  sshd  web
+edit  env  muru  sftp  snake  sshd  web
 pkg: greet: It isn't installed
 pkg: Only root can do this. `su` starts a shell of root
 greet  1.0    3.5K  Says hello

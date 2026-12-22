@@ -18,7 +18,7 @@ fn main() -> ExitCode {
         ["build", file] => build(file, &Path::new(file).with_extension("wasm").to_string_lossy()),
         ["build", file, "-o", out] | ["build", "-o", out, file] => build(file, out),
         ["check", file] => compile(file).map(|_| 0),
-        // A file that starts with `#!/usr/bin/muru`
+        // A file that starts with `#!/usr/bin/env muru`
         [file, ref rest @ ..] if path(file).is_file() => run(file, rest),
         _ => Err(USAGE.to_string()),
     };
