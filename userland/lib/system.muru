@@ -48,6 +48,14 @@ host user! : i32 from "muruos"
 host owner! : (i32, i32, bytes) -> i64 from "muruos"
 host set_mode! : (i32, bytes, i32) -> i32 from "muruos"
 host set_owner! : (i32, bytes, i32) -> i32 from "muruos"
+# The addresses of another computer, in a stream with a line for each
+host find! : bytes -> i32 from "muruos"
+# How many microseconds an address takes to answer. The number is how many milliseconds to wait.
+host ping! : (bytes, i32) -> i32 from "muruos"
+# Opens a port for datagrams, or any if it is 0
+host datagrams! : i32 -> i32 from "muruos"
+# A stream that describes the network of this computer
+host network! : i32 from "muruos"
 host poweroff! : () from "muruos"
 # Asks something of the storage: a command and its arguments, with a `\0` after each. Gives the number of a stream with
 # the answer, or below 0 that of a problem.
@@ -247,12 +255,57 @@ storage_problem(why) =
 export connect! : (bytes, i32) -> Result(io.Stream)
 connect!(name, port) =
   match dial!(name, port)
-    -14 -> Error("The connection was refused")
-    -23 -> Error("There is no computer with this name")
-    -38 -> Error("There is no network")
-    -73 -> Error("There was no answer")
-    id if id < 0 -> Error("The connection failed")
+    id if id < 0 -> Error(network_problem(id))
     id -> Ok(io.Stream(id))
+
+network_problem : i32 -> bytes
+network_problem(code) =
+  match code
+    -14 -> "The connection was refused"
+    -23 -> "There is no computer with this name"
+    -28 -> "Not an address, or not a port"
+    -38 -> "There is no network"
+    -73 -> "There was no answer"
+    _ -> "The connection failed"
+
+# The addresses that a name has, best first
+export addresses! : bytes -> Result([bytes])
+addresses!(name) =
+  match find!(name)
+    id if id < 0 -> Error(network_problem(id))
+    id -> lines!(io.Stream(id))
+
+lines! : io.Stream -> Result([bytes])
+lines!(stream) =
+  text = io.read_all!(stream)
+  io.close!(stream)
+  match text
+    Ok(all) -> Ok(bytes.lines(all))
+    Error(why) -> Error(why)
+
+# How many microseconds an address takes to answer, if it does in this many milliseconds
+export answer_time! : (bytes, i32) -> Result(i32)
+answer_time!(address, patience) =
+  match ping!(address, patience)
+    time if time < 0 -> Error(network_problem(time))
+    time -> Ok(time)
+
+# A port of this computer for datagrams, or any that is free if it is 0. Reading gives one at a time: a line with the
+# address and the port that it is from, with a space between them, and then what it says. Writing sends one that starts
+# with such a line. Nobody says if it doesn't arrive.
+export open_datagrams! : i32 -> Result(io.Stream)
+open_datagrams!(port) =
+  match datagrams!(port)
+    -38 -> Error("There is no network")
+    id if id < 0 -> Error("Another program has this port")
+    id -> Ok(io.Stream(id))
+
+# Lines with a word and what it is for: `address`, `router`, `names`, `tcp` and `udp` ports, and `connection`
+export describe_network! : Result([bytes])
+describe_network! =
+  match network!
+    id if id < 0 -> Error("There is no network")
+    id -> lines!(io.Stream(id))
 
 # Encrypts a connection with TLS. The other computer has to have a certificate for `name`.
 export secure! : (io.Stream, bytes) -> Result(())

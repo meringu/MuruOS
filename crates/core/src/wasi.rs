@@ -265,6 +265,14 @@ pub enum Request {
     Connect {
         to: Arc<Connection>,
     },
+    /// The addresses of another computer
+    Find {
+        of: Arc<Connection>,
+    },
+    /// Whether another computer answers
+    Ping {
+        to: Arc<Connection>,
+    },
     Encrypt {
         to: Arc<Connection>,
     },
@@ -1078,13 +1086,59 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         let asked = with(&mut c, |m, p| {
             let name = p.sys.address_of(m.str(name, n)?);
             let now = p.sys.host.monotonic_ns();
-            Some(p.sys.net.as_mut().map(|net| Request::Connect { to: net.connect(name, port as u16, now) }))
+            // 0 would only find the addresses.
+            let port = u16::try_from(port).ok().filter(|&p| p != 0);
+            let Some(port) = port else { return Some(Err(INVAL)) };
+            let net = p.sys.net.as_mut().ok_or(NETDOWN);
+            Some(net.map(|net| Request::Connect { to: net.connect(name, port, now) }))
         });
         match asked {
-            Ok(Some(request)) => ask(c, request),
-            Ok(None) => Ok(-NETDOWN),
-            Err(e) => Ok(-e),
+            Ok(Ok(request)) => ask(c, request),
+            Ok(Err(e)) | Err(e) => Ok(-e),
         }
+    })?;
+    // The addresses of another computer. Gives a descriptor to read them from, a line for each.
+    l.func_wrap(MURUOS, "find", |mut c: C, name: i32, n: i32| {
+        let asked = with(&mut c, |m, p| {
+            let name = p.sys.address_of(m.str(name, n)?);
+            let now = p.sys.host.monotonic_ns();
+            let net = p.sys.net.as_mut().ok_or(NETDOWN);
+            Some(net.map(|net| Request::Find { of: net.connect(name, 0, now) }))
+        });
+        match asked {
+            Ok(Ok(request)) => ask(c, request),
+            Ok(Err(e)) | Err(e) => Ok(-e),
+        }
+    })?;
+    // How many microseconds a computer takes to answer, or a number below 0. The time to wait is in milliseconds.
+    l.func_wrap(MURUOS, "ping", |mut c: C, address: i32, n: i32, patience: i32| {
+        let asked = with(&mut c, |m, p| {
+            let address = m.str(address, n)?;
+            let now = p.sys.host.monotonic_ns();
+            let net = p.sys.net.as_mut().ok_or(NETDOWN);
+            Some(net.and_then(|net| net.ping(&address, now, patience.max(0) as u64 * 1_000_000)))
+        });
+        match asked {
+            Ok(Ok(to)) => ask(c, Request::Ping { to }),
+            Ok(Err(e)) | Err(e) => Ok(-e),
+        }
+    })?;
+    // Opens a port for datagrams (UDP), or one that is free if it is 0. Each read gives one, after a line with the address
+    // and the port that it is from, and each write sends one that starts with such a line.
+    l.func_wrap(MURUOS, "datagrams", |mut c: C, port: i32| -> i32 {
+        let p = c.data_mut();
+        let Some(net) = &mut p.sys.net else { return -NETDOWN };
+        match u16::try_from(port).ok().and_then(|port| net.open_mailbox(port)) {
+            Some(mailbox) => p.alloc_fd(Fd::Socket(mailbox)),
+            None => -ADDRINUSE,
+        }
+    })?;
+    // What the network of this computer is: a descriptor to read lines from
+    l.func_wrap(MURUOS, "network", |mut c: C| -> i32 {
+        let p = c.data_mut();
+        let Some(net) = &mut p.sys.net else { return -NETDOWN };
+        let text = net.describe();
+        p.answer_with(&text)
     })?;
     // Waits for connections to a port. `sock_accept` takes them.
     l.func_wrap(MURUOS, "listen", |mut c: C, port: i32| -> i32 {
@@ -1303,6 +1357,17 @@ fn answer(m: &mut Mem, p: &mut Proc, request: &Request) -> Option<i32> {
                 Some(Err(e)) => Some(-e),
                 None => None,
             }
+        }
+        Request::Find { ref of } => {
+            return match p.sys.net.as_mut().map_or(Some(Err(NETDOWN)), |net| net.found(of)) {
+                Some(Ok(all)) => Some(p.answer_with(&all)),
+                Some(Err(e)) => Some(-e),
+                None => None,
+            }
+        }
+        Request::Ping { ref to } => {
+            let result = p.sys.net.as_mut().map_or(Some(Err(NETDOWN)), |net| net.answered(to))?;
+            return Some(result.map_or_else(|e| -e, |time| (time / 1000).min(i32::MAX as u64) as i32));
         }
         Request::Accept { ref at, impatient, out, .. } => match p.sys.net.as_mut()?.accept(at)? {
             Ok(connection) => {

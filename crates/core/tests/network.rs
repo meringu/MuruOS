@@ -111,7 +111,12 @@ fn image() -> &'static [u8] {
             let data = std::fs::read(here.join("../crypto/tests/keys").join(name)).unwrap();
             pack(&mut image, &format!("{folder}/{name}"), &data);
         }
-        pack(&mut image, "etc/hosts", b"# The computers of the test\n10.0.0.1 one muru.test\n10.0.0.2 two\n");
+        pack(
+            &mut image,
+            "etc/hosts",
+            b"# The computers of the test\n10.0.0.1 one muru.test\n10.0.0.2 two\nfd00::1 one6\n",
+        );
+        pack(&mut image, "home/echo.muru", &std::fs::read(here.join("tests/network/echo.muru")).unwrap());
         pack(&mut image, "home/serve.muru", &std::fs::read(here.join("tests/network/serve.muru")).unwrap());
         pack(&mut image, "bin/serve-rust", &rust_server(here));
         image
@@ -142,7 +147,11 @@ fn pack(image: &mut Vec<u8>, name: &str, data: &[u8]) {
 fn computer(cable: Option<Cable>, out: Output, end: Arc<AtomicBool>, script: &str) -> (String, Files) {
     let mut image = image().to_vec();
     if let Some(cable) = &cable {
-        pack(&mut image, "etc/network", format!("address 10.0.0.{}/24\n", cable.address).as_bytes());
+        pack(
+            &mut image,
+            "etc/network",
+            format!("address 10.0.0.{0}/24\naddress fd00::{0}/64\n", cable.address).as_bytes(),
+        );
     }
     let host = TestHost { out: out.clone(), start: Instant::now(), card: cable, end };
     let mut kernel = Kernel::new(&image, Box::new(host));
@@ -199,6 +208,45 @@ fn encrypted_files_come_from_another_computer() {
     let problems: Vec<&str> = text.lines().collect();
     assert_eq!(problems.len(), 2, "{text}");
     assert!(problems[0].starts_with("fetch: one: ") && problems[1].starts_with("fetch: muru.test: "), "{text}");
+}
+
+#[test]
+fn over_ipv6() {
+    let server = format!("{BUILD}./serve.wasm 80 3 big");
+    let client = "fetch one6/big | tail -1; fetch http://[fd00::1]:80/ | wc -l; fetch '[fe80::ff:fe00:1]' | head -1; \
+                  fetch one6:81; net one6; net | grep address";
+    let (_, text, _) = two(30, &server, client);
+    let expected = "100000\n 100000\n1\nfetch: one6: The connection was refused\nfd00::1\naddress     ::1/128\n\
+                    address     fe80::ff:fe00:2/64\naddress     fd00::2/64\naddress     127.0.0.1/8\naddress     10.0.0.2/24\n";
+    assert_eq!(text, expected);
+}
+
+#[test]
+fn computers_answer() {
+    let client = "ping -n 1 one | tr 0-9 n; ping -n 1 one6 | cut -c1-9; ping -n 1 ::1 | cut -c1-5; ping -n 1 localhost | cut -c1-9; \
+                  ping -n 1 10.0.0.9; echo $?; ping -n 1 fd00::9";
+    let (_, text, _) = two(0, "echo ready", client);
+    let (first, rest) = text.split_once('\n').unwrap();
+    assert!(first.starts_with("nn.n.n.n: n") && first.ends_with(".nnn ms"), "{text}");
+    let expected =
+        "fd00::1: \n::1: \n127.0.0.1\nping: 10.0.0.9: There was no answer\n1\nping: fd00::9: There was no answer\n";
+    assert_eq!(rest, expected);
+}
+
+#[test]
+fn datagrams() {
+    let server = "muru build echo.muru > /dev/null; ./echo.wasm 53 3";
+    let client =
+        "muru build echo.muru > /dev/null; for a in 10.0.0.1 fd00::1; do ./echo.wasm \"$a 53\" kia-ora; done; \
+                  ./echo.wasm '10.0.0.1 53' $(seq 100 | tr '\\n' -); ./echo.wasm 'one 53' x; \
+                  ./echo.wasm 53 1 & sleep 0.1; ./echo.wasm 53 1; ./echo.wasm '127.0.0.1 53' self; wait";
+    let (_, text, _) = two(0, server, client);
+    let long: String = (1..=100).map(|n| format!("{n}-")).collect();
+    let expected = format!(
+        "10.0.0.1 53: KIA-ORA\nfd00::1 53: KIA-ORA\n10.0.0.1 53: {}\nInvalid argument\nready\nAnother program has this port\n127.0.0.1 53: SELF\n",
+        long.to_uppercase()
+    );
+    assert_eq!(text, expected);
 }
 
 #[test]

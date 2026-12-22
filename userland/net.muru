@@ -1,0 +1,28 @@
+# net: the addresses of this computer, its open ports and its connections
+# net NAME: the addresses of another computer
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/list
+
+main!([]) =
+  match system.describe_network!
+    Ok(all) ->
+      tool.print_lines!(list.map(all, line))
+      0
+    Error(why) -> tool.fail!("net", "this computer", why)
+main!([name]) if name[0] != '-' =
+  match system.addresses!(name)
+    Ok(all) ->
+      tool.print_lines!(all)
+      0
+    Error(why) -> tool.fail!("net", name, why)
+main!(_) = tool.usage!("net [NAME]")
+
+line : bytes -> bytes
+line(text) =
+  match bytes.split(text, ' ')
+    [word, ..rest] -> bytes.pad_right(word, 12) ++ bytes.join(rest, " ")
+    [] -> ""

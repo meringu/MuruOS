@@ -20,23 +20,24 @@ two
 
 - **Shell:** `mush` has pipes, redirects, variables, `$(...)`, `*` and `?`, `;`, `&&` and `||`, `if`, `case`,
   `for` and `while`, functions, arithmetic, jobs in the background, scripts, history, and completion with tab.
-- **Programs:** `cat cp cut date diff du find grep head less ls mkdir mv printf ps rm sed sort tail tee test tr uniq wc xxd` and more,
-  one small `.wasm` file each.
+- **Programs:** `cat cp cut date diff du find grep head less ls mkdir mv printf ps rm sed sort tail tee test tr uniq wc
+  xxd` and more, one small `.wasm` file each.
 - **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
   the others are in `/usr/src`.
-- **Network:** `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`. Programs can also wait for
-  connections: a web server in Murulang or in Rust runs, and other computers can use it.
+- **Network:** IPv4 and IPv6, TCP and UDP. `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`.
+  Programs can also wait for connections: a web server in Murulang or in Rust runs, and other computers can use it.
 - **Users:** files have owners and modes that the kernel checks, passwords are kept as Argon2id hashes, and each user that
   `user add` makes has a file system of their own.
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 
-- **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk, encrypts
-  what you choose with a passphrase, and sends what changed to another computer. If the power fails, files are as they were at the last `sync`, which happens
-  whenever all programs wait. [How it works](docs/files.md)
+- **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk,
+  encrypts what you choose with a passphrase, and sends what changed to another computer. If the power fails, files are
+  as they were at the last `sync`, which happens whenever all programs wait. [How it works](docs/files.md)
 
-Disks and network cards can be virtio, which virtual machines have, and on PCs also NVMe, SATA and IDE disks and an NE2000
-card. There is no driver yet for USB or SD cards, USB keyboards or other network cards. It hasn't been tried on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
+Disks and network cards can be virtio, which virtual machines have, and on PCs also NVMe, SATA and IDE disks and an
+NE2000 card. There is no driver yet for USB or SD cards, USB keyboards or other network cards. It hasn't been tried on
+real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
 
 ## Build and run
 

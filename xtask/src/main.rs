@@ -506,6 +506,7 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
         ("id; echo x > /etc/x; su root id\r", "uid=0(root)"),
     ];
     if net {
+        steps.push(("ping -n 1 10.0.2.2; net | grep address\r", "10.0.2.15/24"));
         steps.push(("fetch 10.0.2.100/page | tr a-z A-Z\r", "FROM A WEB PAGE"));
     }
     if disk {

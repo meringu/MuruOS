@@ -1,0 +1,40 @@
+# ping [-n COUNT] NAME: asks another computer to answer, once a second, and shows how long that takes
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/time
+
+main!(args) =
+  (count, rest) = tool.count_option(args, 4)
+  match rest
+    [name] ->
+      match system.addresses!(name)
+        Ok([address, ..]) -> ask!(address, max(count, 1), 1, 0)
+        Ok([]) -> tool.fail!("ping", name, "It has no address")
+        Error(why) -> tool.fail!("ping", name, why)
+    _ -> tool.usage!("ping [-n COUNT] NAME")
+
+# 0 if any answer came
+ask! : (bytes, i32, i32, i32) -> i32
+ask!(address, count, n, answers) =
+  more =
+    match system.answer_time!(address, 2000)
+      Ok(time) ->
+        io.print!(address ++ ": " ++ milliseconds(time) ++ " ms\n")
+        1
+      Error(why) ->
+        io.warn!("ping: " ++ address ++ ": " ++ why)
+        0
+  if n >= count then
+    if answers + more > 0 then 0 else 1
+  else
+    time.sleep!(1000000000)
+    ask!(address, count, n + 1, answers + more)
+
+# With three digits after the point
+milliseconds : i32 -> bytes
+milliseconds(time) =
+  rest = bytes.from_int(i64(time % 1000))
+  bytes.from_int(i64(time / 1000)) ++ "." ++ bytes.repeat("0", 3 - len(rest)) ++ rest

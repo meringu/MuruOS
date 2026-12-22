@@ -1,0 +1,44 @@
+# echo PORT COUNT: sends datagrams back in capital letters
+# echo "ADDRESS PORT" TEXT: sends one, and prints the answer
+
+import "/usr/src/lib/system.muru"
+import std/bytes
+import std/io
+
+main!([first, second]) =
+  match (bytes.to_int(first), bytes.to_int(second))
+    (Some(port), Some(count)) ->
+      match system.open_datagrams!(i32(port))
+        Ok(stream) ->
+          io.print!("ready\n")
+          answer!(stream, count)
+        Error(why) -> io.print!(why ++ "\n")
+    _ ->
+      match system.open_datagrams!(0)
+        Ok(stream) ->
+          match io.write!(stream, first ++ "\n" ++ second)
+            Ok(_) ->
+              match io.read!(stream)
+                Ok(text) ->
+                  (from, rest) = parts(text)
+                  io.print!(from ++ ": " ++ rest ++ "\n")
+                Error(why) -> io.print!(why ++ "\n")
+            Error(why) -> io.print!(why ++ "\n")
+        Error(why) -> io.print!(why ++ "\n")
+main!(_) = ()
+
+answer! : (io.Stream, i64) -> ()
+answer!(_, 0) = ()
+answer!(stream, count) =
+  match io.read!(stream)
+    Ok(text) ->
+      (from, rest) = parts(text)
+      _ = io.write!(stream, from ++ "\n" ++ bytes.upper(rest))
+      answer!(stream, count - 1)
+    Error(why) -> io.print!(why ++ "\n")
+
+parts : bytes -> (bytes, bytes)
+parts(text) =
+  match bytes.find(text, '\n')
+    Some(end) -> (slice(text, 0, end), slice(text, end + 1, len(text)))
+    None -> ("", text)

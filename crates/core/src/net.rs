@@ -1,8 +1,9 @@
-//! The network: an address from DHCP, names from DNS, and TCP connections to other computers.
+//! The network: addresses from DHCP and from IPv6 routers, names from DNS, TCP, UDP, and `ping`
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -11,9 +12,12 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium};
 use smoltcp::socket::dns::{GetQueryResultError, QueryHandle};
 use smoltcp::socket::tcp::{RecvError, State};
-use smoltcp::socket::{dhcpv4, dns, tcp};
+use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{
+    DnsQueryType, EthernetAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpEndpoint,
+    Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr,
+};
 
 pub trait Card {
     fn address(&self) -> [u8; 6];
@@ -22,10 +26,12 @@ pub trait Card {
     fn send(&mut self, frame: &[u8]);
 }
 
+const AGAIN: i32 = 6;
 const REFUSED: i32 = 14;
 const RESET: i32 = 15;
 const NO_HOST: i32 = 23;
 const INVALID: i32 = 28;
+const TOO_LONG: i32 = 35;
 const DOWN: i32 = 38;
 const PIPE: i32 = 64;
 const PROTOCOL: i32 = 65;
@@ -33,6 +39,10 @@ const TIMED_OUT: i32 = 73;
 
 /// How long it can take to find and reach another computer
 const PATIENCE_NS: u64 = 15_000_000_000;
+/// How long to try one address of a computer that has others
+const NEXT_ADDRESS_NS: u64 = 2_000_000_000;
+/// What fits into one frame, without the headers of Ethernet, IPv6 and UDP
+const DATAGRAM: usize = 1500 - 40 - 8;
 
 /// How much of an encrypted connection waits for a program to read it, and for the network to send it
 const UNREAD: usize = 1 << 18;
@@ -47,19 +57,24 @@ pub struct Connection(u64);
 pub struct Settings {
     address: Option<Ipv4Cidr>,
     router: Option<Ipv4Address>,
+    address6: Option<Ipv6Cidr>,
+    router6: Option<Ipv6Address>,
     names: Vec<IpAddress>,
 }
 
 impl Settings {
-    /// One setting in each line: `address 10.0.0.2/24`, `router 10.0.0.1`, or `names 10.0.0.1` for a DNS server
+    /// One setting in each line: `address 10.0.0.2/24`, `router 10.0.0.1`, or `names 10.0.0.1` for a DNS server. The
+    /// addresses can also be those of IPv6.
     pub fn read(text: &str) -> Settings {
         let mut all = Settings::default();
         for (what, value) in text.lines().filter_map(|l| l.trim().split_once(' ')) {
             let value = value.trim();
             match what {
+                "address" if value.contains(':') => all.address6 = value.parse().ok(),
                 "address" => all.address = value.parse().ok(),
+                "router" if value.contains(':') => all.router6 = value.parse().ok(),
                 "router" => all.router = value.parse().ok(),
-                "names" => all.names.extend(value.parse::<Ipv4Address>().ok().map(IpAddress::from)),
+                "names" => all.names.extend(value.parse::<IpAddress>().ok()),
                 _ => {}
             }
         }
@@ -82,14 +97,21 @@ const WAITING: usize = 16;
 enum Stage {
     /// Until this computer has an address
     Waiting(String),
-    Asking(QueryHandle),
+    /// The questions for its IPv6 and its IPv4 addresses, and what was found so far
+    Asking(Vec<QueryHandle>, Vec<IpAddress>),
     Open(SocketHandle),
+    /// Only the addresses were asked for.
+    Found(Vec<IpAddress>),
     Failed(i32),
 }
 
 struct Line {
     id: u64,
+    /// 0 if only the addresses are asked for
     port: u16,
+    /// Other addresses to try, and when to go on with the next
+    others: Vec<IpAddress>,
+    next_at: u64,
     /// When to give up connecting or, once `leaving`, sending the rest
     until: u64,
     leaving: bool,
@@ -97,6 +119,25 @@ struct Line {
     stage: Stage,
     /// What encrypts it, and until when both sides have time to agree
     session: Option<(Box<Session>, u64)>,
+}
+
+/// A port for datagrams
+struct Mailbox {
+    id: u64,
+    user: Weak<Connection>,
+    handle: SocketHandle,
+}
+
+/// A question whether a computer is there
+struct Echo {
+    id: u64,
+    user: Weak<Connection>,
+    handle: SocketHandle,
+    to: IpAddress,
+    sent: u64,
+    until: u64,
+    /// Nanoseconds until the answer, or an error
+    result: Option<Result<u64, i32>>,
 }
 
 pub struct Net {
@@ -109,7 +150,11 @@ pub struct Net {
     ready: bool,
     lines: Vec<Line>,
     doors: Vec<Door>,
+    mailboxes: Vec<Mailbox>,
+    echoes: Vec<Echo>,
     next: u64,
+    /// The DNS servers from the settings or DHCP. Those from IPv6 routers are in `wire`.
+    names: Vec<IpAddress>,
 }
 
 impl Net {
@@ -120,15 +165,42 @@ impl Net {
             card,
             own: VecDeque::new(),
             callers: Vec::new(),
+            own6: Vec::new(),
+            names: Vec::new(),
         };
         let mut config = Config::new(EthernetAddress(wire.address).into());
         config.random_seed = seed;
-        let interface = Interface::new(config, &mut wire, Instant::ZERO);
+        config.slaac = wire.card.is_some();
+        let mut interface = Interface::new(config, &mut wire, Instant::ZERO);
+        interface.update_ip_addrs(|all| {
+            let [a, b, c, d, e, f] = wire.address;
+            let half = |a, b| u16::from_be_bytes([a, b]);
+            let local = Ipv6Address::new(0xfe80, 0, 0, 0, half(a ^ 2, b), half(c, 0xff), half(0xfe, d), half(e, f));
+            let _ = all.push(IpCidr::new(Ipv6Address::LOCALHOST.into(), 128));
+            let _ = all.push(IpCidr::new(local.into(), 64));
+            _ = settings.address6.map(|a| all.push(IpCidr::Ipv6(a)));
+        });
+        if let Some(router) = settings.router6 {
+            let _ = interface.routes_mut().add_default_ipv6_route(router);
+        }
         let mut sockets = SocketSet::new(vec![]);
         let dhcp = Some(sockets.add(dhcpv4::Socket::new()));
         let dns = sockets.add(dns::Socket::new(&[], vec![]));
         let (lines, doors, next) = (Vec::new(), Vec::new(), seed >> 32);
-        let mut net = Net { wire, interface, sockets, dhcp, dns, ready: false, lines, doors, next };
+        let mut net = Net {
+            wire,
+            interface,
+            sockets,
+            dhcp,
+            dns,
+            ready: false,
+            lines,
+            doors,
+            mailboxes: Vec::new(),
+            echoes: Vec::new(),
+            next,
+            names: Vec::new(),
+        };
         net.use_address(settings.address, settings.router, &settings.names);
         if net.ready || net.wire.card.is_none() {
             net.dhcp.take().map(|dhcp| net.sockets.remove(dhcp));
@@ -143,12 +215,26 @@ impl Net {
         for (_, socket) in self.sockets.iter() {
             let smoltcp::socket::Socket::Tcp(socket) = socket else { continue };
             if let (Some(from), Some(to)) = (socket.remote_endpoint(), socket.local_endpoint()) {
-                let IpAddress::Ipv4(address) = from.addr;
-                self.wire.callers.push((address.octets(), from.port, to.port));
+                self.wire.callers.push((from.addr, from.port, to.port));
             }
         }
+        self.wire.own6.clear();
+        self.wire.own6.extend(self.interface.ip_addrs().iter().map(|a| a.address()));
+        let known = self.wire.names.len();
         self.interface.poll(Instant::from_micros((now / 1000) as i64), &mut self.wire, &mut self.sockets);
+        if self.wire.names.len() != known {
+            self.use_names();
+        }
         self.look_for_address();
+        self.look_for_answers(now);
+        self.mailboxes.retain(|m| {
+            let used = m.user.strong_count() > 0;
+            if !used && self.sockets.get::<udp::Socket>(m.handle).send_queue() == 0 {
+                self.sockets.remove(m.handle);
+                return false;
+            }
+            true
+        });
         self.doors.retain(|door| {
             let used = door.user.strong_count() > 0;
             if !used {
@@ -188,7 +274,7 @@ impl Net {
     fn use_address(&mut self, address: Option<Ipv4Cidr>, router: Option<Ipv4Address>, names: &[IpAddress]) {
         self.ready = address.is_some();
         self.interface.update_ip_addrs(|all| {
-            all.clear();
+            all.retain(|a| matches!(a, IpCidr::Ipv6(_)));
             let _ = all.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
             _ = address.map(|a| all.push(IpCidr::Ipv4(a)));
         });
@@ -196,12 +282,164 @@ impl Net {
         if let Some(router) = router {
             let _ = self.interface.routes_mut().add_default_ipv4_route(router);
         }
-        self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(names);
+        self.names = names.to_vec();
+        self.use_names();
     }
 
-    /// The address of this computer, once it has one
-    pub fn address(&self) -> Option<IpAddress> {
-        self.interface.ip_addrs().get(1).map(|a| a.address())
+    fn use_names(&mut self) {
+        let mut all = self.names.clone();
+        all.extend(&self.wire.names);
+        all.truncate(4);
+        self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(&all);
+    }
+
+    /// Whether it has an address of IPv6 that works further than the cable
+    fn has_ipv6(&self) -> bool {
+        let far = |a: &IpCidr| match a.address() {
+            IpAddress::Ipv6(a) => !a.is_loopback() && !a.is_unicast_link_local(),
+            _ => false,
+        };
+        self.interface.ip_addrs().iter().any(far)
+    }
+
+    /// The addresses of this computer, the routers, the DNS servers and the ports that programs have opened, a line for each
+    pub fn describe(&mut self) -> String {
+        let mut out = String::new();
+        self.interface.ip_addrs().iter().for_each(|a| out += &format!("address {a}\n"));
+        self.interface.routes_mut().update(|all| all.iter().for_each(|r| out += &format!("router {}\n", r.via_router)));
+        self.names.iter().chain(&self.wire.names).for_each(|a| out += &format!("names {a}\n"));
+        self.doors.iter().for_each(|d| out += &format!("tcp {}\n", d.port));
+        for m in &self.mailboxes {
+            out += &format!("udp {}\n", self.sockets.get::<udp::Socket>(m.handle).endpoint().port);
+        }
+        for line in &self.lines {
+            let Stage::Open(handle) = line.stage else { continue };
+            let socket = self.sockets.get::<tcp::Socket>(handle);
+            if let (Some(here), Some(there)) = (socket.local_endpoint(), socket.remote_endpoint()) {
+                out += &format!("connection {here} {there} {}\n", socket.state());
+            }
+        }
+        out
+    }
+
+    fn new_user(&mut self) -> Arc<Connection> {
+        self.next += 1;
+        Arc::new(Connection(self.next))
+    }
+
+    /// Opens a port for datagrams, or any that is free if it is 0. `None` if a program has it already.
+    pub fn open_mailbox(&mut self, port: u16) -> Option<Arc<Connection>> {
+        let taken = |net: &Net, port| {
+            net.mailboxes.iter().any(|m| net.sockets.get::<udp::Socket>(m.handle).endpoint().port == port)
+        };
+        let port = match port {
+            0 => (49152..=u16::MAX).find(|&p| !taken(self, p))?,
+            // DHCP has this one.
+            68 => return None,
+            _ if taken(self, port) => return None,
+            _ => port,
+        };
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 65536]);
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket.bind(port).ok()?;
+        let user = self.new_user();
+        let handle = self.sockets.add(socket);
+        self.mailboxes.push(Mailbox { id: user.0, user: Arc::downgrade(&user), handle });
+        Some(user)
+    }
+
+    fn mailbox(&mut self, c: &Connection) -> Option<&mut udp::Socket<'static>> {
+        let handle = self.mailboxes.iter().find(|m| m.id == c.0)?.handle;
+        Some(self.sockets.get_mut(handle))
+    }
+
+    /// The next datagram: a line with the address and port that it is from, and what it says. What doesn't fit is lost.
+    fn take_datagram(&mut self, c: &Connection, buf: &mut [u8]) -> Option<usize> {
+        let (data, about) = self.mailbox(c)?.recv().ok()?;
+        let mut all = format!("{} {}\n", about.endpoint.addr, about.endpoint.port).into_bytes();
+        all.extend(data);
+        let n = all.len().min(buf.len());
+        buf[..n].copy_from_slice(&all[..n]);
+        Some(n)
+    }
+
+    /// Sends one that starts with such a line. It isn't certain that a datagram arrives, or that somebody hears if not.
+    fn send_datagram(&mut self, c: &Connection, data: &[u8]) -> Result<usize, i32> {
+        let end = data.iter().position(|&b| b == b'\n').ok_or(INVALID)?;
+        let to = core::str::from_utf8(&data[..end]).ok().and_then(|line| line.split_once(' ')).ok_or(INVALID)?;
+        let address = to.0.parse::<IpAddress>().map_err(|_| INVALID)?;
+        let to = IpEndpoint::new(address, to.1.parse().map_err(|_| INVALID)?);
+        let text = &data[end + 1..];
+        if text.len() > DATAGRAM {
+            return Err(TOO_LONG);
+        }
+        match self.mailbox(c).ok_or(INVALID)?.send_slice(text, to) {
+            Ok(()) => Ok(data.len()),
+            Err(udp::SendError::BufferFull) => Err(AGAIN),
+            Err(udp::SendError::Unaddressable) => Err(NO_HOST),
+        }
+    }
+
+    /// Asks a computer to answer, as `ping` does.
+    pub fn ping(&mut self, address: &str, now: u64, patience: u64) -> Result<Arc<Connection>, i32> {
+        let address = through_ipv4(address.parse::<IpAddress>().map_err(|_| INVALID)?);
+        let own = self.interface.get_source_address(&address).ok_or(DOWN)?;
+        let user = self.new_user();
+        let (ident, data) = (user.0 as u16, &[b'm'; 56][..]);
+        let buffer = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0; 1024]);
+        let mut socket = icmp::Socket::new(buffer(), buffer());
+        socket.bind(icmp::Endpoint::Ident(ident)).map_err(|_| INVALID)?;
+        let sums = DeviceCapabilities::default().checksum;
+        match (own, address) {
+            (IpAddress::Ipv6(own), IpAddress::Ipv6(to)) => {
+                let question = Icmpv6Repr::EchoRequest { ident, seq_no: 1, data };
+                let space = socket.send(question.buffer_len(), address).map_err(|_| NO_HOST)?;
+                question.emit(&own, &to, &mut Icmpv6Packet::new_unchecked(space), &sums);
+            }
+            _ => {
+                let question = Icmpv4Repr::EchoRequest { ident, seq_no: 1, data };
+                let space = socket.send(question.buffer_len(), address).map_err(|_| NO_HOST)?;
+                question.emit(&mut Icmpv4Packet::new_unchecked(space), &sums);
+            }
+        }
+        let handle = self.sockets.add(socket);
+        let (id, until) = (user.0, now + patience);
+        self.echoes.push(Echo { id, user: Arc::downgrade(&user), handle, to: address, sent: now, until, result: None });
+        Ok(user)
+    }
+
+    fn look_for_answers(&mut self, now: u64) {
+        for echo in self.echoes.iter_mut().filter(|e| e.result.is_none()) {
+            // Only answers with its number get to the socket, but also reports that the computer can't be reached.
+            if let Ok((data, from)) = self.sockets.get_mut::<icmp::Socket>(echo.handle).recv() {
+                // This computer gets its own question here instead of an answer.
+                let answers = matches!(data.first(), Some(0 | 129 | 8 | 128)) && from == echo.to;
+                echo.result = Some(if answers { Ok(now - echo.sent) } else { Err(NO_HOST) });
+            } else if now > echo.until {
+                echo.result = Some(Err(TIMED_OUT));
+            }
+        }
+        self.echoes.retain(|echo| {
+            let used = echo.user.strong_count() > 0;
+            if !used {
+                self.sockets.remove(echo.handle);
+            }
+            used
+        });
+    }
+
+    /// How many nanoseconds the answer took. `None` means that there is none yet.
+    pub fn answered(&self, c: &Connection) -> Option<Result<u64, i32>> {
+        self.echoes.iter().find(|e| e.id == c.0).map_or(Some(Err(INVALID)), |e| e.result)
+    }
+
+    /// The addresses for a name, best first. `None` means not yet.
+    pub fn found(&self, c: &Connection) -> Option<Result<String, i32>> {
+        match &self.lines[self.index(c)].stage {
+            Stage::Found(all) => Some(Ok(all.iter().map(|a| a.to_string() + "\n").collect())),
+            Stage::Failed(why) => Some(Err(*why)),
+            _ => None,
+        }
     }
 
     /// Waits for connections to a port. `None` if a program has it already.
@@ -244,11 +482,22 @@ impl Net {
         self.next += 1;
         let user = Arc::new(Connection(self.next));
         let (stage, id) = (Stage::Open(handle), self.next);
-        self.lines.push(Line { id, port, until: 0, user: Arc::downgrade(&user), stage, session: None, leaving: false });
+        self.lines.push(Line {
+            id,
+            port,
+            others: Vec::new(),
+            next_at: 0,
+            until: 0,
+            user: Arc::downgrade(&user),
+            stage,
+            session: None,
+            leaving: false,
+        });
         self.open_doors();
         Some(Ok(user))
     }
 
+    /// Connects to a port of another computer, or only finds its addresses if the port is 0.
     pub fn connect(&mut self, name: String, port: u16, now: u64) -> Arc<Connection> {
         self.next += 1;
         let user = Arc::new(Connection(self.next));
@@ -256,6 +505,8 @@ impl Net {
         self.lines.push(Line {
             id,
             port,
+            others: Vec::new(),
+            next_at: 0,
             until,
             user: Arc::downgrade(&user),
             stage: Stage::Waiting(name),
@@ -268,56 +519,98 @@ impl Net {
     /// The next step towards a connection
     fn go_on(&mut self, i: usize, now: u64) {
         let late = now > self.lines[i].until;
-        let next = match &self.lines[i].stage {
-            Stage::Waiting(name) if name == "localhost" => Some(self.dial(i, IpAddress::v4(127, 0, 0, 1))),
-            Stage::Waiting(name) if !self.ready && !name.starts_with("127.") => {
-                (late || self.dhcp.is_none()).then_some(Stage::Failed(DOWN))
-            }
-            Stage::Waiting(name) => Some(match name.parse::<Ipv4Address>() {
-                Ok(address) => self.dial(i, address.into()),
-                Err(_) => {
-                    let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
-                    let asked = dns.start_query(self.interface.context(), name, DnsQueryType::A);
-                    asked.map_or(Stage::Failed(NO_HOST), Stage::Asking)
+        let next = match &mut self.lines[i].stage {
+            Stage::Waiting(name) => {
+                let name = name.trim_start_matches('[').trim_end_matches(']').to_string();
+                match name.parse::<IpAddress>() {
+                    _ if name == "localhost" => Some(self.try_all(i, vec![IpAddress::v4(127, 0, 0, 1)], now)),
+                    Ok(address) if address.is_unicast() && is_own(address) => Some(self.try_all(i, vec![address], now)),
+                    _ if !self.ready && !self.has_ipv6() => {
+                        (late || self.dhcp.is_none()).then_some(Stage::Failed(DOWN))
+                    }
+                    Ok(address) => Some(self.try_all(i, vec![address], now)),
+                    Err(_) => {
+                        // Without an address of the same kind, the other computer can't be reached at one.
+                        let kinds = [(self.has_ipv6(), DnsQueryType::Aaaa), (self.ready, DnsQueryType::A)];
+                        let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
+                        let ask = |kind| dns.start_query(self.interface.context(), &name, kind).ok();
+                        let all: Vec<_> = kinds.into_iter().filter(|k| k.0).map(|k| k.1).filter_map(ask).collect();
+                        Some(if all.is_empty() { Stage::Failed(NO_HOST) } else { Stage::Asking(all, Vec::new()) })
+                    }
                 }
-            }),
-            Stage::Asking(query) => {
-                let query = *query;
+            }
+            Stage::Asking(queries, found) => {
                 let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
-                match dns.get_query_result(query) {
-                    Ok(addresses) if !addresses.is_empty() => Some(self.dial(i, addresses[0])),
+                queries.retain(|&query| match dns.get_query_result(query) {
                     Err(GetQueryResultError::Pending) if late => {
                         dns.cancel_query(query);
-                        Some(Stage::Failed(TIMED_OUT))
+                        false
                     }
-                    Err(GetQueryResultError::Pending) => None,
-                    _ => Some(Stage::Failed(NO_HOST)),
+                    Err(GetQueryResultError::Pending) => true,
+                    Err(_) => false,
+                    Ok(addresses) => {
+                        // IPv6 first
+                        let at = if matches!(addresses.first(), Some(IpAddress::Ipv6(_))) { 0 } else { found.len() };
+                        found.splice(at..at, addresses);
+                        false
+                    }
+                });
+                match (queries.is_empty(), core::mem::take(found)) {
+                    (true, found) if found.is_empty() => Some(Stage::Failed(if late { TIMED_OUT } else { NO_HOST })),
+                    (true, found) => Some(self.try_all(i, found, now)),
+                    (false, so_far) => {
+                        *found = so_far;
+                        None
+                    }
                 }
             }
             Stage::Open(handle) => {
-                let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
-                if late && socket.state() == State::SynSent {
-                    self.sockets.remove(*handle);
-                    Some(Stage::Failed(TIMED_OUT))
-                } else {
-                    None
+                let handle = *handle;
+                let more = !self.lines[i].others.is_empty();
+                let late = late || more && now > self.lines[i].next_at;
+                match self.sockets.get::<tcp::Socket>(handle).state() {
+                    State::SynSent if late && !more => Some(Stage::Failed(TIMED_OUT)),
+                    // Refused, or no answer: the next address
+                    State::Closed | State::SynSent if more && (late || !self.is_trying(handle)) => {
+                        let others = core::mem::take(&mut self.lines[i].others);
+                        Some(self.try_all(i, others, now))
+                    }
+                    State::Established => {
+                        self.lines[i].others.clear();
+                        None
+                    }
+                    _ => None,
                 }
+                .inspect(|_| _ = self.sockets.remove(handle))
             }
-            Stage::Failed(_) => None,
+            Stage::Failed(_) | Stage::Found(_) => None,
         };
         if let Some(next) = next {
             self.lines[i].stage = next;
         }
     }
 
-    fn dial(&mut self, i: usize, address: IpAddress) -> Stage {
-        let mut socket = new_socket();
-        // One of the ports for this. Two connections at a time don't get the same one.
-        let own = 49152 + (self.lines[i].id % 16384) as u16;
-        match socket.connect(self.interface.context(), (address, self.lines[i].port), own) {
-            Ok(()) => Stage::Open(self.sockets.add(socket)),
-            Err(_) => Stage::Failed(NO_HOST),
+    fn is_trying(&self, handle: SocketHandle) -> bool {
+        self.sockets.get::<tcp::Socket>(handle).state() == State::SynSent
+    }
+
+    /// Connects to the first of these addresses that is possible, and keeps the others for later.
+    fn try_all(&mut self, i: usize, mut addresses: Vec<IpAddress>, now: u64) -> Stage {
+        if self.lines[i].port == 0 {
+            return Stage::Found(addresses);
         }
+        while !addresses.is_empty() {
+            let address = through_ipv4(addresses.remove(0));
+            let mut socket = new_socket();
+            // One of the ports for this. Two connections at a time don't get the same one.
+            let own = 49152 + (self.lines[i].id % 16384) as u16;
+            if socket.connect(self.interface.context(), (address, self.lines[i].port), own).is_ok() {
+                self.lines[i].others = addresses;
+                self.lines[i].next_at = now + NEXT_ADDRESS_NS;
+                return Stage::Open(self.sockets.add(socket));
+            }
+        }
+        Stage::Failed(NO_HOST)
     }
 
     /// Ends a connection that no program has any more. True once it is gone.
@@ -334,6 +627,11 @@ impl Net {
                     }
                 }
                 let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                // Nobody will read what still arrives. This tells the other side, which would otherwise wait for room.
+                if socket.can_recv() && socket.send_queue() == 0 {
+                    socket.abort();
+                    return false;
+                }
                 socket.close();
                 // What was written still has to arrive.
                 let done = matches!(socket.state(), State::Closed | State::TimeWait);
@@ -343,8 +641,9 @@ impl Net {
                 }
                 false
             }
-            Stage::Asking(query) => {
-                self.sockets.get_mut::<dns::Socket>(self.dns).cancel_query(query);
+            Stage::Asking(ref queries, _) => {
+                let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
+                queries.iter().for_each(|&query| dns.cancel_query(query));
                 true
             }
             _ => true,
@@ -357,10 +656,12 @@ impl Net {
 
     /// Whether the other computer has answered. `None` means not yet.
     pub fn connected(&self, c: &Connection) -> Option<Result<(), i32>> {
-        match self.lines[self.index(c)].stage {
+        let line = &self.lines[self.index(c)];
+        match line.stage {
             Stage::Failed(why) => Some(Err(why)),
             Stage::Open(handle) => match self.sockets.get::<tcp::Socket>(handle).state() {
                 State::SynSent => None,
+                State::Closed if !line.others.is_empty() => None,
                 State::Closed => Some(Err(REFUSED)),
                 _ => Some(Ok(())),
             },
@@ -416,6 +717,9 @@ impl Net {
         if let Some(door) = self.doors.iter().find(|d| d.id == c.0) {
             return door.sockets.iter().any(|&s| self.is_there(s)).then_some(1);
         }
+        if let Some(socket) = self.mailbox(c) {
+            return socket.can_recv().then_some(socket.recv_queue().max(1));
+        }
         let i = self.index(c);
         self.carry(i);
         let Stage::Open(handle) = self.lines[i].stage else { return Some(0) };
@@ -429,6 +733,9 @@ impl Net {
 
     /// How much fits, or `None` if writing would have to wait
     pub fn ready_to_write(&mut self, c: &Connection) -> Option<usize> {
+        if let Some(socket) = self.mailbox(c) {
+            return socket.can_send().then_some(DATAGRAM);
+        }
         let i = self.index(c);
         let Stage::Open(handle) = self.lines[i].stage else { return Some(0) };
         let socket = self.sockets.get::<tcp::Socket>(handle);
@@ -441,6 +748,9 @@ impl Net {
 
     /// Tells the other side that nothing more comes. Reading still works.
     pub fn finish(&mut self, c: &Connection) {
+        if self.mailbox(c).is_some() {
+            return;
+        }
         let i = self.index(c);
         let Stage::Open(handle) = self.lines[i].stage else { return };
         match &mut self.lines[i].session {
@@ -457,6 +767,9 @@ impl Net {
 
     /// `Some(Ok(0))` is the end, `None` means that there may be more later.
     pub fn read(&mut self, c: &Connection, buf: &mut [u8]) -> Option<Result<usize, i32>> {
+        if self.mailbox(c).is_some() {
+            return self.take_datagram(c, buf).map(Ok);
+        }
         let i = self.index(c);
         self.carry(i);
         let Stage::Open(handle) = self.lines[i].stage else { return Some(Err(RESET)) };
@@ -480,6 +793,9 @@ impl Net {
 
     /// `None` means that nothing fits until some of it was sent.
     pub fn write(&mut self, c: &Connection, data: &[u8]) -> Option<Result<usize, i32>> {
+        if self.mailbox(c).is_some() {
+            return Some(self.send_datagram(c, data)).filter(|r| *r != Err(AGAIN));
+        }
         let i = self.index(c);
         let Stage::Open(handle) = self.lines[i].stage else { return Some(Err(RESET)) };
         if let Some((session, _)) = &mut self.lines[i].session {
@@ -501,6 +817,23 @@ impl Net {
     }
 }
 
+/// Whether an address means the computer itself, which needs no network
+fn is_own(address: IpAddress) -> bool {
+    match address {
+        IpAddress::Ipv4(a) => a.is_loopback(),
+        IpAddress::Ipv6(a) => a.is_loopback(),
+    }
+}
+
+/// `::1` is the same computer as 127.0.0.1, but smoltcp sends nothing to it.
+fn through_ipv4(address: IpAddress) -> IpAddress {
+    if address == Ipv6Address::LOCALHOST.into() {
+        IpAddress::v4(127, 0, 0, 1)
+    } else {
+        address
+    }
+}
+
 fn new_socket() -> tcp::Socket<'static> {
     let buffer = || tcp::SocketBuffer::new(vec![0; 65535]);
     let mut socket = tcp::Socket::new(buffer(), buffer());
@@ -518,23 +851,41 @@ struct Wire {
     address: [u8; 6],
     own: VecDeque<Vec<u8>>,
     /// The address and port of the other side of each connection, and the port here
-    callers: Vec<([u8; 4], u16, u16)>,
+    callers: Vec<(IpAddress, u16, u16)>,
+    /// The addresses of this computer
+    own6: Vec<IpAddress>,
+    /// DNS servers that IPv6 routers have told
+    names: Vec<IpAddress>,
+}
+
+/// The kinds of frames, after the two addresses in one
+const IPV4: [u8; 2] = [0x08, 0];
+const ARP: [u8; 2] = [0x08, 0x06];
+const IPV6: [u8; 2] = [0x86, 0xdd];
+
+/// An IPv6 address in a frame
+fn address6(frame: &[u8], at: usize) -> Option<IpAddress> {
+    let octets: [u8; 16] = frame.get(at..at + 16)?.try_into().ok()?;
+    Some(Ipv6Address::from(octets).into())
 }
 
 impl Wire {
     /// Whether a frame asks for a connection that is there already. The other computer sends that again if it got no answer
     /// in time. Another socket that waits at the port would take it for a new one, and then get all that belongs to the first.
     fn asks_again(&mut self, frame: &[u8]) -> bool {
-        if frame.get(12..14) != Some(&[8, 0]) || frame.get(23) != Some(&6) {
-            return false;
-        }
-        let start = 14 + (frame[14] & 15) as usize * 4;
-        let Some(&[a, b, c, d]) = frame.get(start..start + 4) else { return false };
+        let kind = frame.get(12..14).unwrap_or_default();
+        let (from, start) = match (frame.get(14), frame.get(20), frame.get(23)) {
+            (Some(first), _, Some(6)) if kind == IPV4 => {
+                (Some(IpAddress::v4(frame[26], frame[27], frame[28], frame[29])), 14 + (first & 15) as usize * 4)
+            }
+            (_, Some(6), _) if kind == IPV6 => (address6(frame, 22), 54),
+            _ => return false,
+        };
+        let (Some(from), Some(&[a, b, c, d])) = (from, frame.get(start..start + 4)) else { return false };
         // SYN without ACK
         if frame.get(start + 13).is_none_or(|flags| flags & 0x12 != 2) {
             return false;
         }
-        let from = frame[26..30].try_into().unwrap();
         let caller = (from, u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
         let again = self.callers.contains(&caller);
         if !again {
@@ -543,10 +894,39 @@ impl Wire {
         again
     }
 
+    /// Keeps the DNS servers in what an IPv6 router tells everybody. smoltcp takes only the addresses from that.
+    fn learn_names(&mut self, frame: &[u8]) {
+        const ADVERTISEMENT: u8 = 134;
+        const SERVERS: u8 = 25;
+        // Only a router on this cable can send one with this limit.
+        let is_one = frame.len() > 70 && frame[12..14] == IPV6 && frame[20] == 58 && frame[21] == 255;
+        if !is_one || frame[54] != ADVERTISEMENT {
+            return;
+        }
+        let mut at = 70;
+        while let Some(&[kind, length]) = frame.get(at..at + 2) {
+            let end = at + length as usize * 8;
+            if length == 0 || end > frame.len() {
+                return;
+            }
+            if kind == SERVERS {
+                for name in (at + 8..end).step_by(16).filter_map(|at| address6(frame, at)) {
+                    if self.names.len() < 4 && !self.names.contains(&name) {
+                        self.names.push(name);
+                    }
+                }
+            }
+            at = end;
+        }
+    }
+
     fn send(&mut self, frame: Vec<u8>) {
-        // A question for the address of a computer: ARP, and the IP address at the end is the one asked for.
-        let asks = frame.get(12..14) == Some(&[8, 6]) && frame.get(20..22) == Some(&[0, 1]);
-        let for_us = asks && (frame[38] == 127 || frame[28..32] == frame[38..42]);
+        // A question for the card that has an address: ARP, where the IP address at the end is the one asked for, or the
+        // same in IPv6.
+        let asks = frame.get(12..14) == Some(&ARP) && frame.get(20..22) == Some(&[0, 1]);
+        let asks6 = frame.get(12..14) == Some(&IPV6) && frame.get(20) == Some(&58) && frame.get(54) == Some(&135);
+        let for_us = asks && (frame[38] == 127 || frame[28..32] == frame[38..42])
+            || asks6 && address6(&frame, 62).is_some_and(|a| self.own6.contains(&a));
         if frame[..6] == self.address || for_us {
             self.own.push_back(frame);
         } else if let Some(card) = &mut self.card {
@@ -569,6 +949,7 @@ impl Device for Wire {
                 let mut frame = Vec::new();
                 self.card.as_mut()?.receive(&mut frame).then_some(frame)
             })?;
+            self.learn_names(&frame);
             if !self.asks_again(&frame) {
                 break frame;
             }
@@ -600,5 +981,59 @@ impl smoltcp::phy::TxToken for Sending<'_> {
         let result = f(&mut frame);
         self.0.send(frame);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+
+    /// A cable with an IPv6 router that has the prefix 2001:db8:: and the DNS server 2001:db8::53
+    #[derive(Clone, Default)]
+    struct Router(Rc<RefCell<VecDeque<Vec<u8>>>>);
+
+    impl Card for Router {
+        fn address(&self) -> [u8; 6] {
+            [2, 0, 0, 0, 0, 9]
+        }
+        fn receive(&mut self, frame: &mut Vec<u8>) -> bool {
+            self.0.borrow_mut().pop_front().map(|f| *frame = f).is_some()
+        }
+        fn send(&mut self, frame: &[u8]) {
+            // Only when a computer asks for routers
+            if frame[12..14] != IPV6 || frame[20] != 58 || frame[54] != 133 {
+                return;
+            }
+            let router = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+            let everybody = Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+            let prefix = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0).octets();
+            let mut text = vec![134, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+            text.extend([3, 4, 64, 0xc0, 0, 0, 14, 16, 0, 0, 14, 16, 0, 0, 0, 0]);
+            text.extend(prefix);
+            text.extend([25, 3, 0, 0, 0, 0, 14, 16]);
+            text.extend(prefix);
+            *text.last_mut().unwrap() = 0x53;
+            Icmpv6Packet::new_unchecked(&mut text[..]).fill_checksum(&router, &everybody);
+            let mut out =
+                vec![0x33, 0x33, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0x86, 0xdd, 0x60, 0, 0, 0, 0, text.len() as u8, 58, 255];
+            out.extend(router.octets());
+            out.extend(everybody.octets());
+            out.extend(text);
+            self.0.borrow_mut().push_back(out);
+        }
+    }
+
+    #[test]
+    fn a_router_gives_ipv6_addresses() {
+        let mut net = Net::new(Some(Box::new(Router::default())), Settings::default(), 7);
+        assert!(!net.has_ipv6());
+        (0..20).for_each(|i| net.poll(i * 500_000_000));
+        let text = net.describe();
+        for line in ["address 2001:db8::ff:fe00:9/64", "router fe80::1", "names 2001:db8::53"] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert!(net.has_ipv6());
     }
 }

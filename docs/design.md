@@ -23,8 +23,8 @@ another one or of the kernel.
 | `web` | the page of muruos.henare.dev |
 | `xtask` | `cargo xtask ...`: builds, images, QEMU, boot tests, the website |
 
-A kernel crate implements the trait `Host` (console, clock, random numbers, disks, a network card, idling, power off), and calls
-`Kernel::run_shell`. A new board is one more such crate.
+A kernel crate implements the trait `Host` (console, clock, random numbers, disks, a network card, idling, power off),
+and calls `Kernel::run_shell`. A new board is one more such crate.
 
 ## How programs run
 
@@ -41,18 +41,19 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, disk
 
 ## Users
 
-`/etc/users` has a line `NAME:NUMBER:FOLDER` for each user. At the start there are `root`, who may do everything, and `muru`,
-who has `/home`. `user add NAME` makes another one with a file system of its own at `/NAME`, so each can have snapshots, a
-limit and a passphrase.
+`/etc/users` has a line `NAME:NUMBER:FOLDER` for each user. At the start there are `root`, who may do everything, and
+`muru`, who has `/home`. `user add NAME` makes another one with a file system of its own at `/NAME`, so each can have
+snapshots, a limit and a passphrase.
 
-- **Logging in.** The kernel starts `mush -l` as root. It asks for a name if there are several users, and for the password if
-  that user has one, and goes on as that user. `exit` leads back there.
-- **Changing the user.** There are no programs that run as root for others. `su` calls `become` with a password, the kernel
-  compares it with the hash in `/etc/passwords`, and from then on that program and those it starts are of the other user.
+- **Logging in.** The kernel starts `mush -l` as root. It asks for a name if there are several users, and for the
+  password if that user has one, and goes on as that user. `exit` leads back there.
+- **Changing the user.** There are no programs that run as root for others. `su` calls `become` with a password, the
+  kernel compares it with the hash in `/etc/passwords`, and from then on that program and those it starts are of the
+  other user.
 - **Without a password** nobody is asked for one, and that is how root and `muru` start. So everybody at the keyboard can
   become root until `su root passwd` gives root a password.
-- **Files** have an owner and a mode, as on Unix. The kernel checks them for each folder of a path, and when a file is opened.
-  Every user is a group of their own. In `/tmp` only the owner of a file can remove it.
+- **Files** have an owner and a mode, as on Unix. The kernel checks them for each folder of a path, and when a file is
+  opened. Every user is a group of their own. In `/tmp` only the owner of a file can remove it.
 - **To run a program** it is enough to be able to read it. WASI has no way to mark a file as a program, so a compiler
   couldn't.
 - **Snapshots and encryption** of a file system are for whoever owns the folder at its top. Other commands of `fs` that
@@ -66,34 +67,36 @@ limit and a passphrase.
 - **One file per program.** Those in Murulang take 600 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
-  and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor about 15.
-- **The shell is an ordinary program.** It needs `spawn`, `wait`, `signal` and `pipe`, which WASI lacks, so those are in a module of
-  our own, `muruos`.
-- **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C, ctrl-Z and ctrl-D), so that it is the same for every
-  program and on every console. The shell asks for single keys and edits its line itself.
+  and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor
+  about 15.
+- **The shell is an ordinary program.** It needs `spawn`, `wait`, `signal` and `pipe`, which WASI lacks, so those are in
+  a module of our own, `muruos`.
+- **The terminal belongs to the kernel** (showing keys, backspace, ctrl-C, ctrl-Z and ctrl-D), so that it is the same
+  for every program and on every console. The shell asks for single keys and edits its line itself.
 - **Memory.** On x86 the kernel uses the largest free region that the boot loader reports. On aarch64 it is always the
   256 MB after the kernel, and on riscv64 the first 256 MB of the machine.
 
 ## The disk
 
-[The file system](files.md) has checksums, snapshots, mirrors and copies to other computers. All files are in it, and `/bin`
-too. The image that the kernel starts with is unpacked onto the disk once for each version of MuruOS.
+[The file system](files.md) has checksums, snapshots, mirrors and copies to other computers. All files are in it, and
+`/bin` too. The image that the kernel starts with is unpacked onto the disk once for each version of MuruOS.
 
 - **Devices.** `/dev` has `null`, `zero`, `random`, `urandom` and `tty`.
 - **Memory.** A cache of 1/16 of the memory, at most 64 MB, has the blocks that were used last.
-- **Drivers.** `ata` for the IDE ports of PCs, which QEMU and v86 have, `virtio` for virtual machines, `nvme`, and `ahci` for
-  SATA. Each waits until the disk has done one request before it sends the next.
-- **The website** gives v86 a disk of 1 GB and stores the parts of it that were written in the browser's IndexedDB. A second
-  tab gets an empty disk that isn't stored.
+- **Drivers.** `ata` for the IDE ports of PCs, which QEMU and v86 have, `virtio` for virtual machines, `nvme`, and
+  `ahci` for SATA. Each waits until the disk has done one request before it sends the next.
+- **The website** gives v86 a disk of 1 GB and stores the parts of it that were written in the browser's IndexedDB. A
+  second tab gets an empty disk that isn't stored.
 
 ## The network
 
-`net` uses [smoltcp](https://github.com/smoltcp-rs/smoltcp) for IPv4, TCP, DHCP and DNS. After the start it asks for an
-address with DHCP, and again until it gets one. With `address 10.0.0.2/24` in `/etc/network` it uses that instead, and lines
-with `router` and `names` have the addresses of the router and of DNS servers. `/etc/hosts` has names for addresses, as on
-Unix. `localhost` is this computer, also without a card. A program calls `dial` in the module `muruos` with a name and a port, and
-gets a descriptor to read from and write to like a pipe. If the other computer can't be found or reached within 15 seconds,
-that is an error. `lib/system.muru` has this as `connect!`, and `/bin/fetch` speaks HTTP over it.
+`net` uses [smoltcp](https://github.com/smoltcp-rs/smoltcp) for IPv4, IPv6, TCP, UDP, DHCP and DNS. After the start it
+asks for an address with DHCP, and again until it gets one, and IPv6 routers for theirs and for DNS servers. With
+`address 10.0.0.2/24` in `/etc/network` it uses that instead, and lines with `router` and `names` have the addresses of
+the router and of DNS servers. `/etc/hosts` has names for addresses, as on Unix. `localhost` is this computer, also
+without a card. A program calls `dial` in the module `muruos` with a name and a port, and gets a descriptor to read from
+and write to like a pipe. If the other computer can't be found or reached within 15 seconds, that is an error.
+`lib/system.muru` has this as `connect!`, and `/bin/fetch` speaks HTTP over it.
 
 - **Cards.** `ne2k` for NE2000 on PCI, which QEMU and v86 have, and `virtio`. The kernel looks for frames
   whenever it has been through all programs, so there are no interrupts.
@@ -102,7 +105,12 @@ that is an error. `lib/system.muru` has this as `connect!`, and `/bin/fetch` spe
   `fetch` sends the whole address there for `https://`, so the browser makes the encrypted connection. The file
   `/etc/web-proxy`, which only the website has, says where.
 - **Ports.** `listen` in the module `muruos` opens one, and `sock_accept` of WASI takes the connections. 16 can wait.
-- **Not there yet:** IPv6, UDP for programs.
+- **Which address.** If both computers have IPv6, that is tried first. An address that doesn't answer for 2 seconds is
+  given up for the next one.
+- **Datagrams.** `datagrams` opens a UDP port. Each read gives one datagram, after a line with the address and port that
+  it is from, and each write sends one that starts with such a line.
+- **`ping`** asks another computer for an answer, and this computer answers others. `net` shows addresses, ports and
+  connections.
 
 ### Encryption
 
@@ -110,23 +118,24 @@ that is an error. `lib/system.muru` has this as `connect!`, and `/bin/fetch` spe
 [RustCrypto](https://github.com/RustCrypto). It is in the kernel because programs are interpreted, which would make the
 arithmetic slow there. A program calls `encrypt` for a connection that it has, and reads and writes as before.
 
-- **Keys** are agreed on with X25519MLKEM768, X25519 or P-256, and the data is encrypted with ChaCha20-Poly1305 or AES-GCM.
-  Servers that only have TLS 1.2 are refused.
+- **Keys** are agreed on with X25519MLKEM768, X25519 or P-256, and the data is encrypted with ChaCha20-Poly1305 or
+  AES-GCM. Servers that only have TLS 1.2 are refused.
 - **Certificates** are checked for the name, the time and the signatures, up to the authorities that Mozilla trusts. Files
   `/etc/certificates/*.pem` add others. Revoked certificates aren't noticed.
-- **Random numbers** come from ChaCha20. Its key is mixed from the instruction of the processor for this (RDRAND, RNDR) or a
-  virtio device, the clocks, the times at which keys are pressed, and `/etc/seed`, which each start replaces.
+- **Random numbers** come from ChaCha20. Its key is mixed from the instruction of the processor for this (RDRAND, RNDR)
+  or a virtio device, the clocks, the times at which keys are pressed, and `/etc/seed`, which each start replaces.
 
 ## Virtio
 
-`virtio` in `crates/core` has disks, network cards and random numbers, as virtio 1.0 describes them. On ARM and RISC-V their
-registers are at fixed addresses. On PCs `pci` finds them, also behind bridges, and the registers are reached through the
-configuration of the device, because their memory can be far above 4 GB. The kernel tells the devices not to interrupt it.
+`virtio` in `crates/core` has disks, network cards and random numbers, as virtio 1.0 describes them. On ARM and RISC-V
+their registers are at fixed addresses. On PCs `pci` finds them, also behind bridges, and the registers are reached
+through the configuration of the device, because their memory can be far above 4 GB. The kernel tells the devices not to
+interrupt it.
 
 ## Missing
 
 1. **More disks.** SD cards on the Pi, and USB. FAT32, to exchange files with other systems.
-2. **More of the network.** IPv6, and drivers for the cards of real computers. The Pi 3 needs USB for it, the
+2. **More of the network.** Drivers for the cards of real computers. The Pi 3 needs USB for it, the
    Pi 4 a driver of its own.
 3. **USB keyboards.** PCs read PS/2, which many BIOS machines also imitate for USB. A Pi has only the serial port.
 4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.

@@ -75,10 +75,10 @@ impl Ne2k {
             card.set(GROUPS + i, 0xff);
         }
         card.set(WRITE_PAGE, START + 1);
-        // Go: frames for this address and for everybody
+        // Go: frames for this address, for everybody, and for groups, which IPv6 needs
         card.set(COMMAND, 0x22);
         card.set(TRANSMIT, 0);
-        card.set(RECEIVE, 0x04);
+        card.set(RECEIVE, 0x0c);
         card
     }
 

@@ -54,7 +54,11 @@ beside(to, next) =
   else next
 
 save! : (Answer, Option(bytes)) -> Result(())
-save!(answer, None) = content!(answer, io.stdout)
+save!(answer, None) =
+  match content!(answer, io.stdout)
+    # Whoever reads has enough, such as `head`.
+    Error("Broken pipe") -> Ok(())
+    result -> result
 save!(answer, Some(name)) =
   match file.create!(name)
     Error(why) -> Error(why)
@@ -71,7 +75,9 @@ place(address) =
   end = otherwise(bytes.find(rest, '/'), len(rest))
   name = slice(rest, 0, end)
   path = if end == len(rest) then "/" else slice(rest, end, len(rest))
-  colon = otherwise(bytes.find(name, ':'), len(name))
+  # An IPv6 address has colons too, and is in brackets.
+  after = if name != "" and name[0] == '[' then otherwise(bytes.find(name, ']'), 0) else 0
+  colon = after + otherwise(bytes.find(slice(name, after, len(name)), ':'), len(name) - after)
   port = tool.whole(slice(name, colon + 1, len(name)), if secure then 443 else 80)
   if colon == 0 then Error("The address has no name") else Ok(Place(secure, slice(name, 0, colon), port, path))
 
