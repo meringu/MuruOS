@@ -157,11 +157,22 @@ pub mod shared {
 pub trait Asm: Default {
     /// Registers for values, and registers for variables. The code here can use others in between.
     const POOL: &'static [u8];
+    /// Whether registers are too small for 64 bits. Then only those of the pool from `NARROW` on have a place for them, in
+    /// memory.
+    const PAIRS: bool = false;
+    const NARROW: usize = Self::POOL.len();
     const PINNED: &'static [u8];
     const FLOAT_POOL: &'static [u8];
     const FLOAT_PINNED: &'static [u8];
     /// How many bytes a call puts on the stack of return addresses
     const RETURN: usize;
+
+    /// Tells where the block is that the code and the kernel share, if the code has to know it.
+    fn begin(&mut self, _block: usize) {}
+    /// With `PAIRS`, a slot as a register of 64 bits
+    fn slot_register(_slot: u32) -> Option<u8> {
+        None
+    }
 
     fn code(&mut self) -> &mut Vec<u8>;
     fn here(&mut self) -> usize {
@@ -184,8 +195,8 @@ pub trait Asm: Default {
     fn constant(&mut self, d: u8, value: u64);
     fn load_slot(&mut self, d: u8, slot: u32, wide: bool);
     fn store_slot(&mut self, slot: u32, s: u8);
-    fn store_constant(&mut self, slot: u32, value: u64);
-    fn copy_slot(&mut self, to: u32, from: u32);
+    fn store_constant(&mut self, slot: u32, value: u64, wide: bool);
+    fn copy_slot(&mut self, to: u32, from: u32, wide: bool);
     fn float_copy(&mut self, d: u8, s: u8);
     fn load_float(&mut self, d: u8, slot: u32);
     fn store_float(&mut self, slot: u32, s: u8);
@@ -196,6 +207,11 @@ pub trait Asm: Default {
     fn shift(&mut self, op: Shift, wide: bool, d: u8, a: u8, by: Src);
     /// Jumps to the first label if `b` is 0, and to the second one if the result is too large.
     fn divide(&mut self, op: Divide, wide: bool, d: u8, a: u8, b: u8, traps: [Label; 2]);
+    /// With `PAIRS`, divides numbers of 64 bits in slots and puts the result into the first one. Jumps before it changes
+    /// anything if that takes more than a few instructions.
+    fn divide_slots(&mut self, _op: Divide, _a: u32, _b: u32, _other: Label) {
+        unreachable!("this processor has an instruction for it")
+    }
     fn unary(&mut self, op: Unary, wide: bool, d: u8, a: u8);
     /// 1 or 0
     fn set(&mut self, compare: Compare, d: u8);

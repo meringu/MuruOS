@@ -320,7 +320,7 @@ impl Asm for A64 {
         self.at(0xf900_0000, 8, s, FRAME, slot * 8);
     }
 
-    fn store_constant(&mut self, slot: u32, value: u64) {
+    fn store_constant(&mut self, slot: u32, value: u64, _: bool) {
         if value == 0 {
             return self.store_slot(slot, ZERO);
         }
@@ -328,7 +328,7 @@ impl Asm for A64 {
         self.store_slot(slot, X16);
     }
 
-    fn copy_slot(&mut self, to: u32, from: u32) {
+    fn copy_slot(&mut self, to: u32, from: u32, _: bool) {
         if to != from {
             self.load_slot(X16, from, true);
             self.store_slot(to, X16);

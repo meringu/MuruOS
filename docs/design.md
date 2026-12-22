@@ -2,9 +2,8 @@
 
 The user space of MuruOS is WebAssembly. A program is a WASI preview 1 command, and a WASI import is the system call.
 There is no ring 3, no page table per program and no ELF loader. Every memory access is checked, so a program can't read
-or change the memory of another one or of the kernel. On 64-bit PCs and on ARM the kernel compiles programs to machine
-code, with these checks in it. The 32-bit kernel and the one for RISC-V contain an interpreter,
-[wasmi](https://github.com/wasmi-labs/wasmi). On the processor of [Circuits](https://github.com/meringu/circuits)
+or change the memory of another one or of the kernel. On PCs and on ARM the kernel compiles programs to machine code,
+with these checks in it. The kernel for RISC-V contains an interpreter, [wasmi](https://github.com/wasmi-labs/wasmi). On the processor of [Circuits](https://github.com/meringu/circuits)
 neither is needed: it runs WebAssembly itself, and makes the same checks.
 
 ## Layout
@@ -76,8 +75,10 @@ snapshots, a limit and a passphrase.
 - **One file per program.** Those in Murulang take 750 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
-  and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor
-  about 15.
+  and has 820 KB. On the website, `muru run hello.muru` takes 2 seconds the first time, when the compiler itself is
+  turned into machine code, and then less than 1. Compiling the editor takes 2 to 4 seconds.
+- **Machine code** is made in one pass when a program is started, and kept for the next start. On 32-bit PCs, numbers of
+  64 bits stay in memory, because the processor has only eight registers. Without SSE2, programs are interpreted there.
 - **What runs the instructions** is behind the traits in `engine` of `crates/core`. `interpreter` has wasmi, which works
   on every processor. A kernel can bring another one with `Host::engine`, and leave wasmi out with `default-features =
   false`. The riscv64 kernel has both, and chooses when it starts. Its `programs` prepares each function for the
@@ -131,7 +132,7 @@ and write to like a pipe. If the other computer can't be found or reached within
 ### Encryption
 
 `crates/crypto` has TLS 1.3 with [rustls](https://github.com/rustls/rustls) and the ciphers of
-[RustCrypto](https://github.com/RustCrypto). It is in the kernel because two of the kernels interpret programs, which
+[RustCrypto](https://github.com/RustCrypto). It is in the kernel because the one for RISC-V interprets programs, which
 would make the arithmetic slow there. A program calls `encrypt` for a connection that it has, and reads and writes as
 before.
 

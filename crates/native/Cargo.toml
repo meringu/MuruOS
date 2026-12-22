@@ -2,7 +2,7 @@
 name = "muru-native"
 edition.workspace = true
 version.workspace = true
-description = "Compiles WebAssembly to machine code for x86_64 and aarch64."
+description = "Compiles WebAssembly to machine code for x86 with 32 and 64 bits and for aarch64."
 
 [dependencies]
 wasmparser = { version = "0.264", default-features = false, features = ["validate"] }

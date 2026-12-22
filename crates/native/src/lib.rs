@@ -16,6 +16,8 @@ mod compile;
 mod operation;
 #[cfg(target_arch = "x86_64")]
 mod x64;
+#[cfg(target_arch = "x86")]
+mod x86;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -23,13 +25,16 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use asm::{shared, Asm, Stubs};
 use compile::cause;
+use core::cell::Cell;
 use operation::Operation;
 use wasmparser::{
-    ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, Operator, Payload, TypeRef, ValidPayload,
+    ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, Operator, Payload, TypeRef, ValType, ValidPayload,
 };
 
 #[cfg(target_arch = "x86_64")]
 type Processor = x64::X64;
+#[cfg(target_arch = "x86")]
+type Processor = x86::X86;
 #[cfg(target_arch = "aarch64")]
 type Processor = a64::A64;
 
@@ -99,10 +104,21 @@ pub struct Module {
     data: Vec<(usize, Vec<u8>)>,
     /// The code only reads it.
     table: Vec<[u64; 2]>,
-    /// The name, the place, and the numbers of parameters and results of each function that is exported
-    exports: Vec<(String, usize, usize, usize)>,
-    /// For each function that is imported, how many parameters it has
-    imports: Vec<usize>,
+    exports: Vec<Export>,
+    /// The parameters of each function that is imported
+    imports: Vec<Sizes>,
+    /// If the code has the address of the shared block in it, all programs use this one in turn.
+    block: Box<[Cell<u64>]>,
+}
+
+/// For each value whether it has 64 bits
+type Sizes = Box<[bool]>;
+
+struct Export {
+    name: String,
+    place: usize,
+    params: usize,
+    results: Sizes,
 }
 
 pub struct Program {
@@ -113,6 +129,13 @@ pub struct Program {
     values: Vec<u64>,
     /// ARM wants it at multiples of 16 bytes.
     returns: Vec<u128>,
+}
+
+/// The first values, with zeros in the upper halves of those that have 32 bits. Not every processor writes them.
+fn clean<'a>(values: &'a mut [u64], sizes: &[bool]) -> &'a [u64] {
+    let values = &mut values[..sizes.len()];
+    values.iter_mut().zip(sizes).filter(|(_, wide)| !**wide).for_each(|(v, _)| *v &= u32::MAX as u64);
+    values
 }
 
 fn wrong(e: impl ToString) -> Problem {
@@ -156,7 +179,7 @@ impl Module {
             globals: Vec::new(),
         };
         let mut asm = Processor::default();
-        let stubs = asm.stubs();
+        let (mut stubs, mut block) = (Stubs::default(), Box::<[Cell<u64>]>::default());
         let mut calls = Vec::new();
         // Where each function starts that isn't imported
         let mut places: Vec<usize> = Vec::new();
@@ -254,11 +277,18 @@ impl Module {
                             return unsupported("parts of the memory that are copied later");
                         };
                         let at = constant(&offset_expr, &globals)? as usize;
-                        if at + d.data.len() > memory {
+                        if at.checked_add(d.data.len()).is_none_or(|end| end > memory) {
                             return Err(wrong("data is outside of the memory"));
                         }
                         data.push((at, d.data.to_vec()));
                     }
+                }
+                Payload::CodeSectionStart { .. } => {
+                    if Processor::PAIRS {
+                        block = alloc::vec![Cell::new(0); shared::GLOBALS as usize / 8 + globals.len()].into();
+                    }
+                    asm.begin(block.as_ptr() as usize);
+                    stubs = asm.stubs();
                 }
                 Payload::CodeSectionEntry(body) => {
                     let ValidPayload::Func(check, _) = valid else { return Err(wrong("a function isn't one")) };
@@ -278,16 +308,19 @@ impl Module {
         for call in calls {
             asm.patch_call(call.at, places[(call.function - imported) as usize]);
         }
-        let counts = |f: u32| {
-            let ty = &module.types[module.functions[f as usize] as usize];
-            (ty.params().len(), ty.results().len())
-        };
+        let kind = |f: u32| &module.types[module.functions[f as usize] as usize];
+        let sizes = |types: &[ValType]| types.iter().map(|t| matches!(t, ValType::I64 | ValType::F64)).collect();
         if exports.iter().any(|e| e.1 < imported) {
             exports.retain(|e| e.1 >= imported);
         }
         let exports = exports
             .into_iter()
-            .map(|(name, f)| (name, places[(f - imported) as usize], counts(f).0, counts(f).1))
+            .map(|(name, f)| Export {
+                name,
+                place: places[(f - imported) as usize],
+                params: kind(f).params().len(),
+                results: sizes(kind(f).results()),
+            })
             .collect();
         let code = core::mem::take(asm.code());
         let size = code.len();
@@ -297,13 +330,13 @@ impl Module {
                 if f < imported {
                     return unsupported("a function of the kernel in a table");
                 }
-                let entry = table.get_mut(at + i).ok_or_else(|| wrong("the table is too small"))?;
+                let entry = table.get_mut(at.saturating_add(i)).ok_or_else(|| wrong("the table is too small"))?;
                 let kind = module.same[module.functions[f as usize] as usize];
                 *entry = [(code.address() + places[(f - imported) as usize]) as u64, kind as u64];
             }
         }
-        let imports = (0..imported).map(|f| counts(f).0).collect();
-        Ok(Module { code, size, stubs, globals, memory, most_memory, data, table, exports, imports })
+        let imports = (0..imported).map(|f| sizes(kind(f).params())).collect();
+        Ok(Module { code, size, stubs, globals, memory, most_memory, data, table, exports, imports, block })
     }
 
     /// How many bytes the code has
@@ -339,7 +372,7 @@ impl Program {
 
     /// Prepares to run an exported function. `None` if there is none with this name and so many parameters.
     pub fn start(&mut self, name: &str, arguments: &[u64]) -> Option<()> {
-        let &(_, at, params, _) = self.module.exports.iter().find(|e| e.0 == name)?;
+        let &Export { place: at, params, .. } = self.module.exports.iter().find(|e| e.name == name)?;
         if params != arguments.len() {
             return None;
         }
@@ -354,9 +387,9 @@ impl Program {
     }
 
     /// The results of a function that is done
-    pub fn results(&self, name: &str) -> &[u64] {
-        let count = self.module.exports.iter().find(|e| e.0 == name).map_or(0, |e| e.3);
-        &self.values[..count]
+    pub fn results(&mut self, name: &str) -> &[u64] {
+        let sizes = self.module.exports.iter().find(|e| e.name == name).map_or(&[][..], |e| &e.results);
+        clean(&mut self.values, sizes)
     }
 
     /// The memory, which can be somewhere else after the program ran
@@ -370,9 +403,9 @@ impl Program {
     }
 
     /// The arguments of the call that stopped the program
-    pub fn arguments(&self, function: u32) -> &[u64] {
+    pub fn arguments(&mut self, function: u32) -> &[u64] {
         let at = self.operands();
-        &self.values[at..at + self.module.imports[function as usize]]
+        clean(&mut self.values[at..], &self.module.imports[function as usize])
     }
 
     /// The result of the call that stopped the program
@@ -386,12 +419,13 @@ impl Program {
 
     /// What is left of the share
     pub fn left(&self) -> u64 {
-        (self.get(shared::FUEL) as i64).max(0) as u64
+        let left = self.get(shared::FUEL);
+        (if Processor::PAIRS { left as i32 as i64 } else { left as i64 }).max(0) as u64
     }
 
     /// Goes on for about so many instructions, or until something else stops the program.
     pub fn run(&mut self, share: u64) -> Stop {
-        self.set(shared::FUEL, share.min(i64::MAX as u64));
+        self.set(shared::FUEL, share.min(if Processor::PAIRS { i32::MAX as u64 } else { i64::MAX as u64 }));
         loop {
             self.set(shared::MEMORY, self.memory.as_ptr() as u64);
             self.set(shared::LENGTH, self.memory.len() as u64);
@@ -399,7 +433,10 @@ impl Program {
             unsafe {
                 let enter = self.module.code.address() + self.module.stubs.enter;
                 let enter: extern "C" fn(*mut u64) = core::mem::transmute(enter as *const ());
+                let block = &self.module.block;
+                block.iter().zip(&self.shared).for_each(|(to, from)| to.set(*from));
                 enter(self.shared.as_mut_ptr());
+                block.iter().zip(&mut self.shared).for_each(|(from, to)| *to = from.get());
             }
             match self.get(shared::CAUSE) as u32 {
                 cause::DONE => return Stop::Done,
@@ -411,7 +448,7 @@ impl Program {
                 }
                 cause::UNREACHABLE => return Stop::Failed("unreachable"),
                 cause::OUTSIDE => return Stop::Failed("out of bounds memory access"),
-                cause::BY_ZERO => return Stop::Failed("integer divide by zero"),
+                cause::BY_ZERO => return Stop::Failed(operation::BY_ZERO),
                 cause::OVERFLOW => return Stop::Failed(operation::TOO_LARGE),
                 cause::TABLE => return Stop::Failed("undefined element"),
                 cause::KIND => return Stop::Failed("indirect call type mismatch"),
@@ -455,11 +492,11 @@ impl Program {
         let at = self.operands();
         let given = |i: usize| self.values.get(at + i).copied().unwrap_or(0);
         let (a, b, c) = (given(0), given(1), given(2));
-        let part = |at: u64, size: u64| (at as u32 as usize, at as u32 as usize + size as u32 as usize);
+        let part = |at: u64, size: u64| (at as u32 as usize, (at as u32 as usize).saturating_add(size as u32 as usize));
         match operation {
             Operation::Grow => {
                 let old = self.memory.len();
-                let size = old + a as u32 as usize * PAGE;
+                let size = (a as u32 as usize).saturating_mul(PAGE).saturating_add(old);
                 let fits = size <= self.module.most_memory && self.memory.try_reserve(size - old).is_ok();
                 if fits {
                     self.memory.resize(size, 0);

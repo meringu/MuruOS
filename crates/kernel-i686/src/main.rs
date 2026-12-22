@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod cpu;
 mod input;
 mod io;
 mod serial;
@@ -16,8 +17,11 @@ use linked_list_allocator::LockedHeap;
 use muru_core::ahci;
 use muru_core::ata;
 use muru_core::console::Console;
+use muru_core::engine::Engine;
 use muru_core::files::Disk;
 use muru_core::host::Host;
+use muru_core::interpreter::Interpreter;
+use muru_core::native::{self, Native};
 use muru_core::ne2k;
 use muru_core::net::Card;
 use muru_core::nvme;
@@ -79,6 +83,13 @@ struct I686Host {
 }
 
 impl Host for I686Host {
+    fn engine(&mut self) -> Box<dyn Engine> {
+        if cpu::start_floats() {
+            Box::new(Native::new(native::in_place))
+        } else {
+            Box::new(Interpreter)
+        }
+    }
     fn console_write(&mut self, data: &[u8]) {
         console_write(data);
     }

@@ -124,6 +124,10 @@ pub struct Compiler<'m, A: Asm> {
     results: Vec<ValType>,
 }
 
+fn is_wide(ty: ValType) -> bool {
+    matches!(ty, ValType::I64 | ValType::F64)
+}
+
 fn is_float(ty: ValType) -> bool {
     matches!(ty, ValType::F32 | ValType::F64)
 }
@@ -188,6 +192,7 @@ pub fn function<A: Asm>(
     for i in order {
         let home = match is_float(types[i]) {
             true => floats.next().map(|&r| Home::Float(r)),
+            false if A::PAIRS && types[i] == ValType::I64 => None,
             false => ints.next().map(|&r| Home::Reg(r)),
         };
         let Some(home) = home else { continue };
@@ -228,14 +233,15 @@ impl<A: Asm> Compiler<'_, A> {
         let cost = self.spend();
         for i in 0..self.locals.len() {
             match self.locals[i].home {
-                Home::Slot if i >= params => self.asm.store_constant(i as u32, 0),
+                Home::Slot if i >= params => self.asm.store_constant(i as u32, 0, is_wide(self.locals[i].ty)),
                 Home::Slot => {}
                 Home::Reg(r) if i < params => self.asm.load_slot(r, i as u32, self.locals[i].ty == ValType::I64),
                 Home::Reg(r) => self.asm.constant(r, 0),
                 Home::Float(r) if i < params => self.asm.load_float(r, i as u32),
                 Home::Float(r) => {
-                    self.asm.constant(A::POOL[0], 0);
-                    self.asm.bits_to_float(r, A::POOL[0]);
+                    let zero = A::POOL[A::POOL.len() - 1];
+                    self.asm.constant(zero, 0);
+                    self.asm.bits_to_float(r, zero);
                 }
             }
         }
@@ -324,13 +330,15 @@ impl<A: Asm> Compiler<'_, A> {
     }
 
     /// A register that isn't used. If there is none, the value that is furthest down goes to its slot.
-    fn new_reg(&mut self) -> u8 {
+    fn new_reg(&mut self, wide: bool) -> u8 {
+        let which = if A::PAIRS && wide { A::NARROW..A::POOL.len() } else { 0..A::NARROW };
         loop {
-            if let Some(i) = (0..A::POOL.len()).find(|i| self.used & 1 << i == 0) {
+            if let Some(i) = which.clone().find(|i| self.used & 1 << i == 0) {
                 self.used |= 1 << i;
                 return A::POOL[i];
             }
-            let i = (self.settled..self.stack.len()).find(|&i| matches!(self.stack[i].loc, Loc::Reg(_)));
+            let fits = |loc| matches!(loc, Loc::Reg(r) if A::POOL[which.clone()].contains(&r));
+            let i = (self.settled..self.stack.len()).find(|&i| fits(self.stack[i].loc));
             let i = i.expect("some registers are on the stack");
             self.spill(i);
         }
@@ -376,12 +384,12 @@ impl<A: Asm> Compiler<'_, A> {
     /// Writes a value to a slot, and frees its register. `i` is its place on the stack.
     fn store(&mut self, v: Value, slot: u32, i: usize) {
         match v.loc {
-            Loc::Slot => self.asm.copy_slot(slot, self.slot(i)),
+            Loc::Slot => self.asm.copy_slot(slot, self.slot(i), is_wide(v.ty)),
             Loc::Reg(r) => self.asm.store_slot(slot, r),
             Loc::Float(r) => self.asm.store_float(slot, r),
-            Loc::Const(n) => self.asm.store_constant(slot, n),
+            Loc::Const(n) => self.asm.store_constant(slot, n, is_wide(v.ty)),
             Loc::Local(l) => match self.locals[l as usize].home {
-                Home::Slot => self.asm.copy_slot(slot, l),
+                Home::Slot => self.asm.copy_slot(slot, l, is_wide(v.ty)),
                 Home::Reg(r) => self.asm.store_slot(slot, r),
                 Home::Float(r) => self.asm.store_float(slot, r),
             },
@@ -412,34 +420,32 @@ impl<A: Asm> Compiler<'_, A> {
 
     /// The register with a value that was just popped. It can belong to a variable, so it is only for reading.
     fn reg(&mut self, v: Value) -> u8 {
-        let wide = v.ty == ValType::I64;
-        match v.loc {
-            Loc::Reg(r) => r,
-            Loc::Local(l) if matches!(self.locals[l as usize].home, Home::Reg(_)) => {
-                let Home::Reg(r) = self.locals[l as usize].home else { unreachable!() };
-                r
-            }
-            _ => {
-                let d = self.new_reg();
-                match v.loc {
-                    Loc::Const(n) => self.asm.constant(d, n),
-                    Loc::Local(l) => self.asm.load_slot(d, l, wide),
-                    Loc::Slot => self.asm.load_slot(d, self.slot(self.stack.len()), wide),
-                    _ => unreachable!("floats and comparisons aren't asked for here"),
-                }
-                d
-            }
-        }
+        self.reg_at(v, 0)
     }
 
     /// The same for `depth` values further down, when several are popped at once
     fn reg_at(&mut self, v: Value, depth: usize) -> u8 {
-        if v.loc == Loc::Slot {
-            let d = self.new_reg();
-            self.asm.load_slot(d, self.slot(self.stack.len() + depth), v.ty == ValType::I64);
-            return d;
+        let wide = v.ty == ValType::I64;
+        let slot = match v.loc {
+            Loc::Reg(r) => return r,
+            Loc::Const(n) => {
+                let d = self.new_reg(wide);
+                self.asm.constant(d, n);
+                return d;
+            }
+            Loc::Local(l) => match self.locals[l as usize].home {
+                Home::Reg(r) => return r,
+                _ => l,
+            },
+            Loc::Slot => self.slot(self.stack.len() + depth),
+            _ => unreachable!("floats and comparisons aren't asked for here"),
+        };
+        if let (true, Some(r)) = (wide, A::slot_register(slot)) {
+            return r;
         }
-        self.reg(v)
+        let d = self.new_reg(wide);
+        self.asm.load_slot(d, slot, wide);
+        d
     }
 
     fn float_at(&mut self, v: Value, depth: usize) -> u8 {
@@ -455,7 +461,7 @@ impl<A: Asm> Compiler<'_, A> {
         let d = self.new_float();
         match v.loc {
             Loc::Const(n) => {
-                let r = self.new_reg();
+                let r = self.new_reg(is_wide(v.ty));
                 self.asm.constant(r, n);
                 self.asm.bits_to_float(d, r);
                 self.free_reg(r);
@@ -485,7 +491,7 @@ impl<A: Asm> Compiler<'_, A> {
             self.stack.pop();
             self.free_reg(c.a);
             self.free_src(c.b);
-            let d = self.new_reg();
+            let d = self.new_reg(false);
             self.asm.set(c, d);
             self.push(Loc::Reg(d), ty);
         }
@@ -546,7 +552,8 @@ impl<A: Asm> Compiler<'_, A> {
         let (from, to) = (self.stack.len() - n, self.frames[frame].height);
         self.flush_with(n);
         for i in 0..n {
-            self.asm.copy_slot(self.slot(to + i), self.slot(from + i));
+            let wide = is_wide(self.stack[from + i].ty);
+            self.asm.copy_slot(self.slot(to + i), self.slot(from + i), wide);
         }
     }
 
@@ -602,7 +609,7 @@ impl<A: Asm> Compiler<'_, A> {
         } else {
             self.flush_with(n);
             for i in 0..n {
-                self.asm.copy_slot(i as u32, self.slot(from + i));
+                self.asm.copy_slot(i as u32, self.slot(from + i), is_wide(self.stack[from + i].ty));
             }
         }
     }
@@ -807,14 +814,14 @@ impl<A: Asm> Compiler<'_, A> {
             let a = self.src(a, 0);
             self.free_reg(r);
             self.free_src(a);
-            let d = self.new_reg();
+            let d = self.new_reg(wide);
             self.asm.alu(op, wide, d, r, a);
             return self.push(Loc::Reg(d), ty);
         }
         let (a, b) = self.two();
         self.free_reg(a);
         self.free_src(b);
-        let d = self.new_reg();
+        let d = self.new_reg(wide);
         self.asm.alu(op, wide, d, a, b);
         self.push(Loc::Reg(d), ty);
     }
@@ -823,7 +830,7 @@ impl<A: Asm> Compiler<'_, A> {
         let (a, b) = self.two();
         self.free_reg(a);
         self.free_src(b);
-        let d = self.new_reg();
+        let d = self.new_reg(ty == ValType::I64);
         let bits = if ty == ValType::I64 { 63 } else { 31 };
         let by = if let Src::Imm(n) = b { Src::Imm(n & bits) } else { b };
         self.asm.shift(op, ty == ValType::I64, d, a, by);
@@ -831,13 +838,29 @@ impl<A: Asm> Compiler<'_, A> {
     }
 
     fn divide(&mut self, op: Divide, ty: ValType) {
+        if A::PAIRS && ty == ValType::I64 {
+            self.flush_with(2);
+            let (other, end) = (self.asm.label(), self.asm.label());
+            let a = self.slot(self.stack.len() - 2);
+            self.asm.divide_slots(op, a, a + 1, other);
+            self.asm.jump(end);
+            self.asm.bind(other);
+            let operation = match op {
+                Divide::Signed => Operation::Divide,
+                Divide::Unsigned => Operation::DivideUnsigned,
+                Divide::SignedRest => Operation::Rest,
+                Divide::UnsignedRest => Operation::RestUnsigned,
+            };
+            self.operation(operation, 2, Some(ty));
+            return self.asm.bind(end);
+        }
         let (b, a) = (self.pop(), self.pop());
         let b = self.reg_at(b, 1);
         let a = self.reg_at(a, 0);
         let (zero, overflow) = (self.trap(cause::BY_ZERO), self.trap(cause::OVERFLOW));
         self.free_reg(a);
         self.free_reg(b);
-        let d = self.new_reg();
+        let d = self.new_reg(false);
         self.asm.divide(op, ty == ValType::I64, d, a, b, [zero, overflow]);
         self.push(Loc::Reg(d), ty);
     }
@@ -846,7 +869,7 @@ impl<A: Asm> Compiler<'_, A> {
         let v = self.pop();
         let a = self.reg(v);
         self.free_reg(a);
-        let d = self.new_reg();
+        let d = self.new_reg(to == ValType::I64);
         self.asm.unary(op, wide, d, a);
         self.push(Loc::Reg(d), to);
     }
@@ -892,7 +915,7 @@ impl<A: Asm> Compiler<'_, A> {
 
     fn float_compare(&mut self, cc: Cc, ty: ValType) {
         let (a, b) = self.two_floats();
-        let d = self.new_reg();
+        let d = self.new_reg(false);
         self.asm.float_set(cc, ty == ValType::F64, d, a, b);
         self.push(Loc::Reg(d), ValType::I32);
     }
@@ -903,8 +926,8 @@ impl<A: Asm> Compiler<'_, A> {
         let v = self.pop();
         let a = self.float_at(v, 0);
         self.free_float(a);
-        let r = self.new_reg();
-        let mask = self.new_reg();
+        let r = self.new_reg(wide);
+        let mask = self.new_reg(wide);
         self.asm.float_bits(r, a, wide);
         let sign = if wide { 1 << 63 } else { 1 << 31 };
         self.asm.constant(mask, if op == Alu::And { sign - 1 } else { sign });
@@ -958,7 +981,7 @@ impl<A: Asm> Compiler<'_, A> {
         } else {
             let a = self.float_at(v, 0);
             self.free_float(a);
-            let d = self.new_reg();
+            let d = self.new_reg(to == ValType::I64);
             self.asm.float_bits(d, a, to == ValType::I64);
             self.push(Loc::Reg(d), to);
         }
@@ -984,10 +1007,10 @@ impl<A: Asm> Compiler<'_, A> {
         }
         // The result starts as the second value, in a register that nothing else needs.
         let b_reg = self.reg_at(b, 1);
-        let d = if matches!(b.loc, Loc::Reg(_) | Loc::Slot | Loc::Const(_)) || !A::PINNED.contains(&b_reg) {
+        let d = if A::POOL.contains(&b_reg) {
             b_reg
         } else {
-            let d = self.new_reg();
+            let d = self.new_reg(ty == ValType::I64);
             self.asm.copy(d, b_reg);
             d
         };
@@ -1021,7 +1044,7 @@ impl<A: Asm> Compiler<'_, A> {
                     }
                     self.stack[i].loc = Loc::Float(d);
                 } else {
-                    let d = self.new_reg();
+                    let d = self.new_reg(old.ty == ValType::I64);
                     match home {
                         Home::Reg(r) => self.asm.copy(d, r),
                         _ => self.asm.load_slot(d, l, old.ty == ValType::I64),
@@ -1073,7 +1096,7 @@ impl<A: Asm> Compiler<'_, A> {
             self.asm.float_load(d, at, offset, ty == ValType::F64, outside);
             return self.push(Loc::Float(d), ty);
         }
-        let d = self.new_reg();
+        let d = self.new_reg(ty == ValType::I64);
         self.asm.load(d, at, offset, bytes, sign, outside);
         self.push(Loc::Reg(d), ty);
     }
@@ -1177,7 +1200,7 @@ impl<A: Asm> Compiler<'_, A> {
                     self.asm.load_shared_float(d, at);
                     self.push(Loc::Float(d), ty);
                 } else {
-                    let d = self.new_reg();
+                    let d = self.new_reg(ty == ValType::I64);
                     self.asm.load_shared(d, at);
                     self.push(Loc::Reg(d), ty);
                 }
@@ -1216,9 +1239,9 @@ impl<A: Asm> Compiler<'_, A> {
             O::I32Store8 { memarg } | O::I64Store8 { memarg } => self.store_memory(memarg.offset, 1),
             O::I32Store16 { memarg } | O::I64Store16 { memarg } => self.store_memory(memarg.offset, 2),
             O::MemorySize { .. } => {
-                let d = self.new_reg();
+                let d = self.new_reg(false);
                 self.asm.load_shared(d, shared::LENGTH);
-                self.asm.shift(Shift::Right, true, d, d, Src::Imm(16));
+                self.asm.shift(Shift::Right, !A::PAIRS, d, d, Src::Imm(16));
                 self.push(Loc::Reg(d), I32);
             }
             O::MemoryGrow { .. } => self.operation(Operation::Grow, 1, Some(I32)),

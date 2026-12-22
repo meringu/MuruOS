@@ -117,8 +117,8 @@
     into one of your browser, which only loads from servers that allow other websites to read them (CORS), as GitHub Pages
     does.</p>
   <h2>How it works</h2>
-  <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a <code>.wasm</code> file with memory
-    of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator
+  <p>The kernel is Rust, and turns programs into machine code when they start. Each program is a <code>.wasm</code>
+    file with memory of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator
     <a href="https://github.com/copy/v86">v86</a>. There are also versions for 64-bit PCs and for ARM.</p>
   <p><a href="https://github.com/meringu/MuruOS">Source code and documentation</a></p>
 </main>

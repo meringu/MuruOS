@@ -1,6 +1,10 @@
 [alias]
 xtask = "run -p xtask --"
 
+# For tests of compiled programs in 32 bits
+[target.i686-unknown-linux-musl]
+linker = "rust-lld"
+
 # The kernels don't save the registers of vector instructions, so nothing may use those.
 [target.'cfg(target_os = "none")']
 rustflags = [

@@ -26,12 +26,14 @@ impl Drop for Pages {
 
 #[allow(dead_code)]
 pub fn place(code: Vec<u8>) -> Box<dyn Code> {
+    // A module without functions has no code.
+    let size = code.len().max(1);
     const READ_WRITE_RUN: i32 = 7;
     const PRIVATE_WITHOUT_FILE: i32 = 0x22;
-    let at = unsafe { mmap(std::ptr::null_mut(), code.len(), READ_WRITE_RUN, PRIVATE_WITHOUT_FILE, -1, 0) };
+    let at = unsafe { mmap(std::ptr::null_mut(), size, READ_WRITE_RUN, PRIVATE_WITHOUT_FILE, -1, 0) };
     assert!(at as isize != -1);
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at.cast(), code.len()) };
-    Box::new(Pages(at, code.len()))
+    Box::new(Pages(at, size))
 }
 
 /// Compiles programs, or interprets them if `MURU_ENGINE` is `interpreter`.

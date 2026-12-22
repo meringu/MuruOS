@@ -13,7 +13,7 @@ jobs:
       - name: Toolchain
         run: |
           rustup show
-          rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat riscv64imac-unknown-none-elf wasm32-wasip1
+          rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat riscv64imac-unknown-none-elf i686-unknown-linux-musl wasm32-wasip1
       - name: Install QEMU
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-misc ovmf
       - name: Format
@@ -22,6 +22,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: File system, encryption, kernel core, shell and programs
         run: cargo test -p muru-fs -p muru-crypto -p muru-native -p muru-core
+      - name: Compiler to machine code, shell and programs in 32 bits
+        run: cargo test -p muru-native -p muru-core --target i686-unknown-linux-musl
       - name: Boot x86_64 BIOS
         run: cargo xtask test-boot --bios
       - name: Boot x86_64 UEFI

@@ -359,7 +359,7 @@ impl Asm for X64 {
         self.rm(0, 0x89, true, s, FRAME, X64::slot(slot));
     }
 
-    fn store_constant(&mut self, slot: u32, value: u64) {
+    fn store_constant(&mut self, slot: u32, value: u64, _: bool) {
         if value as i64 as i32 as i64 == value as i64 {
             self.rm(0, 0xc7, true, 0, FRAME, X64::slot(slot));
             self.long(value as u32);
@@ -369,7 +369,7 @@ impl Asm for X64 {
         }
     }
 
-    fn copy_slot(&mut self, to: u32, from: u32) {
+    fn copy_slot(&mut self, to: u32, from: u32, _: bool) {
         if to != from {
             self.load_slot(RAX, from, true);
             self.store_slot(to, RAX);

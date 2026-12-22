@@ -24,6 +24,7 @@ macro_rules! operations {
 
 operations! {
     Grow, Copy, Fill,
+    Divide, DivideUnsigned, Rest, RestUnsigned,
     Ones32 = I32Popcnt 1 I32,
     Ones64 = I64Popcnt 1 I64,
     Ceil32 = F32Ceil 1 F32,
@@ -56,6 +57,7 @@ operations! {
     F64U64 = F64ConvertI64U 1 F64,
 }
 
+pub const BY_ZERO: &str = "integer divide by zero";
 pub const NO_NUMBER: &str = "invalid conversion to integer";
 pub const TOO_LARGE: &str = "integer overflow";
 
@@ -99,6 +101,16 @@ impl Operation {
         let from64 = |(above, below)| check(y, above, below);
         Ok(match self {
             O::Grow | O::Copy | O::Fill => unreachable!("these need the memory"),
+            O::Divide => {
+                if b == 0 {
+                    return Err(BY_ZERO);
+                }
+                (a as i64).checked_div(b as i64).ok_or(TOO_LARGE)? as u64
+            }
+            O::DivideUnsigned => a.checked_div(b).ok_or(BY_ZERO)?,
+            O::Rest if b == 0 => return Err(BY_ZERO),
+            O::Rest => (a as i64).wrapping_rem(b as i64) as u64,
+            O::RestUnsigned => a.checked_rem(b).ok_or(BY_ZERO)?,
             O::Ones32 => (a as u32).count_ones() as u64,
             O::Ones64 => a.count_ones() as u64,
             O::Ceil32 => small(quiet(x, libm::ceilf(x))),
