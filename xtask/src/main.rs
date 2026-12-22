@@ -132,7 +132,7 @@ fn images() -> (PathBuf, PathBuf) {
 
 // --- QEMU: use a local one if there is one, otherwise a container ---
 
-const QEMU_IMAGE: &str = "muruos-qemu:2";
+const QEMU_IMAGE: &str = "muruos-qemu:3";
 
 fn have(cmd: &str) -> bool {
     Command::new(cmd).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
@@ -263,6 +263,8 @@ fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, disks: &[String]
     args
 }
 
+/// The image has the same Ubuntu as `ubuntu-latest` on GitHub, so the same QEMU as in CI.
+///
 /// Run `program args` in the QEMU helper container, with `files` copied in first. The Docker daemon may be
 /// remote (docker-in-docker), so nothing is bind-mounted.
 fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) -> Command {
@@ -280,7 +282,7 @@ fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) ->
             .stdin(Stdio::piped())
             .spawn()
             .expect("docker build");
-        b.stdin.take().unwrap().write_all(b"FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-misc ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
+        b.stdin.take().unwrap().write_all(b"FROM ubuntu:26.04\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-misc ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
         assert!(b.wait().unwrap().success(), "docker build failed");
     }
     let _ = Command::new("docker").args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status();

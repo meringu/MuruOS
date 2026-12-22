@@ -13,9 +13,22 @@ _start:
     cbnz  x1, 9f
     mrs   x2, CurrentEL
     lsr   x2, x2, #2
-    cmp   x2, #2
+    cmp   x2, #3
+    b.ne  4f
+    // EL3 -> EL2, as the firmware of a Raspberry Pi does. QEMU's starts here.
+    // Not secure, aarch64 below, HVC allowed
+    mov   x3, #0x531
+    msr   scr_el3, x3
+    msr   cptr_el3, xzr
+    mov   x3, #0x3c9
+    msr   spsr_el3, x3
+    adr   x3, 5f
+    msr   elr_el3, x3
+    eret
+4:  cmp   x2, #2
     b.ne  1f
     // EL2 -> EL1 (aarch64), interrupts masked.
+5:
     mov   x3, #(1 << 31)
     msr   hcr_el2, x3
     mov   x3, #0x3c5
