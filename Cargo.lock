@@ -265,7 +265,7 @@ dependencies = [
 [[package]]
 name = "murulang"
 version = "0.3.0"
-source = "git+https://github.com/meringu/murulang?rev=7dde7392ff9d2ff16a58d629c5b4222a928c2ed8#7dde7392ff9d2ff16a58d629c5b4222a928c2ed8"
+source = "git+https://github.com/meringu/murulang?rev=94d37595786b050cbfa651d74211a16b48f7975b#94d37595786b050cbfa651d74211a16b48f7975b"
 
 [[package]]
 name = "noto-sans-mono-bitmap"

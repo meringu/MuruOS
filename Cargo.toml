@@ -9,7 +9,7 @@ edition = "2021"
 version = "0.3.0"
 
 [workspace.dependencies]
-murulang = { git = "https://github.com/meringu/murulang", rev = "7dde7392ff9d2ff16a58d629c5b4222a928c2ed8" }
+murulang = { git = "https://github.com/meringu/murulang", rev = "94d37595786b050cbfa651d74211a16b48f7975b" }
 
 # For crates/muru, which goes into the image
 [profile.small]

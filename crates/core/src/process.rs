@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem;
 use wasmi::{
-    Config, Engine, Error, Memory, Store, TypedFunc, TypedResumableCall, TypedResumableCallHostTrap,
+    CompilationMode, Config, Engine, Error, Memory, Store, TypedFunc, TypedResumableCall, TypedResumableCallHostTrap,
     TypedResumableCallOutOfFuel, Val,
 };
 
@@ -185,7 +185,8 @@ impl Kernel {
             args.splice(0..0, [interpreter, path.to_string()]);
         }
         // What an engine has compiled is only freed with the engine, so each program has its own.
-        let engine = Engine::new(Config::default().consume_fuel(true));
+        // A function is checked and translated when it is first called, which skips the ones that aren't.
+        let engine = Engine::new(Config::default().compilation_mode(CompilationMode::Lazy).consume_fuel(true));
         let (store, start, memory) = wasi::load(&engine, &image, Proc::new(args, env, fds))?;
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
