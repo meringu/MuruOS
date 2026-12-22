@@ -1,9 +1,9 @@
 # MuruOS
 
 A small operating system whose programs are WebAssembly. The kernel is Rust, and the shell and the programs are written in
-[Murulang](https://murulang.henare.dev). Its compiler is included, so you can write, compile and run programs on
-MuruOS. It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs, 64-bit ARM (QEMU, and Raspberry Pi 3 and 4) and 64-bit RISC-V
-(QEMU).
+[Murulang](https://murulang.henare.dev). It has the shell and small tools, and `pkg` installs more, such as a compiler, an
+editor and a web server. It starts on 64-bit PCs (BIOS and UEFI), 32-bit PCs, 64-bit ARM (QEMU, and Raspberry Pi 3 and 4)
+and 64-bit RISC-V (QEMU).
 
 **Try it in your browser: https://muruos.henare.dev**
 
@@ -22,24 +22,26 @@ two
   `for` and `while`, functions, arithmetic, jobs in the background, scripts, history, and completion with tab.
 - **Programs:** `cat cp cut date diff du find grep head less ls mkdir mv printf ps rm sed sort split tail tee test timeout
   tr uniq wc xargs xxd` and more, one small `.wasm` file each.
-- **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
-  the others are in `/usr/src`.
 - **Network:** IPv4 and IPv6, TCP and UDP. `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`.
   Programs can also wait for connections, in Murulang or in Rust.
-- **More programs:** `pkg install` gets programs from a web server that has them as files. It checks the signature of the
-  list and the checksum of each program. [How to offer some](docs/packages.md)
-- **Web server:** `web` gives out files, passes requests on to several other servers and checks which of them are up,
-  keeps answers, and reads new settings without ending a connection. [Its settings](docs/web.md)
-- **Logging in from other computers:** `sshd` lets users in with a password or a key, and `scp` copies files.
+- **Packages:** `pkg install` gets programs from a web server that has them as files. It checks the signature of the
+  list and the checksum of each package. [What there is, and how to offer some](docs/packages.md)
 - **Users:** files have owners and modes that the kernel checks, passwords are kept as Argon2id hashes, and each user that
   `user add` makes has a file system of their own.
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too, such as `rg` (ripgrep) and `jaq` without a change to their
   source. On 64-bit PCs and ARM they use up to 17 cores.
-
 - **Files:** the file system keeps snapshots, checks each block against a checksum, repairs it from a second disk,
   encrypts what you choose with a passphrase, and sends what changed to another computer. If the power fails, files are
   as they were at the last `sync`, which happens whenever all programs wait. [How it works](docs/files.md)
+
+These are packages:
+
+- **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. It comes with the
+  sources of the others.
+- **Web server:** `web` gives out files, passes requests on to several other servers and checks which of them are up,
+  keeps answers, and reads new settings without ending a connection. [Its settings](docs/web.md)
+- **Logging in from other computers:** `sshd` lets users in with a password or a key, and `scp` copies files.
 
 Disks and network cards can be virtio, which virtual machines have, and on PCs also NVMe, SATA and IDE disks and an
 NE2000 card. There is no driver yet for USB or SD cards, USB keyboards or other network cards. It hasn't been tried on

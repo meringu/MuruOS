@@ -1,8 +1,8 @@
 # snake: a game. Arrows or `h j k l` turn the snake, and `q` ends the game.
 
-import "../userland/lib/keys.muru"
-import "../userland/lib/system.muru"
-import "../userland/lib/tool.muru"
+import "lib/keys.muru"
+import "lib/system.muru"
+import "lib/tool.muru"
 import std/bytes
 import std/io
 import std/list

@@ -1,7 +1,7 @@
 //! Build and run tooling: `cargo xtask <command>`.
 //!
-//!   userland            compile the Murulang programs in userland/ to target/userland
-//!   initramfs           pack rootfs/, the programs and their sources into target/initramfs.tar
+//!   userland            compile the programs: those of the system to target/userland, others to target/programs
+//!   initramfs           pack rootfs/ and the programs of the system into target/initramfs.tar
 //!   kernel              build the x86_64 kernel
 //!   image               build UEFI and BIOS disk images in target/images/
 //!   run [--bios]        boot in QEMU (window + serial on the terminal)
@@ -19,7 +19,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use userland::packages::{tar_entry, Package};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -33,48 +35,31 @@ fn run(cmd: &mut Command) {
     }
 }
 
-/// Compiles the programs into target/userland, one file each.
-fn userland() -> PathBuf {
-    let dir = root().join("target/userland");
-    let programs = userland::programs().unwrap_or_else(|e| {
+fn programs() -> Vec<(String, Vec<u8>)> {
+    userland::programs().unwrap_or_else(|e| {
         eprint!("{e}");
         std::process::exit(1);
-    });
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    for (name, wasm) in programs {
+    })
+}
+
+/// Compiles the programs, one file each: those of the system into target/userland, those of packages into target/programs.
+fn userland() -> PathBuf {
+    let (system, others) = (root().join("target/userland"), root().join("target/programs"));
+    for dir in [&system, &others] {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+    }
+    for (name, wasm) in programs() {
+        let dir = if userland::folder_of(&name) == "bin" { &system } else { &others };
         fs::write(dir.join(name), wasm).unwrap();
     }
-    dir
+    system
 }
 
-// --- ustar writer ---
+/// Boot tests also compile a program, which uses more of the processor than the programs of the system do.
+static WITH_COMPILER: AtomicBool = AtomicBool::new(false);
 
-fn tar_entry(out: &mut Vec<u8>, path: &str, data: &[u8], dir: bool) {
-    let mut h = [0u8; 512];
-    let name = if dir { format!("{path}/") } else { path.to_string() };
-    assert!(name.len() < 100, "path too long for the simple tar writer: {name}");
-    h[..name.len()].copy_from_slice(name.as_bytes());
-    let mode = if dir { "0000755" } else { "0000644" };
-    h[100..107].copy_from_slice(mode.as_bytes());
-    h[108..115].copy_from_slice(b"0000000");
-    h[116..123].copy_from_slice(b"0000000");
-    let size = if dir { 0 } else { data.len() };
-    h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
-    h[136..147].copy_from_slice(b"00000000000");
-    h[148..156].fill(b' ');
-    h[156] = if dir { b'5' } else { b'0' };
-    h[257..263].copy_from_slice(b"ustar\0");
-    h[263..265].copy_from_slice(b"00");
-    let sum: u32 = h.iter().map(|&b| b as u32).sum();
-    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
-    h[155] = b' ';
-    out.extend_from_slice(&h);
-    if !dir {
-        out.extend_from_slice(data);
-        out.resize(out.len().div_ceil(512) * 512, 0);
-    }
-}
+// --- the files of the system ---
 
 /// Adds what is in a folder, under another path.
 fn pack(out: &mut Vec<u8>, folder: &Path, rel: &str) {
@@ -99,9 +84,9 @@ fn initramfs(website: bool) -> PathBuf {
     pack(&mut tar, &root().join("rootfs"), "");
     tar_entry(&mut tar, "bin", &[], true);
     pack(&mut tar, &programs, "bin");
-    // `muru` can compile them there.
-    tar_entry(&mut tar, "usr/src", &[], true);
-    pack(&mut tar, &root().join("userland"), "usr/src");
+    if WITH_COMPILER.load(Relaxed) {
+        tar_entry(&mut tar, "usr/bin/muru", &fs::read(root().join("target/programs/muru")).unwrap(), false);
+    }
     if website {
         tar_entry(&mut tar, "etc/web-proxy", b"192.168.86.1\n", false);
     }
@@ -439,9 +424,6 @@ const CRATES: &[[&str; 4]] = &[
     ["rg", "ripgrep", "15.1.0", "Searches all files of a folder for a pattern"],
 ];
 
-/// Programs in `packages/`: the name, the version, and what it does
-const PACKAGES: &[[&str; 3]] = &[["snake", "1.0", "A game, played with the arrow keys"]];
-
 /// `None` if there is no key to sign the list with
 fn packages() -> Option<PathBuf> {
     let key = std::env::var(PACKAGE_KEY).ok().filter(|k| !k.is_empty())?;
@@ -452,20 +434,8 @@ fn packages() -> Option<PathBuf> {
     let known = fs::read_to_string(root().join("rootfs/etc/packages")).unwrap();
     assert!(known.contains(&public), "rootfs/etc/packages has to have the public key {public}");
 
-    let mut all = Vec::new();
+    let mut all = userland::own_packages(&programs(), env!("CARGO_PKG_VERSION"));
     let mut files = Vec::new();
-    for [name, version, about] in PACKAGES {
-        let folder = root().join("packages");
-        let source = fs::read_to_string(folder.join(format!("{name}.muru"))).unwrap();
-        let wasm = match murulang::compile(&source, &|path| fs::read(folder.join(path)).ok()) {
-            Ok(program) => program.wasm,
-            Err(errors) => {
-                errors.iter().for_each(|e| eprintln!("{}\n", e.render(&format!("packages/{name}.muru"), &source)));
-                std::process::exit(1);
-            }
-        };
-        all.push((name, version, about, wasm));
-    }
     for [name, from, version, about] in CRATES {
         let to = root().join("target/packages");
         // Without its default features, jaq needs no C compiler. ripgrep has none.
@@ -479,19 +449,18 @@ fn packages() -> Option<PathBuf> {
             .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
             .env("CARGO_PROFILE_RELEASE_LTO", "true")
             .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1"));
-        all.push((name, version, about, fs::read(to.join(format!("bin/{name}.wasm"))).unwrap()));
+        all.push(Package {
+            name: name.to_string(),
+            version: version.to_string(),
+            about: about.to_string(),
+            files: vec![(format!("bin/{name}"), fs::read(to.join(format!("bin/{name}.wasm"))).unwrap())],
+        });
         // Some crates don't come with the text of their licence.
         let own = fs::read_to_string(root().join(format!("packages/{name}.licence.txt"))).unwrap_or_default();
         files.push((format!("{name}-{version}.licences.txt"), (own + &licences(from, version)).into_bytes()));
     }
-    let all = all.into_iter().map(|(name, version, about, wasm)| userland::packages::Package {
-        name: name.to_string(),
-        version: version.to_string(),
-        about: about.to_string(),
-        wasm,
-    });
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    files.extend(userland::packages::list(all.collect(), now, &key));
+    files.extend(userland::packages::list(all, now, &key));
 
     let out = root().join("target/packages/site");
     let _ = fs::remove_dir_all(&out);
@@ -756,7 +725,9 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| "virt".into());
-    match args.first().map(|s| s.as_str()) {
+    let command = args.first().map(|s| s.as_str());
+    WITH_COMPILER.store(command.is_some_and(|c| c.starts_with("test-boot")), Relaxed);
+    match command {
         Some("userland") => println!("{}", userland().display()),
         Some("initramfs") => println!("{}", initramfs(false).display()),
         Some("kernel") => println!("{}", kernel().display()),

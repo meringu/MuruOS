@@ -91,23 +91,25 @@
   <ul id="try" role="list">
     <li><button type="button" disabled>help</button></li>
     <li><button type="button" disabled>ls /bin</button></li>
-    <li><button type="button" disabled>edit hello.muru</button></li>
-    <li><button type="button" disabled>muru run hello.muru</button></li>
     <li><button type="button" disabled>seq 1 100000 | grep 77 | head -n 5</button></li>
     <li><button type="button" disabled>echo one two three | tr ' ' '\n' | sort</button></li>
     <li><button type="button" disabled>for i in $(seq 3); do echo Kia ora $i; done</button></li>
-    <li><button type="button" disabled>less /usr/src/mush.muru</button></li>
+    <li><button type="button" disabled>less README.txt</button></li>
     <li><button type="button" disabled>fetch https://murulang.henare.dev/examples.json | wc</button></li>
     <li><button type="button" disabled>find / -name '*.txt'</button></li>
     <li><button type="button" disabled>fs snapshot /home@monday; ls /home/.snapshots</button></li>
     <li><button type="button" disabled>fs</button></li>
-    <li><button type="button" disabled>su root pkg install rg snake</button></li>
+    <li><button type="button" disabled>pkg</button></li>
+    <li><button type="button" disabled>su root pkg install edit muru</button></li>
+    <li><button type="button" disabled>edit hello.muru</button></li>
+    <li><button type="button" disabled>su root pkg install snake; snake</button></li>
   </ul>
   <h2>Write a program</h2>
-  <p>The Murulang compiler and a text editor are part of MuruOS. <code>edit hello.muru</code> opens an example that is already
-    there. Change it, and press Ctrl-R to compile and start it, which takes about 3 seconds in the emulator. If there is a
-    mistake, the cursor goes to it. Ctrl-Z undoes a change, and Ctrl-X leaves the editor. The sources of the shell and the other programs are in
-    <code>/usr/src</code>, and <code>muru build</code> compiles them too.</p>
+  <p><code>su root pkg install edit muru</code> installs a text editor and the Murulang compiler. Then
+    <code>edit hello.muru</code> opens an example that is already there. Change it, and press Ctrl-R to compile and start it,
+    which takes about 2 seconds in the emulator. If there is a mistake, the cursor goes to it. Ctrl-Z undoes a change, and
+    Ctrl-X leaves the editor. The compiler comes with the sources of the shell and the other programs, in
+    <code>/usr/src</code>.</p>
   <h2>Get an old version of a file back</h2>
   <p><code>fs snapshot /home@monday</code> keeps all files in <code>/home</code> as they are now, and takes up only the space
     of what you change later. Read them in <code>/home/.snapshots/monday</code>, or undo every change since then with
@@ -118,10 +120,11 @@
     into one of your browser, which only loads from servers that allow other websites to read them (CORS), as GitHub Pages
     does.</p>
   <h2>More programs</h2>
-  <p><code>pkg</code> lists programs that aren't part of MuruOS: <code>rg</code> (ripgrep) searches files, <code>jaq</code>
-    works with JSON, and <code>snake</code> is a game. The first two are Rust programs from crates.io, without changes.
+  <p>MuruOS starts with the shell and small tools such as <code>grep</code> and <code>sort</code>. <code>pkg</code> lists
+    what else there is: the editor and the compiler, a web server, an SSH server, the game <code>snake</code>, and two Rust
+    programs from crates.io without changes, <code>rg</code> (ripgrep) and <code>jaq</code>, which works with JSON.
     <code>su root pkg install rg</code> loads one from this website, and checks the signature of the list and the checksum of
-    the program.</p>
+    the package.</p>
   <h2>How it works</h2>
   <p>The kernel is Rust, and turns programs into machine code when they start. Each program is a <code>.wasm</code>
     file with memory of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator

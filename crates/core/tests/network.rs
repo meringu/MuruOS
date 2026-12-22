@@ -109,7 +109,7 @@ fn image() -> &'static [u8] {
     IMAGE.get_or_init(|| {
         let mut image = Vec::new();
         for (name, wasm) in userland::programs().unwrap_or_else(|e| panic!("{e}")) {
-            pack(&mut image, &format!("bin/{name}"), &wasm);
+            pack(&mut image, &format!("{}/{name}", userland::folder_of(&name)), &wasm);
         }
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         for file in std::fs::read_dir(here.join("../../userland/lib")).unwrap().flatten() {
@@ -146,7 +146,14 @@ fn packages(image: &mut Vec<u8>) {
         name: "greet".into(),
         version,
         about: "Says hello".into(),
-        wasm: wasm.to_vec(),
+        files: vec![("bin/greet".into(), wasm.to_vec())],
+    };
+    // Another list of files, for a package that has more than one and then others
+    let several = |version: &str, files: &[(&str, &str)]| Package {
+        name: "tools".into(),
+        version: version.into(),
+        about: "Two programs".into(),
+        files: files.iter().map(|(path, text)| (path.to_string(), program(text))).collect(),
     };
     let key = [7; 32];
     let mut add = |folder: &str, files: Vec<(String, Vec<u8>)>| {
@@ -156,13 +163,23 @@ fn packages(image: &mut Vec<u8>) {
     add("two", list(vec![package("1.1".into(), &new)], 200, &key));
     add("other-key", list(vec![package("1.2".into(), &old)], 300, &[8; 32]));
     let mut changed = list(vec![package("1.3".into(), &old)], 400, &key);
-    changed.iter_mut().filter(|f| f.0.ends_with(".wasm")).for_each(|f| f.1[20] ^= 1);
+    changed.iter_mut().filter(|f| f.0.ends_with(".tar")).for_each(|f| f.1[600] ^= 1);
     add("changed", changed);
     let mut longer = list(vec![package("1.4".into(), &old)], 500, &key);
-    longer.iter_mut().filter(|f| f.0.ends_with(".wasm")).for_each(|f| f.1.push(0));
+    longer.iter_mut().filter(|f| f.0.ends_with(".tar")).for_each(|f| f.1.push(0));
     add("longer", longer);
-    let shell = Package { name: "ls".into(), version: "1".into(), about: String::new(), wasm: old.clone() };
+    let shell = Package {
+        name: "ls".into(),
+        version: "1".into(),
+        about: String::new(),
+        files: vec![("bin/ls".into(), old.clone())],
+    };
     add("shell", list(vec![shell], 600, &key));
+    add("several", list(vec![several("1", &[("bin/a", "a"), ("bin/b", "b"), ("src/a/c/d", "d")])], 700, &key));
+    add("fewer", list(vec![several("2", &[("bin/a", "new a"), ("bin/e", "e")])], 800, &key));
+    add("outside", list(vec![several("3", &[("bin/a", "a"), ("bin/../../bin/ls", "no")])], 900, &key));
+    // It would replace a file of the package `greet`.
+    add("taken", list(vec![several("4", &[("bin/greet", "no")])], 1000, &key));
 }
 
 fn rust_server(here: &Path) -> Vec<u8> {
@@ -309,14 +326,16 @@ fn a_computer_connects_to_itself() {
 
 #[test]
 fn packages_are_installed() {
-    let server = "for f in one two other-key changed longer shell; do echo files /$f /srv/$f >> s; done; \
+    let server = "for f in one two other-key changed longer shell several fewer outside taken; do echo files /$f /srv/$f >> s; done; \
                   echo listen 80 >> s; web s & echo ready";
     // `use` makes an address the one that packages come from. The first one stands for all of them, as after a change on
     // the server.
     let client = "use() { echo one/$1 KEY > /etc/packages; }; try() { use $1; pkg install greet; echo $?; greet; }; \
-                  use one; pkg; pkg install greet nothing; echo $?; greet; pkg; pkg install greet; \
+                  use one; pkg; pkg install greet nothing; echo $?; greet; pkg; cut -f 1-3 /var/packages/installed > i; cat i > /var/packages/installed; pkg install greet; \
                   use two; pkg; pkg upgrade; greet; try other-key; try changed; try longer; \
                   use shell; pkg install ls; ls /usr/bin; \
+                  use several; pkg install tools; ls /usr/bin; ls /usr/src/a/c; b; use fewer; pkg upgrade; ls /usr/bin; a; \
+                  use outside; pkg upgrade; use taken; pkg upgrade; pkg; a; ls /usr/src; pkg remove tools; ls /usr/bin; \
                   echo one/one 1 > /var/packages/dates; use one; pkg > /dev/null; cat /var/packages/dates; \
                   echo one/one 101 > /var/packages/dates; pkg install greet; \
                   pkg remove greet; echo $?; ls /usr/bin; pkg remove greet; \
@@ -324,14 +343,14 @@ echo one/one KEY > /etc/packages; rm /var/packages/dates; su muru pkg install gr
     let key: String = public(&[7; 32]).iter().map(|b| format!("{b:02x}")).collect();
     let (_, text, _) = two(0, server, &client.replace("KEY", &key));
     let expected = "\
-greet  1.0  1.6K  Says hello
+greet  1.0    3.5K  Says hello
 greet 1.0 is installed now
 pkg: nothing: It isn't in a list that can be used. `pkg` shows them
 1
 Kia ora
-greet  1.0  1.6K  Says hello (installed)
+greet  1.0    3.5K  Says hello (installed)
 greet 1.0 is installed
-greet  1.1  1.7K  Says hello (1.0 is installed)
+greet  1.1    3.5K  Says hello (1.0 is installed)
 greet 1.1 is installed now
 Kia ora koutou
 pkg: one/other-key: The list isn't signed with the key in /etc/packages
@@ -341,18 +360,32 @@ Kia ora koutou
 pkg: greet: What the server sent isn't the program in the signed list
 1
 Kia ora koutou
-pkg: greet: one/longer/greet-1.4.wasm: The file is too large
+pkg: greet: one/longer/greet-1.4-35c1923e.tar: The file is too large
 1
 Kia ora koutou
-pkg: ls: MuruOS has a program with this name
-greet
+pkg: ls: MuruOS has a program with the name ls
+edit  greet  muru  sftp  snake  sshd  web
+tools 1 is installed now
+a  b  edit  greet  muru  sftp  snake  sshd  web
+d
+b
+tools 2 is installed now
+a  e  edit  greet  muru  sftp  snake  sshd  web
+new a
+pkg: tools: The archive isn't one that pkg can read
+pkg: tools: /usr/bin/greet is there already, and isn't from this package
+tools  4    3.5K  Two programs (2 is installed)
+new a
+lib/
+edit  greet  muru  sftp  snake  sshd  web
 one/one 100
 pkg: one/one: The list is older than the last one from there
 pkg: greet: It isn't in a list that can be used. `pkg` shows them
 0
+edit  muru  sftp  snake  sshd  web
 pkg: greet: It isn't installed
 pkg: Only root can do this. `su` starts a shell of root
-greet  1.0  1.6K  Says hello
+greet  1.0    3.5K  Says hello
 ";
     assert_eq!(text, expected);
 }

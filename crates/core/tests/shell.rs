@@ -135,7 +135,7 @@ fn machine(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)], disks
     let mut image = Vec::new();
     pack(&mut image, "tmp/", b"");
     for (name, wasm) in programs() {
-        pack(&mut image, &format!("bin/{name}"), wasm);
+        pack(&mut image, &format!("{}/{name}", userland::folder_of(name)), wasm);
     }
     pack(&mut image, "etc/hostname", b"muruos\n");
     pack(&mut image, "etc/users", b"root:0:/\nmuru:1000:/home\n");
@@ -187,7 +187,10 @@ fn files_are_kept_on_the_disk() {
     assert!(first.starts_with("This is another version of MuruOS. The files from before are in /.snapshots/before-"));
     assert_eq!(rest, "e\tnew\nnew\nfive\n".replace('\t', "  "));
     let o = on("ls /.snapshots/before-*; ls /; ls -a / | grep snap; echo no > /.snapshots/x", &newer, &disks);
-    assert_eq!(o, "bin/  etc/  tmp/\nbin/  dev/  etc/  home/  tmp/\nmush: /.snapshots/x: Read-only file system\n");
+    assert_eq!(
+        o,
+        "bin/  etc/  tmp/  usr/\nbin/  dev/  etc/  home/  tmp/  usr/\nmush: /.snapshots/x: Read-only file system\n"
+    );
 }
 
 #[test]
@@ -699,7 +702,7 @@ const EXIT: &str = "\x18";
 
 /// Edits a file. Gives the file after that, and the screen before the last key, with the row and column of the cursor.
 fn edited(text: &str, keys: &str) -> (String, Vec<String>, (usize, usize)) {
-    let (out, status, mut fs) = start_with(&["/bin/edit", "f"], &format!("{keys}{EXIT}"), false, &[("f", text)]);
+    let (out, status, mut fs) = start_with(&["/usr/bin/edit", "f"], &format!("{keys}{EXIT}"), false, &[("f", text)]);
     assert_eq!(status, 0, "{out}");
     let grid = Rc::new(RefCell::new((vec![vec![' '; 80]; 25], (0, 0))));
     let mut console = Console::new(Grid(grid.clone()));
@@ -785,7 +788,7 @@ fn undoing() {
 #[test]
 fn colours_in_the_editor() {
     let file = [("a.muru", "main = \"hi # é\" # x\nif i32.x 1.5 Some abc\n")];
-    let (out, _, _) = start_with(&["/bin/edit", "a.muru"], EXIT, false, &file);
+    let (out, _, _) = start_with(&["/usr/bin/edit", "a.muru"], EXIT, false, &file);
     let want = "\x1b[94mmain\x1b[39m = \x1b[32m\"hi # é\"\x1b[39m \x1b[90m# x\x1b[39m";
     assert!(out.contains(want), "{out:?}");
     let want = "\x1b[95mif\x1b[39m i32.x \x1b[33m1.5\x1b[39m \x1b[36mSome\x1b[39m abc";
@@ -796,7 +799,7 @@ fn colours_in_the_editor() {
 #[test]
 fn running_from_the_editor() {
     let edit = |text: &str, keys: &str| {
-        let (out, status, _) = start_with(&["/bin/edit", "a.muru"], keys, false, &[("a.muru", text)]);
+        let (out, status, _) = start_with(&["/usr/bin/edit", "a.muru"], keys, false, &[("a.muru", text)]);
         assert_eq!(status, 0, "{out}");
         out
     };
@@ -809,10 +812,17 @@ fn running_from_the_editor() {
 }
 
 #[test]
+fn the_editor_without_the_compiler() {
+    let keys = format!("PATH=/bin\n/usr/bin/edit a.muru\n\x12{EXIT}exit\n");
+    let (o, _, _) = start_with(&["/bin/mush"], &keys, false, &[("a.muru", "main! = ()\n")]);
+    assert!(screen(&o).contains("The compiler isn't installed. `su root pkg install muru` does that"), "{o:?}");
+}
+
+#[test]
 fn what_edit_refuses() {
     assert_eq!(run(&["edit; echo a > f; echo x | edit f; edit f | cat; cat f; echo $?"]), "usage: edit FILE\nedit: f: It can only be edited from the keyboard\nedit: f: It can only be edited from the keyboard\na\n0\n");
     // A new file, in a folder that isn't there
-    let (out, _) = typed(&["/bin/edit", "no/f"], &format!("a{SAVE}{EXIT}n"));
+    let (out, _) = typed(&["/usr/bin/edit", "no/f"], &format!("a{SAVE}{EXIT}n"));
     assert!(out.contains("Can't save no/f: No such file or directory"), "{out}");
     // The shell goes on as before.
     let o = typed(&["/bin/mush"], &format!("edit new\nhi{SAVE}{EXIT}cat new\nexit\n")).0;
@@ -927,9 +937,10 @@ fn programs_work() {
 #[test]
 fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
-    let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
+    let system = programs().iter().filter(|p| userland::folder_of(&p.0) == "bin");
+    let all = system.map(|p| p.1.len()).sum::<usize>();
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 7_000 && all < 900_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 750_000, "cat has {cat} bytes, all programs of the system together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 
@@ -1042,7 +1053,7 @@ fn snapshots_and_copies() {
     let want = "one\na\ntwo
 fs: /home@first: There are newer snapshots, which have to be removed first\ntwo
 snapshot\n/home@first\n/home@second
-fs: /copy: The stream has only changes, and there is no copy here that they are for\none\nbin/  copy/  dev/  etc/  home/  tmp/\ntwo\nb
+fs: /copy: The stream has only changes, and there is no copy here that they are for\none\nbin/  copy/  dev/  etc/  home/  tmp/  usr/\ntwo\nb
 mush: /copy/a: Read-only file system\nfs: /other: The stream is damaged, or its end is missing\nfirst/  second/
 changed\nfs: /copy: It has this snapshot already
 one\nfs: /home@first: Something still uses it\n      2
@@ -1084,7 +1095,7 @@ fn encrypted_file_systems() {
 /safe encrypted
 ls: /safe: Permission denied
 cat: /safe/a: Permission denied
-bin/  dev/  etc/  home/  safe/  tmp/
+bin/  dev/  etc/  home/  safe/  tmp/  usr/
 1
 fs: /safe: The passphrase is wrong
 hidden

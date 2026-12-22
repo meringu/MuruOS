@@ -11,7 +11,7 @@ import std/list
 
 help = bytes.join([
   "pkg                  the programs that can be installed, and those that are",
-  "pkg install NAME...  installs programs into /usr/bin",
+  "pkg install NAME...  installs programs, which are in /usr/bin then",
   "pkg upgrade          installs the newest versions of all that are installed",
   "pkg remove NAME...   removes them",
 ], "\n") ++ "\n"
@@ -21,12 +21,16 @@ type Place = Place(address : bytes, key : bytes)
 
 type Program = Program(name : bytes, version : bytes, file : bytes, size : i64, sum : bytes, about : bytes, address : bytes)
 
-# What is installed: the name, the version, and the checksum
-type Installed = Installed(name : bytes, version : bytes, sum : bytes)
+# What is installed: the name, the version, the checksum, and the files below /usr. The checksum is empty while they are put
+# in place.
+type Installed = Installed(name : bytes, version : bytes, sum : bytes, files : [bytes])
+
+# A file of a package. The path is below /usr.
+type Part = Part(path : bytes, data : bytes)
 
 records = "/var/packages/installed"
 dates = "/var/packages/dates"
-target = "/usr/bin"
+archive = "/usr/.pkg"
 
 main!([]) = with_all!(show!)
 main!(["install", first, ..more]) = as_root!(() => with_all!(all => install!([first] ++ more, all, 0)))
@@ -83,7 +87,7 @@ programs!(place) =
         Error(place.address ++ ": The list isn't signed with the key in /etc/packages")
       else
         match bytes.lines(text)
-          [first, ..rest] if bytes.starts_with(first, "MuruOS packages 1 ") ->
+          [first, ..rest] if bytes.starts_with(first, "MuruOS packages 2 ") ->
             match fresh!(place.address, slice(first, 18, len(first)))
               Error(why) -> Error(why)
               Ok(_) -> Ok(entries(rest, place.address, []))
@@ -163,14 +167,20 @@ installed! = list.map(list.filter(bytes.lines(or_empty(file.read!(records))), li
 record : bytes -> Installed
 record(line) =
   match bytes.split(line, '\t')
-    [name, version, sum] -> Installed(name, version, sum)
-    _ -> Installed(line, "", "")
+    [name, version, sum, files] -> Installed(name, version, sum, bytes.split(files, ' '))
+    # Before packages could have several files
+    [name, version, sum] -> Installed(name, version, sum, ["bin/" ++ name])
+    _ -> Installed(line, "", "", [])
 
 record_of : ([Installed], bytes) -> Option(Installed)
 record_of(all, name) = list.find(all, p => p.name == name)
 
 save! : [Installed] -> Result(())
-save!(all) = replace!(records, bytes.join(list.map(all, p => p.name ++ "\t" ++ p.version ++ "\t" ++ p.sum ++ "\n"), ""))
+save!(all) = replace!(records, bytes.join(list.map(all, p => bytes.join([p.name, p.version, p.sum, bytes.join(p.files, " ")], "\t") ++ "\n"), ""))
+
+# Changes what is known about one program.
+note! : Installed -> Result(())
+note!(new) = save!(list.filter(installed!, p => p.name != new.name) ++ [new])
 
 # Whoever reads the file sees the old or the new contents, also after a power failure.
 replace! : (bytes, bytes) -> Result(())
@@ -186,17 +196,19 @@ replace!(name, text) =
 show! : [Program] -> i32
 show!(all) =
   here = installed!
-  wide = list.fold(all, 0, (n, p) => max(n, len(p.name)))
-  tool.print_lines!(list.map(all, p => line_for(p, record_of(here, p.name), wide)))
+  widths = list.fold(all, (0, 0), ((n, v), p) => (max(n, len(p.name)), max(v, len(p.version))))
+  tool.print_lines!(list.map(all, p => line_for(p, record_of(here, p.name), widths)))
   0
 
-line_for : (Program, Option(Installed), i32) -> bytes
-line_for(p, here, wide) =
+line_for : (Program, Option(Installed), (i32, i32)) -> bytes
+line_for(p, here, (name, version)) =
   state = match here
     None -> ""
     Some(old) if old.sum == p.sum -> " (installed)"
+    Some(old) if old.sum == "" -> " (not all of it is installed)"
+    Some(old) if old.version == p.version -> " (an older one is installed)"
     Some(old) -> " (" ++ old.version ++ " is installed)"
-  bytes.pad_right(p.name, wide) ++ "  " ++ p.version ++ "  " ++ tool.human(p.size) ++ "  " ++ p.about ++ state
+  bytes.pad_right(p.name, name) ++ "  " ++ bytes.pad_right(p.version, version) ++ "  " ++ bytes.pad_left(tool.human(p.size), 6) ++ "  " ++ p.about ++ state
 
 install! : ([bytes], [Program], i32) -> i32
 install!([], _, status) = status
@@ -208,46 +220,157 @@ install!([name, ..rest], all, status) =
     Ok(_) -> install!(rest, all, status)
     Error(why) -> install!(rest, all, tool.fail!("pkg", name, why))
 
-# Loads a program under another name first, so that nobody can start it before it is checked.
+# Loads the archive of a program, and checks it before anything is put in place.
 put! : Program -> Result(())
 put!(p) =
-  path = file.inside(target, p.name)
-  new = file.inside(target, "." ++ p.name ++ ".new")
   before = record_of(installed!, p.name)
-  if file.exists!(file.inside("/bin", p.name)) then
-    Error("MuruOS has a program with this name")
-  else if before == None and file.exists!(path) then
-    Error(path ++ " is there already, and wasn't installed by pkg")
-  else if is_same(before, p) and file.exists!(path) then
+  if is_same(before, p) and all_there!(files_of(before)) then
     Ok(io.print!(p.name ++ " " ++ p.version ++ " is installed\n"))
   else
     _ = file.make_folder!("/usr")
-    _ = file.make_folder!(target)
-    result = match download.get!(p.address ++ "/" ++ p.file, p.size, () => file.create!(new))
+    result = match download.get!(p.address ++ "/" ++ p.file, p.size, () => file.create!(archive))
       Error(why) -> Error(why)
       Ok(_) ->
-        match sum_of!(new)
+        match sum_of!(archive)
           Error(why) -> Error(why)
           Ok(sum) if sum != p.sum -> Error("What the server sent isn't the program in the signed list")
-          Ok(_) -> finish!(p, new, path)
-    if result == Ok(()) then io.print!(p.name ++ " " ++ p.version ++ " is installed now\n") else ignore!(file.remove!(new))
+          Ok(_) -> unpack!(p, files_of(before))
+    _ = file.remove!(archive)
+    if result == Ok(()) then io.print!(p.name ++ " " ++ p.version ++ " is installed now\n") else ()
     result
 
 is_same : (Option(Installed), Program) -> bool
 is_same(None, _) = false
 is_same(Some(old), p) = old.sum == p.sum
 
-ignore! : Result(()) -> ()
-ignore!(_) = ()
+files_of : Option(Installed) -> [bytes]
+files_of(None) = []
+files_of(Some(old)) = old.files
 
-finish! : (Program, bytes, bytes) -> Result(())
-finish!(p, new, path) =
-  match file.rename!(new, path)
+all_there! : [bytes] -> bool
+all_there!([]) = true
+all_there!([path, ..rest]) = file.exists!(below(path)) and all_there!(rest)
+
+below : bytes -> bytes
+below(path) = "/usr/" ++ path
+
+# Puts the files of a program in place of the old ones. If this ends early, the record still has all files that may be there.
+unpack! : (Program, [bytes]) -> Result(())
+unpack!(p, old) =
+  match read_parts!
     Error(why) -> Error(why)
+    Ok(new) ->
+      paths = list.map(new, part => part.path)
+      gone = list.filter(old, path => not list.contains(paths, path))
+      match in_the_way!(paths, old)
+        Some(why) -> Error(why)
+        None ->
+          match note!(Installed(p.name, p.version, "", paths ++ gone))
+            Error(why) -> Error(why)
+            Ok(_) ->
+              match write_all!(new)
+                Error(why) -> Error(why)
+                Ok(_) ->
+                  remove_all!(gone)
+                  match note!(Installed(p.name, p.version, p.sum, paths))
+                    Error(why) -> Error(why)
+                    Ok(_) -> io.sync!(io.stdin)
+
+read_parts! : Result([Part])
+read_parts! =
+  match file.read!(archive)
+    Error(why) -> Error(why)
+    Ok(data) -> parts(data, 0, [])
+
+# The first file that can't be replaced, because it isn't from this package
+in_the_way! : ([bytes], [bytes]) -> Option(bytes)
+in_the_way!([], _) = None
+in_the_way!([path, ..rest], old) =
+  if bytes.starts_with(path, "bin/") and file.exists!("/" ++ path) then
+    Some("MuruOS has a program with the name " ++ file.name(path))
+  else if not list.contains(old, path) and file.exists!(below(path)) then
+    Some(below(path) ++ " is there already, and isn't from this package")
+  else
+    in_the_way!(rest, old)
+
+# Each file gets its name when it is complete, so nobody can start half a program.
+write_all! : [Part] -> Result(())
+write_all!([]) = Ok(())
+write_all!([part, ..rest]) =
+  path = below(part.path)
+  new = file.inside(file.folder(path), "." ++ file.name(path) ++ ".new")
+  make_folders!(path, 5)
+  match file.write!(new, part.data)
+    Error(why) ->
+      _ = file.remove!(new)
+      Error(path ++ ": " ++ why)
     Ok(_) ->
-      match save!(list.filter(installed!, old => old.name != p.name) ++ [Installed(p.name, p.version, p.sum)])
-        Error(why) -> Error(why)
-        Ok(_) -> io.sync!(io.stdin)
+      match file.rename!(new, path)
+        Error(why) -> Error(path ++ ": " ++ why)
+        Ok(_) -> write_all!(rest)
+
+# The folders of a path, from the one that ends after `at`
+make_folders! : (bytes, i32) -> ()
+make_folders!(path, at) =
+  match bytes.find(slice(path, at, len(path)), '/')
+    None -> ()
+    Some(n) ->
+      _ = file.make_folder!(slice(path, 0, at + n))
+      make_folders!(path, at + n + 1)
+
+# Removes files, and the folders that are empty then.
+remove_all! : [bytes] -> ()
+remove_all!(paths) = list.each!(paths, remove_one!)
+
+remove_one! : bytes -> ()
+remove_one!(path) =
+  _ = file.remove!(below(path))
+  remove_folders!(file.folder(below(path)))
+
+remove_folders! : bytes -> ()
+remove_folders!(folder) =
+  if folder == "/usr/bin" or len(folder) <= 4 then ()
+  else
+    match file.remove_folder!(folder)
+      Ok(_) -> remove_folders!(file.folder(folder))
+      Error(_) -> ()
+
+# --- archives ---
+
+# The files in a `tar` archive, from the header at `at` on
+parts : (bytes, i32, [Part]) -> Result([Part])
+parts(data, at, all) =
+  if at + 512 > len(data) or data[at] == 0 then
+    if all == [] then Error(damaged) else Ok(all)
+  else
+    path = text_at(data, at, 100)
+    size = octal(text_at(data, at + 124, 11), 0, 0)
+    start = at + 512
+    if size < 0 or size > len(data) - start then
+      Error(damaged)
+    else
+      next = start + (size + 511) / 512 * 512
+      if data[at + 156] == '5' then parts(data, next, all)
+      else if data[at + 156] == '0' and list.all(bytes.split(path, '/'), is_name) then
+        parts(data, next, all ++ [Part(path, slice(data, start, start + size))])
+      else Error(damaged)
+
+damaged = "The archive isn't one that pkg can read"
+
+# The text in a field, which ends with a 0 if it is shorter
+text_at : (bytes, i32, i32) -> bytes
+text_at(data, at, most) =
+  field = slice(data, at, at + most)
+  match bytes.find(field, 0)
+    Some(end) -> slice(field, 0, end)
+    None -> field
+
+# A number in octal digits, or -1. Archives are smaller than the memory of a program, which is 64 MB.
+octal : (bytes, i32, i32) -> i32
+octal(text, at, n) =
+  if at == len(text) then n
+  else if text[at] < '0' or text[at] > '7' or n > 16777216 then -1
+  else octal(text, at + 1, n * 8 + text[at] - '0')
 
 sum_of! : bytes -> Result(bytes)
 sum_of!(name) =
@@ -265,10 +388,10 @@ remove! : ([bytes], i32) -> i32
 remove!([], status) = status
 remove!([name, ..rest], status) =
   here = installed!
-  result =
-    if record_of(here, name) == None then Error("It isn't installed")
-    else
-      _ = file.remove!(file.inside(target, name))
+  result = match record_of(here, name)
+    None -> Error("It isn't installed")
+    Some(old) ->
+      remove_all!(old.files)
       save!(list.filter(here, p => p.name != name))
   match result
     Ok(_) -> remove!(rest, status)

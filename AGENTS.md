@@ -4,6 +4,8 @@ An operating system with a Rust kernel and WebAssembly programs written in Murul
 works, `docs/programs.md` how to write a program.
 
 - Everything a user runs is a `.muru` file in `userland/`, but for the compiler, `crates/muru`. A program needs a test in `crates/core/tests/shell.rs`.
+- MuruOS itself has the shell, the usual small tools, and what installs and maintains the system. Anything else is a package:
+  a line in `PACKAGES` of `crates/userland`. `pkg` gets it from the website.
 - What isn't about one board belongs in `crates/core`, which `cargo test` can run.
 - The kernels are workspaces of their own, each with its `Cargo.lock`.
 - To update the compiler, change the commit in `Cargo.toml` (github.com/meringu/murulang).

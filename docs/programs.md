@@ -2,7 +2,8 @@
 
 The programs in `userland/` are written in [Murulang](https://murulang.henare.dev). Each `userland/NAME.muru` becomes
 `/bin/NAME`, a WebAssembly file of its own. To add one, add the file and a line to the test `programs_work` in
-`crates/core/tests/shell.rs`.
+`crates/core/tests/shell.rs`. With a line in `PACKAGES` of `crates/userland/src/lib.rs` it isn't part of the system, but
+a [package](packages.md) that `pkg` installs to `/usr/bin/NAME`.
 
 ```muru
 # shout [FILE...]: prints the lines in capitals
@@ -18,8 +19,9 @@ main!(args) =
 `cargo test -p muru-core` compiles every program and runs it. The compiler is a library that Cargo fetches at the commit
 in `Cargo.toml`. Its warnings fail the build too.
 
-The sources are also on MuruOS, in `/usr/src`. There, `muru build /usr/src/ls.muru -o /bin/ls` replaces `ls`. It
-stays that way, also when a newer MuruOS is started with the same disk.
+`su root pkg install edit muru` installs a text editor and the compiler on MuruOS, and the sources of all these programs in
+`/usr/src`. There, `muru build /usr/src/ls.muru -o /bin/ls` replaces `ls`. It stays that way, also when a newer MuruOS is
+started with the same disk.
 
 | Command on MuruOS | |
 |---|---|
@@ -28,7 +30,7 @@ stays that way, also when a newer MuruOS is started with the same disk.
 | `muru build FILE.muru [-o OUT.wasm]` | compiles it to a file |
 | `muru check FILE.muru` | only looks for errors |
 
-A program that starts with the line `#!/bin/muru` can be started by its name: `./hello.muru`.
+A program that starts with the line `#!/usr/bin/muru` can be started by its name: `./hello.muru`.
 
 ## Programs in other languages
 
@@ -41,7 +43,8 @@ CARGO_PROFILE_RELEASE_STRIP=true cargo install ripgrep --locked --target wasm32-
 cp out/bin/rg.wasm rootfs/bin/rg
 ```
 
-Every file in `rootfs/` is part of the next build. On a MuruOS that runs, `fetch -o rg ADDRESS` gets the file from a web
+Every file in `rootfs/` is part of the next build. That is also how to try a package before it is published:
+`cargo xtask userland` makes those of this repository in `target/programs`, to copy to `rootfs/usr/bin`. On a MuruOS that runs, `fetch -o rg ADDRESS` gets the file from a web
 server, and `./rg` starts it.
 
 The WASI library of C and Rust treats `/x` and `x` as the same path. MuruOS gives it the current folder and the folders in
@@ -132,7 +135,7 @@ done
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more
   is an error, which is how `yes | head` ends.
 - **Memory** ends at 64 MB per program.
-- **A file that starts with `#!/bin/mush`** is run by that program. `#!/bin/muru` works the same way.
+- **A file that starts with `#!/bin/mush`** is run by that program. `#!/usr/bin/muru` works the same way.
 - **The screen** has `$COLUMNS` columns and `$LINES` rows, which the shell asks for before each command. It understands
   these escape sequences:
 

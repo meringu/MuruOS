@@ -1,6 +1,6 @@
 # The web server
 
-`web` gives out files and passes requests on to other servers. It reads `/etc/web`, or the file that it is started with:
+`web` gives out files and passes requests on to other servers. `su root pkg install web` installs it. It reads `/etc/web`, or the file that it is started with:
 
 ```
 listen 80

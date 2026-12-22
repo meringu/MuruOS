@@ -1,4 +1,4 @@
-#!/bin/muru
+#!/usr/bin/muru
 # Greets everyone who is named, as in `muru run hello.muru Aroha Wiremu`
 
 import std/io

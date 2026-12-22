@@ -19,9 +19,9 @@ neither is needed: it runs WebAssembly itself, and makes the same checks.
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
 | `crates/kernel-riscv64` | QEMU `virt`; [hardware.md](hardware.md) lists what it needs |
 | `userland` | the programs and the shell, in Murulang; `docs/programs.md` |
-| `packages` | programs that aren't part of MuruOS; [packages.md](packages.md) |
-| `crates/muru` | `/bin/muru`, the Murulang compiler: the one program in Rust |
-| `crates/userland` | builds both |
+| `packages` | licences of programs from elsewhere; [packages.md](packages.md) |
+| `crates/muru` | `muru`, the Murulang compiler: the one program in Rust |
+| `crates/userland` | builds both, and says which programs are packages |
 | `rootfs` | the other files that are there after starting |
 | `web` | the page of muruos.henare.dev |
 | `xtask` | `cargo xtask ...`: builds, images, QEMU, boot tests, the website |
@@ -73,8 +73,10 @@ snapshots, a limit and a passphrase.
   doesn't know, such as several memories, wasmi runs.
 - **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers. Only compiled
   programs use them.
-- **One file per program.** Those in Murulang take 750 KB together at most, which a test checks, so they don't need to
+- **One file per program.** Those of the system take 750 KB together at most, which a test checks, so they don't need to
   share one binary.
+- **A small system.** `/bin` has the shell, tools such as `cat`, `grep` and `sed`, and programs for files, users and the
+  network. The compiler, the editor, the SSH server and the web server are [packages](packages.md).
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
   and has 820 KB. On the website, `muru run hello.muru` takes 2 seconds the first time, when the compiler itself is
   turned into machine code, and then less than 1. Compiling the editor takes 2 to 4 seconds.
@@ -127,7 +129,7 @@ and write to like a pipe. If the other computer can't be found or reached within
 - **Ports.** `listen` in the module `muruos` opens one, which only root can do below 1024, and `sock_accept` of WASI
   takes the connections. 16 can wait. While there is no room, requests for more are ignored, and the other computer asks
   again after about a second.
-- **The web server** is a program in Murulang, `web`. [Its settings](web.md)
+- **The web server** is a program in Murulang, `web`, which is a package. [Its settings](web.md)
 - **Which address.** If both computers have IPv6, that is tried first. An address that doesn't answer for 2 seconds is
   given up for the next one.
 - **Datagrams.** `datagrams` opens a UDP port. Each read gives one datagram, after a line with the address and port that
@@ -151,7 +153,7 @@ before.
 
 ### Logging in from other computers
 
-`ssh`, `scp`, `sftp` and `sshfs` of other computers can use this one while `sshd` runs. The protocol is in
+`ssh`, `scp`, `sftp` and `sshfs` of other computers can use this one while `sshd` runs, which `su root pkg install sshd` installs. The protocol is in
 `crates/crypto` too, and `remote` in `crates/core` connects it with the network and the programs.
 
 - **Who gets in.** The kernel compares passwords, and looks for public keys in `.ssh/authorized_keys` in the folder of
@@ -164,7 +166,7 @@ before.
 - **What runs there.** `sshd` starts a program for each connection, which goes on as the user and starts the shell or the
   command. Each connection with a terminal has its own ctrl-C, ctrl-Z and size. When the connection ends, its programs get
   the signal `HUP`, but not those in the background.
-- **Files** go through `/bin/sftp`, which is in Murulang. Ports aren't forwarded.
+- **Files** go through `sftp`, a program in Murulang that comes with `sshd`. Ports aren't forwarded.
 
 ## Virtio
 

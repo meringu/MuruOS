@@ -81,7 +81,7 @@ serve!(port, guests) =
         if len(still) >= most then
           Error("Too many are connected")
         else
-          system.start_behind!("/bin/sshd", ["sshd", "--guest"], process.environment!, (stream, io.stdout, io.stderr))
+          system.start_behind!("/usr/bin/sshd", ["sshd", "--guest"], process.environment!, (stream, io.stdout, io.stderr))
       io.close!(stream)
       match started
         Ok(id) -> serve!(port, still ++ [id])
@@ -118,7 +118,7 @@ run!(guest, who) =
     match guest.wants
       system.Shell -> ("/bin/mush", ["mush", "-l", who.name])
       system.Command(line) -> ("/bin/mush", ["mush", "-c", line])
-      system.Service(name) -> ("/bin/" ++ file.name(name), [name])
+      system.Service(name) -> ("/usr/bin/" ++ file.name(name), [name])
   match system.start!(path, args, environment, (guest.stream, guest.stream, guest.errors))
     Ok(id) -> system.finish!(id)
     Error(why) ->

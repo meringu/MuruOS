@@ -2,6 +2,7 @@
 
 import "lib/colour.muru"
 import "lib/keys.muru"
+import "lib/run.muru" as programs
 import "lib/system.muru"
 import "lib/tool.muru"
 import std/bytes
@@ -154,11 +155,17 @@ made = "/tmp/edit.wasm"
 # Err has what the compiler says.
 compile! : bytes -> Result(())
 compile!(name) =
+  match programs.find!("muru")
+    None -> Error("The compiler isn't installed. `su root pkg install muru` does that")
+    Some(muru) -> compile_with!(muru, name)
+
+compile_with! : (bytes, bytes) -> Result(())
+compile_with!(muru, name) =
   found = "/tmp/edit.errors"
   match file.create!(found)
     Error(why) -> Error(why)
     Ok(errors) ->
-      status = program!("/bin/muru", ["muru", "build", name, "-o", made], (io.stdin, errors, errors))
+      status = program!(muru, ["muru", "build", name, "-o", made], (io.stdin, errors, errors))
       io.close!(errors)
       text = file.read!(found)
       _ = file.remove!(found)

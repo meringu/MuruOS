@@ -1,4 +1,5 @@
-//! Makes the programs of MuruOS: those in `userland/`, which are written in Murulang, and the compiler, `crates/muru`.
+//! Makes the programs of MuruOS: those in `userland/`, which are written in Murulang, and the compiler, `crates/muru`. Some
+//! are part of the system, in `/bin`. `pkg` installs the others.
 
 pub mod packages;
 
@@ -8,6 +9,57 @@ use std::process::Command;
 
 /// Other names for programs, which look at the name that they were started by if it matters.
 const ALIASES: &[(&str, &str)] = &[("[", "test"), ("halt", "poweroff"), ("shutdown", "poweroff")];
+
+/// Programs in this repository that `pkg` installs: the package, what it does, and its programs
+pub const PACKAGES: &[(&str, &str, &[&str])] = &[
+    ("edit", "A text editor, which also starts Murulang programs if muru is installed", &["edit"]),
+    ("muru", "The Murulang compiler, and the sources of these programs in /usr/src", &["muru"]),
+    ("snake", "A game, played with the arrow keys", &["snake"]),
+    ("sshd", "Lets users log in from other computers with SSH, and copy files", &["sshd", "sftp"]),
+    ("web", "A web server that can also pass requests on to others", &["web"]),
+];
+
+/// The folder that a program is in once it is installed
+pub fn folder_of(program: &str) -> &'static str {
+    let is_packaged = PACKAGES.iter().any(|(_, _, programs)| programs.contains(&program));
+    if is_packaged {
+        "usr/bin"
+    } else {
+        "bin"
+    }
+}
+
+/// The files of the packages in `PACKAGES`, made from what `programs` gives. Their paths are below `/usr`.
+pub fn own_packages(programs: &[(String, Vec<u8>)], version: &str) -> Vec<packages::Package> {
+    let package = |&(name, about, wanted): &(&str, &str, &[&str])| {
+        let program = |p: &&str| {
+            let wasm = &programs.iter().find(|(name, _)| name == p).expect("the program was made").1;
+            (format!("bin/{p}"), wasm.clone())
+        };
+        let mut files: Vec<_> = wanted.iter().map(program).collect();
+        if name == "muru" {
+            files.extend(sources(&folder(), "src"));
+        }
+        packages::Package { name: name.into(), version: version.into(), about: about.into(), files }
+    };
+    PACKAGES.iter().map(package).collect()
+}
+
+/// The Murulang files in a folder and those below it, with their paths in another one
+fn sources(folder: &Path, to: &str) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).collect();
+    entries.sort();
+    let mut out = Vec::new();
+    for path in entries {
+        let name = format!("{to}/{}", path.file_name().unwrap().to_string_lossy());
+        if path.is_dir() {
+            out.extend(sources(&path, &name));
+        } else if name.ends_with(".muru") {
+            out.push((name, fs::read(path).unwrap()));
+        }
+    }
+    out
+}
 
 /// The Murulang compiler as WebAssembly. Cargo builds it in a folder of its own, because this can run while Cargo uses the
 /// other one.
@@ -30,7 +82,7 @@ fn folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../userland")
 }
 
-/// The files of `/bin`: name and WebAssembly. Err has the errors and warnings, to print.
+/// All programs: name and WebAssembly. `folder_of` says where each belongs. Err has the errors and warnings, to print.
 pub fn programs() -> Result<Vec<(String, Vec<u8>)>, String> {
     let folder = folder();
     let mut files: Vec<PathBuf> = fs::read_dir(&folder)

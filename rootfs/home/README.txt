@@ -10,9 +10,13 @@ Keep all files in /home as they are now, and look at them later:
   fs snapshot /home@monday
   ls /home/.snapshots/monday
 
-Write a program in Murulang:
+List programs that can be installed, and install a text editor and a compiler:
+  pkg
+  su root pkg install edit muru
+
+Then write a program in Murulang:
   edit hello.muru              Ctrl-R in the editor compiles and starts it
   muru run hello.muru Aroha
 
-The programs that come with MuruOS are in /usr/src. This makes one of them again:
+The compiler comes with the sources of MuruOS's programs. This makes one of them again:
   muru build /usr/src/ls.muru -o ls

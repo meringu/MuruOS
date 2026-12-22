@@ -705,7 +705,7 @@ help : bytes
 help =
   "The shell itself: " ++ bytes.join(own_names, ", ") ++ ".\n"
     ++ "Everything else is a program in /bin: try `ls /bin`.\n"
-    ++ "`edit FILE` changes a file, and `muru run FILE.muru` compiles and starts a program.\n"
+    ++ "`pkg` lists more, such as a text editor and a compiler. `su root pkg install edit muru` installs these two.\n"
     ++ "Quotes, $NAME, NAME=value, * and ?, |, < > >> 2> 2>&1, ; && || !, $(...), $((1 + 1)), if, case, for, while and\n"
     ++ "functions work as in other shells. `less FILE` shows a long file a page at a time.\n"
     ++ "With & at its end a command runs in the background. `jobs` lists those, and `fg` brings one back.\n"
