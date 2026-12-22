@@ -1,0 +1,126 @@
+# sshd [PORT]: lets users log in from other computers with SSH, at port 22 if it isn't said
+# sshd -k: shows the key of this computer, to compare with what `ssh` shows the first time
+#
+# `sshd &` in the file /etc/start starts it with the computer. Users need a password, or a line with their public key in
+# the file .ssh/authorized_keys. Root needs a key.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import "lib/users.muru"
+import std/bytes
+import std/file
+import std/io
+import std/list
+import std/process
+
+main!(args) =
+  if system.user_number! != 0 then
+    tool.fail!("sshd", "start", "Only root can do this. `su` starts a shell of root")
+  else
+    match key!
+      Error(why) -> tool.fail!("sshd", key_file, why)
+      Ok(key) ->
+        match args
+          ["-k"] ->
+            io.print!(system.public_key!(key))
+            0
+          ["--guest"] -> guest!(key)
+          [] -> open!(22)
+          [port] if tool.whole(port, 0) > 0 -> open!(tool.whole(port, 0))
+          _ -> tool.usage!("sshd [PORT | -k]")
+
+key_file : bytes
+key_file = "/etc/sshkey"
+
+# The secret key of this computer. The first start makes it.
+key! : Result(bytes)
+key! =
+  match file.read!(key_file)
+    Ok(key) if len(key) == 32 -> Ok(key)
+    Ok("") | Error("No such file or directory") -> new_key!
+    Ok(_) -> Error("This isn't a key. Without the file, the next start makes a new one")
+    Error(why) -> Error(why)
+
+new_key! : Result(bytes)
+new_key! =
+  match file.open!("/dev/random")
+    Error(why) -> Error(why)
+    Ok(random) ->
+      numbers = io.read_at_most!(random, 32)
+      io.close!(random)
+      match numbers
+        Error(why) -> Error(why)
+        Ok(key) ->
+          # Nobody else can read the file by the time the key is in it.
+          _ = file.write!(key_file, "")
+          match system.change_mode!(key_file, 0x180)
+            Error(why) -> Error(why)
+            Ok(_) ->
+              match file.write!(key_file, key)
+                Ok(_) -> Ok(key)
+                Error(why) -> Error(why)
+
+open! : i32 -> i32
+open!(port) =
+  match system.open_port!(port)
+    Error(why) -> tool.fail!("sshd", bytes.from_int(i64(port)), why)
+    Ok(at) -> serve!(at, [])
+
+# How many can be connected at the same time
+most : i32
+most = 50
+
+# `guests` are the programs that look after one connection each.
+serve! : (system.Port, [i32]) -> i32
+serve!(port, guests) =
+  match system.next!(port)
+    Error(why) -> tool.fail!("sshd", "port", why)
+    Ok(stream) ->
+      still = running!(guests)
+      started =
+        if len(still) >= most then
+          Error("Too many are connected")
+        else
+          system.start_behind!("/bin/sshd", ["sshd", "--guest"], process.environment!, (stream, io.stdout, io.stderr))
+      io.close!(stream)
+      match started
+        Ok(id) -> serve!(port, still ++ [id])
+        Error(why) ->
+          io.warn!("sshd: " ++ why)
+          serve!(port, still)
+
+running! : [i32] -> [i32]
+running!([]) = []
+running!([id, ..rest]) = (if system.look!(id) == system.Runs then [id] else []) ++ running!(rest)
+
+# Looks after the connection that is the standard input.
+guest! : bytes -> i32
+guest!(key) =
+  match system.let_in!(io.stdin, key)
+    # Whoever it was didn't get in.
+    Error(_) -> 1
+    Ok(guest) ->
+      status =
+        match users.find(users.all!, guest.name)
+          Some(who) if system.enter!(who.name, "") == system.Welcome -> run!(guest, who)
+          _ -> 1
+      system.see_out!(guest, status)
+      status
+
+run! : (system.Guest, users.User) -> i32
+run!(guest, who) =
+  own = users.variables(who) ++ (if guest.terminal == "" then [] else [("TERM", guest.terminal)])
+  others =
+    list.filter(process.environment!, line =>
+      not list.any(own, ((name, _)) => bytes.starts_with(line, name ++ "=")))
+  environment = others ++ list.map(own, ((name, value)) => name ++ "=" ++ value)
+  (path, args) =
+    match guest.wants
+      system.Shell -> ("/bin/mush", ["mush", "-l", who.name])
+      system.Command(line) -> ("/bin/mush", ["mush", "-c", line])
+      system.Service(name) -> ("/bin/" ++ file.name(name), [name])
+  match system.start!(path, args, environment, (guest.stream, guest.stream, guest.errors))
+    Ok(id) -> system.finish!(id)
+    Error(why) ->
+      _ = io.write!(guest.errors, path ++ ": " ++ why ++ "\n")
+      127

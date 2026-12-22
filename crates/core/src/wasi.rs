@@ -6,6 +6,7 @@ use crate::files::{
 use crate::host::{Host, NoHost};
 use crate::net::{Connection, Net, Settings};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
+use crate::remote::{Action, Remote, Shared};
 use crate::tty::Tty;
 use crate::users::{self, Problem, ROOT};
 use alloc::boxed::Box;
@@ -17,6 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use muru_crypto::random;
+use muru_crypto::ssh::{HostKey, Run};
 use muru_crypto::tls::{self, Identity, Session};
 use wasmi::{
     Caller, Engine, Extern, ExternType, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -30,6 +32,7 @@ const FAULT: i32 = 21;
 const INVAL: i32 = 28;
 const ISDIR: i32 = 31;
 const NETDOWN: i32 = 38;
+const RESET: i32 = 15;
 const NOTSOCK: i32 = 57;
 const NOTSUP: i32 = 58;
 const ACCES: i32 = 2;
@@ -94,6 +97,8 @@ pub fn errno(e: FsError) -> i32 {
 #[derive(Clone)]
 pub enum Fd {
     Console,
+    /// The terminal of somebody at another computer, or its input and output without one. True for error messages
+    Remote(Shared, bool),
     PipeRead(Rc<ReadEnd>),
     PipeWrite(Rc<WriteEnd>),
     File(Rc<Open>),
@@ -136,13 +141,28 @@ pub struct System {
     /// Ctrl-C was pressed, and hasn't ended anything yet.
     pub interrupting: bool,
     pub net: Option<Box<Net>>,
+    /// Those who log in, or are logged in, from other computers
+    pub remotes: Vec<Shared>,
+    next_remote: u32,
+    /// When the next password of one of them can be compared
+    next_password: u64,
     /// The disk failed, and the user knows.
     failed: bool,
 }
 
 impl System {
     pub fn new(fs: Files, host: Box<dyn Host>) -> Self {
-        System { fs, host, tty: Tty::default(), interrupting: false, net: None, failed: false }
+        System {
+            fs,
+            host,
+            tty: Tty::default(),
+            interrupting: false,
+            net: None,
+            remotes: Vec::new(),
+            next_remote: 1,
+            next_password: 0,
+            failed: false,
+        }
     }
 
     /// The certificates that this computer trusts besides the usual ones
@@ -171,6 +191,24 @@ impl System {
             }
         }
         name
+    }
+
+    /// Moves what goes to and comes from other computers, and gives what that does to the programs.
+    pub fn poll_remotes(&mut self) -> Vec<(u32, Action)> {
+        let now = self.host.monotonic_ns();
+        let Some(net) = &mut self.net else { return Vec::new() };
+        let mut all = Vec::new();
+        for shared in &self.remotes {
+            let mut remote = shared.borrow_mut();
+            // The program that had it ended without a word.
+            if Rc::strong_count(shared) == 1 && remote.run.is_some() {
+                remote.finish(255, now);
+            }
+            let actions = remote.poll(net, &mut self.fs, now, &mut self.next_password);
+            all.extend(actions.into_iter().map(|a| (remote.id, a)));
+        }
+        self.remotes.retain(|r| !r.borrow().gone);
+        all
     }
 
     /// Writes what changed to the disk, at once if nothing runs.
@@ -204,6 +242,8 @@ pub struct Proc {
     pub impatient: BTreeSet<i32>,
     /// In the background: keys aren't for it.
     pub behind: bool,
+    /// The one at another computer who it runs for. Otherwise it is for the one at this computer.
+    pub remote: Option<Shared>,
     /// Where signals go, if it has asked for them. Without this they end it.
     pub signals: Option<Signals>,
     pub id: i32,
@@ -276,6 +316,10 @@ pub enum Request {
     Encrypt {
         to: Arc<Connection>,
     },
+    /// Somebody at another computer logs in.
+    Admit {
+        remote: u32,
+    },
     /// `impatient` is for the new connection.
     Accept {
         fd: i32,
@@ -333,6 +377,7 @@ impl Proc {
             limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
             impatient: BTreeSet::new(),
             behind: false,
+            remote: None,
             signals: None,
             id: 0,
             user: ROOT,
@@ -376,12 +421,25 @@ impl Proc {
         (self.fds.len() - 1) as i32
     }
 
+    /// Two that are next to each other, after the last one that is open. Gives the number of the first.
+    fn alloc_pair(&mut self, first: Fd, second: Fd) -> i32 {
+        while self.fds.last().is_some_and(|f| f.is_none()) {
+            self.fds.pop();
+        }
+        self.fds.extend([Some(first), Some(second)]);
+        self.fds.len() as i32 - 2
+    }
+
     fn write_fd(&mut self, fd: i32, data: &[u8]) -> Result<usize, Stop> {
         match self.fd(fd).ok_or(BADF)?.clone() {
             Fd::Console => {
                 self.sys.host.console_write(data);
                 Ok(data.len())
             }
+            Fd::Remote(remote, error) => match remote.borrow_mut().write(data, error) {
+                Some(result) => result.map_err(|()| PIPE.into()),
+                None => Err(Stop::Later),
+            },
             Fd::PipeWrite(end) => match end.write(data) {
                 Written::Bytes(n) => Ok(n),
                 Written::Full => Err(Stop::Later),
@@ -417,6 +475,8 @@ impl Proc {
         match self.fd(fd).ok_or(BADF)?.clone() {
             Fd::Console if self.behind => Err(Stop::Later),
             Fd::Console => self.sys.tty.read(buf).ok_or(Stop::Later),
+            Fd::Remote(..) if self.behind => Err(Stop::Later),
+            Fd::Remote(remote, _) => remote.borrow_mut().read(buf).ok_or(Stop::Later),
             Fd::PipeRead(end) => end.read(buf).ok_or(Stop::Later),
             Fd::Socket(c) => match &mut self.sys.net {
                 Some(net) => net.read(&c, buf).map_or(Err(Stop::Later), |r| r.map_err(Stop::Error)),
@@ -505,6 +565,9 @@ impl Proc {
         let ready = match (f, write) {
             (Fd::Console, false) if self.behind => None,
             (Fd::Console, false) => self.sys.tty.ready(),
+            (Fd::Remote(..), false) if self.behind => None,
+            (Fd::Remote(remote, _), false) => remote.borrow().ready(),
+            (Fd::Remote(remote, _), true) => remote.borrow_mut().can_write().then_some(1),
             (Fd::Signals(all), false) => Some(all.borrow().len()).filter(|&n| n > 0),
             (Fd::PipeRead(end), false) => end.ready(),
             (Fd::PipeWrite(end), true) => end.ready(),
@@ -519,6 +582,7 @@ impl Proc {
 /// What `fd_fdstat_get` calls each kind: programs ask it whether they write to a terminal.
 fn filetype(fd: &Fd) -> u8 {
     match fd {
+        Fd::Remote(remote, _) if remote.borrow().screen.is_some() => 2,
         Fd::Console | Fd::Device(_) => 2,
         Fd::Dir { .. } => 3,
         Fd::File(_) => 4,
@@ -708,7 +772,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             let append = matches!(&f, Fd::File(open) if open.append.get()) as i32;
             b[2] = (append | if p.impatient.contains(&fd) { NONBLOCK } else { 0 }) as u8;
             // wasi-libc's isatty() wants a character device without seek/tell rights.
-            let rights = if matches!(f, Fd::Console) { !((1u64 << 2) | (1 << 5)) } else { u64::MAX };
+            let rights = if ft == 2 && !matches!(f, Fd::Device(_)) { !((1u64 << 2) | (1 << 5)) } else { u64::MAX };
             b[8..16].copy_from_slice(&rights.to_le_bytes());
             b[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
             Some(SUCCESS)
@@ -1041,14 +1105,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(MURUOS, "pipe", |mut c: C| -> i32 {
         let p = c.data_mut();
         let (from, to) = pipe();
-        // The two ends are next to each other, after the last one that is open.
-        while p.fds.last().is_some_and(|f| f.is_none()) {
-            p.fds.pop();
-        }
-        let at = p.fds.len() as i32;
-        p.fds.push(Some(Fd::PipeRead(from)));
-        p.fds.push(Some(Fd::PipeWrite(to)));
-        at
+        p.alloc_pair(Fd::PipeRead(from), Fd::PipeWrite(to))
     })?;
     l.func_wrap(MODULE, "sock_accept", |c: C, fd: i32, flags: i32, out: i32| {
         let Some(Fd::Port(at)) = c.data().fd(fd).cloned() else { return Ok(NOTSOCK) };
@@ -1127,6 +1184,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     // and the port that it is from, and each write sends one that starts with such a line.
     l.func_wrap(MURUOS, "datagrams", |mut c: C, port: i32| -> i32 {
         let p = c.data_mut();
+        if (1..1024).contains(&port) && p.user != ROOT {
+            return -ACCES;
+        }
         let Some(net) = &mut p.sys.net else { return -NETDOWN };
         match u16::try_from(port).ok().and_then(|port| net.open_mailbox(port)) {
             Some(mailbox) => p.alloc_fd(Fd::Socket(mailbox)),
@@ -1143,6 +1203,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     // Waits for connections to a port. `sock_accept` takes them.
     l.func_wrap(MURUOS, "listen", |mut c: C, port: i32| -> i32 {
         let p = c.data_mut();
+        if (1..1024).contains(&port) && p.user != ROOT {
+            return -ACCES;
+        }
         let Some(net) = &mut p.sys.net else { return -NETDOWN };
         match u16::try_from(port).ok().and_then(|port| net.listen(port)) {
             Some(door) => p.alloc_fd(Fd::Port(door)),
@@ -1270,10 +1333,76 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         if c.data().behind {
             return;
         }
+        if let Some(remote) = &c.data().remote {
+            return remote.borrow_mut().set_single_keys(on != 0);
+        }
         let sys = &mut c.data_mut().sys;
         // The shell asks for the next command, so what an earlier Ctrl-C was for has ended.
         sys.interrupting &= on == 0;
-        sys.interrupting |= sys.tty.set_single_keys(on != 0, &mut *sys.host);
+        let mut shown = Vec::new();
+        sys.interrupting |= sys.tty.set_single_keys(on != 0, &mut shown);
+        sys.host.console_write(&shown);
+    })?;
+    // The columns of the terminal times 65536, and its rows
+    l.func_wrap(MURUOS, "size", |c: C| -> i32 {
+        let p = c.data();
+        let remote = p.remote.as_ref().and_then(|r| r.borrow().screen.clone());
+        let (columns, rows) = remote.map_or_else(|| p.sys.host.size(), |s| (s.columns as usize, s.rows as usize));
+        // A client that doesn't know says 0.
+        let (columns, rows) = (if columns == 0 { 80 } else { columns }, if rows == 0 { 25 } else { rows });
+        (columns.min(9999) << 16 | rows.min(9999)) as i32
+    })?;
+    // Somebody at another computer logs in over a connection with SSH. The key is the secret one of this computer. Gives a
+    // descriptor for what that one types and gets to see, with the one after it for error messages, once it is clear who it
+    // is, or below 0 the number of a problem. The connection isn't usable for anything else after that.
+    l.func_wrap(MURUOS, "admit", |mut c: C, fd: i32, key: i32, n: i32| {
+        let asked = with(&mut c, |m, p| {
+            let Ok(key) = <&[u8; 32]>::try_from(m.get(key, n)?) else { return Some(Err(INVAL)) };
+            if p.user != ROOT {
+                return Some(Err(PERM));
+            }
+            let Some(Fd::Socket(to)) = p.fd(fd).cloned() else { return Some(Err(NOTSOCK)) };
+            p.fds[fd as usize] = None;
+            let now = p.sys.host.monotonic_ns();
+            let remote = p.sys.next_remote;
+            p.sys.next_remote += 1;
+            p.sys.remotes.push(Remote::new(remote, to, HostKey::new(key), now));
+            Some(Ok(Request::Admit { remote }))
+        });
+        match asked {
+            Ok(Ok(request)) => ask(c, request),
+            Ok(Err(e)) | Err(e) => Ok(-e),
+        }
+    })?;
+    // Who that is and what for, in lines: the name, what kind of terminal or nothing, and `shell`, `command` or `service`.
+    // The rest is the command or the name of the service.
+    l.func_wrap(MURUOS, "guest", |mut c: C, fd: i32| -> i32 {
+        let p = c.data_mut();
+        let Some(Fd::Remote(remote, _)) = p.fd(fd).cloned() else { return -BADF };
+        let remote = remote.borrow();
+        let kind = remote.screen.as_ref().map_or("", |s| &s.kind).replace('\n', "");
+        let (what, which) = match &remote.run {
+            Some(Run::Command(line)) => ("command", String::from_utf8_lossy(line).into_owned()),
+            Some(Run::Service(name)) => ("service", name.clone()),
+            _ => ("shell", String::new()),
+        };
+        let user = remote.user.clone().unwrap_or_default();
+        p.answer_with(&format!("{user}\n{kind}\n{what}\n{which}"))
+    })?;
+    // Tells the client the status of what it wanted to run, and ends the connection.
+    l.func_wrap(MURUOS, "dismiss", |mut c: C, fd: i32, status: i32| -> i32 {
+        let p = c.data_mut();
+        let Some(Fd::Remote(remote, _)) = p.fd(fd).cloned() else { return BADF };
+        remote.borrow_mut().finish(status, p.sys.host.monotonic_ns());
+        SUCCESS
+    })?;
+    // The public part of a key of this computer: the line for a file such as `known_hosts`, and the fingerprint
+    l.func_wrap(MURUOS, "host_key", |mut c: C, key: i32, n: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let Ok(key) = <&[u8; 32]>::try_from(m.get(key, n)?) else { return Some(-INVAL) };
+            let key = HostKey::new(key);
+            Some(p.answer_with(&format!("{}\n{}\n", key.line(), key.fingerprint())))
+        }))
     })?;
     l.func_wrap(MURUOS, "poweroff", |mut c: C| -> () {
         let sys = &mut c.data_mut().sys;
@@ -1381,6 +1510,13 @@ fn answer(m: &mut Mem, p: &mut Proc, request: &Request) -> Option<i32> {
             Err(e) if out.is_none() => return Some(-e),
             Err(e) => Err(e.into()),
         },
+        Request::Admit { remote } => {
+            let Some(remote) = p.sys.remotes.iter().find(|r| r.borrow().id == remote).cloned() else {
+                return Some(-RESET);
+            };
+            remote.borrow().run.as_ref()?;
+            return Some(p.alloc_pair(Fd::Remote(remote.clone(), false), Fd::Remote(remote.clone(), true)));
+        }
         Request::Encrypt { ref to } => {
             let now = p.sys.host.monotonic_ns();
             let result = p.sys.net.as_mut()?.encrypted(to, now)?;
@@ -1549,7 +1685,10 @@ fn path_open(
         fs.set_size(node, 0).map_err(errno)?;
     }
     match device(node) {
-        Some(Device::Terminal) => return Ok(p.alloc_fd(Fd::Console)),
+        Some(Device::Terminal) => {
+            let remote = p.remote.clone().filter(|r| r.borrow().screen.is_some());
+            return Ok(p.alloc_fd(remote.map_or(Fd::Console, |r| Fd::Remote(r, false))));
+        }
         Some(other) => return Ok(p.alloc_fd(Fd::Device(other))),
         None => {}
     }

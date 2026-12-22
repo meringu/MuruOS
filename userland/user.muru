@@ -53,7 +53,7 @@ add!(all, name) =
           _ ->
             # The password of an earlier user with this name
             _ = system.change_password!(name, "", "")
-            io.warn!("`passwd " ++ name ++ "` gives " ++ name ++ " a password. Without one anybody can log in as " ++ name ++ ".")
+            io.warn!("`passwd " ++ name ++ "` gives " ++ name ++ " a password. Without one anybody at this computer can log in as " ++ name ++ ".")
             0
 
 is_name : bytes -> bool

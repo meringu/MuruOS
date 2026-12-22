@@ -601,6 +601,7 @@ dependencies = [
  "ml-kem",
  "p256",
  "p384",
+ "poly1305",
  "rsa",
  "rustls",
  "sha2",

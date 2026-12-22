@@ -86,18 +86,14 @@ main!(args) =
   variables = list.map(process.environment!, variable)
   match args
     ["-l"] ->
-      match file.read!("/etc/motd")
-        Ok(text) -> io.print!(text)
-        Error(_) -> ()
+      greet!
       own = users.variables(log_in!)
       kept = list.filter(variables, ((name, _)) => not list.any(own, ((n, _)) => n == name))
-      shell = new(list.sort(kept ++ own, ((a, _), (b, _)) => a < b), ["-mush"], true)
-      match file.list!("/home")
-        Error("Permission denied") if get(shell, "HOME") == "/home" ->
-          _ = text!(shell, "fs unlock /home")
-          ()
-        _ -> ()
-      ask!(shell).status
+      ask!(unlocked!(new(list.sort(kept ++ own, ((a, _), (b, _)) => a < b), ["-mush"], true))).status
+    # The user has logged in already, from another computer.
+    ["-l", _] ->
+      greet!
+      ask!(unlocked!(new(variables, ["mush"], true))).status
     ["-c", line, ..more] -> text!(new(variables, if more == [] then ["mush"] else more, false), line).status
     [] ->
       if io.is_terminal!(io.stdin) then
@@ -110,6 +106,20 @@ main!(args) =
       match file.read!(script)
         Ok(text) -> text!(new(variables, args, false), text).status
         Error(why) -> complain!(script ++ ": " ++ why, 127)
+
+greet! : ()
+greet! =
+  match file.read!("/etc/motd")
+    Ok(text) -> io.print!(text)
+    Error(_) -> ()
+
+# Asks for the passphrase if the files of the user are encrypted.
+unlocked! : Shell -> Shell
+unlocked!(shell) =
+  home = get(shell, "HOME")
+  match file.list!(home)
+    Error("Permission denied") -> text!(shell, "fs unlock " ++ home)
+    _ -> shell
 
 variable : bytes -> (bytes, bytes)
 variable(entry) =
@@ -127,7 +137,11 @@ complain!(message, status) =
 
 # Reads and runs commands until there are no more
 ask! : Shell -> Shell
-ask!(shell) = more!(notices!(Shell(flow = On, ..shell)), "")
+ask!(shell) =
+  # The window of a terminal can have changed.
+  (columns, rows) = system.terminal_size!
+  sized = put(put(shell, "COLUMNS", bytes.from_int(i64(columns))), "LINES", bytes.from_int(i64(rows)))
+  more!(notices!(Shell(flow = On, ..sized)), "")
 
 # `started` are the lines of a command that isn't complete yet.
 more! : (Shell, bytes) -> Shell

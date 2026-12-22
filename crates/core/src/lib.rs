@@ -28,6 +28,7 @@ pub mod pipe;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod port;
 pub mod process;
+pub mod remote;
 pub mod tty;
 pub mod users;
 pub mod virtio;

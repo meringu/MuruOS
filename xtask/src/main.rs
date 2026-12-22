@@ -511,6 +511,7 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
     }
     if disk {
         steps.push(("mkdir -p a/b; echo from the disk > a/b/c; fs snapshot /home@first\r", ":~$ "));
+        steps.push(("su root mush -c 'echo echo at the start > /etc/start'; cat /etc/start\r", "\necho at the start"));
         steps.push(("rm -r a; poweroff\r", "Powering off."));
     }
     let disks = ["target/test-home.img", "target/test-mirror.img"].map(|p| root().join(p));
@@ -524,6 +525,7 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
         keep_disks(&[first]);
         let steps = [
             ("", "It has a copy of all files now."),
+            ("", "at the start"),
             ("", ":~$ "),
             ("ls; cat .snapshots/first/a/b/c | tr a-z A-Z\r", "FROM THE DISK"),
             ("fs back /home@first; cat a/b/c | rev\r", "ksid eht morf"),

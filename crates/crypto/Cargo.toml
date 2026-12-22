@@ -2,7 +2,7 @@
 name = "muru-crypto"
 edition.workspace = true
 version.workspace = true
-description = "Random numbers, encryption of blocks, and TLS for the kernel of MuruOS."
+description = "Random numbers, encryption of blocks, TLS and SSH for the kernel of MuruOS."
 
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["custom-provider"] }
@@ -19,5 +19,6 @@ p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"
 p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["pkcs8"] }
+poly1305 = { version = "0.9", default-features = false }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 spin = "0.9"

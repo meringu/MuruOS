@@ -382,7 +382,7 @@ fn users_are_kept_apart() {
         "su nobody; su root user remove anna; su anna",
     ]);
     let expected = "\
-`passwd anna` gives anna a password. Without one anybody can log in as anna.
+`passwd anna` gives anna a password. Without one anybody at this computer can log in as anna.
 user: anna: There is such a user already
 user: a:b: A name has up to 32 of a to z, 0 to 9, - and _, and starts with a letter
 user: ben: Only root can do this. `su` starts a shell of root
@@ -898,7 +898,7 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 7_000 && all < 600_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 700_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 

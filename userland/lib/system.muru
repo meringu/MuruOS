@@ -56,6 +56,17 @@ host ping! : (bytes, i32) -> i32 from "muruos"
 host datagrams! : i32 -> i32 from "muruos"
 # A stream that describes the network of this computer
 host network! : i32 from "muruos"
+# Lets somebody log in over a connection, with SSH and the secret key of this computer. The result is the number of a
+# stream for what that one types and sees, and the one after it is for error messages.
+host admit! : (i32, bytes) -> i32 from "muruos"
+# A stream that says who that is: the name, the kind of terminal, `shell`, `command` or `service`, and which
+host guest! : i32 -> i32 from "muruos"
+# Ends that connection, with the status of what has run
+host dismiss! : (i32, i32) -> i32 from "muruos"
+# A stream with the public part of a key of this computer, and its fingerprint
+host host_key! : bytes -> i32 from "muruos"
+# The columns of the terminal, times 65536, and its rows
+host size! : i32 from "muruos"
 host poweroff! : () from "muruos"
 # Asks something of the storage: a command and its arguments, with a `\0` after each. Gives the number of a stream with
 # the answer, or below 0 that of a problem.
@@ -191,15 +202,21 @@ secrets!(questions) =
   if io.is_terminal!(io.stdin) then
     ask_each!(questions, [])
   else
-    match io.read_all!(io.stdin)
-      Ok(text) ->
-        lines = bytes.lines(text)
-        if len(lines) < len(questions) or list.contains(lines, "") then None else Some(first(lines, len(questions)))
-      Error(_) -> None
+    given!(questions, [])
 
-first : ([bytes], i32) -> [bytes]
-first([line, ..rest], n) if n > 0 = [line] ++ first(rest, n - 1)
-first(_, _) = []
+# Reads no more than the lines for these questions, since others can follow.
+given! : ([bytes], [bytes]) -> Option([bytes])
+given!([], lines) = Some(lines)
+given!([_, ..rest], lines) =
+  match given_line!("")
+    "" -> None
+    line -> given!(rest, lines ++ [line])
+
+given_line! : bytes -> bytes
+given_line!(before) =
+  match io.read_at_most!(io.stdin, 1)
+    Ok("") | Ok("\n") | Error(_) -> before
+    Ok(letter) -> given_line!(before ++ letter)
 
 ask_each! : ([bytes], [bytes]) -> Option([bytes])
 ask_each!([], answers) = Some(answers)
@@ -297,6 +314,7 @@ export open_datagrams! : i32 -> Result(io.Stream)
 open_datagrams!(port) =
   match datagrams!(port)
     -38 -> Error("There is no network")
+    -2 -> Error("Only root can open ports below 1024")
     id if id < 0 -> Error("Another program has this port")
     id -> Ok(io.Stream(id))
 
@@ -334,6 +352,7 @@ export open_port! : i32 -> Result(Port)
 open_port!(port) =
   match listen!(port)
     -3 -> Error("Another program has this port")
+    -2 -> Error("Only root can open ports below 1024")
     id if id < 0 -> Error("The port can't be opened")
     id -> Ok(Port(id))
 
@@ -343,6 +362,64 @@ next!(Port(id)) =
   match accept!(id)
     stream if stream < 0 -> Error("The port was closed")
     stream -> Ok(io.Stream(stream))
+
+# Somebody who has logged in from another computer. Without a terminal, `terminal` is empty.
+type Guest = Guest(name : bytes, terminal : bytes, wants : Wants, stream : io.Stream, errors : io.Stream)
+
+type Wants = Shell | Command(bytes) | Service(bytes)
+
+# Lets somebody log in with SSH, over a connection that isn't usable for anything else after that. Only root can do this.
+# `key` is the secret key of this computer, 32 random bytes.
+export let_in! : (io.Stream, bytes) -> Result(Guest)
+let_in!(io.Stream(id), key) =
+  match admit!(id, key)
+    stream if stream < 0 -> Error("Nobody logged in")
+    stream ->
+      about = io.Stream(guest!(stream))
+      text = io.read_all!(about)
+      io.close!(about)
+      match text
+        Error(why) -> Error(why)
+        Ok(all) ->
+          (name, others) = cut(all)
+          (terminal, last) = cut(others)
+          (kind, which) = cut(last)
+          wants =
+            match kind
+              "command" -> Command(which)
+              "service" -> Service(which)
+              _ -> Shell
+          Ok(Guest(name, terminal, wants, io.Stream(stream), io.Stream(stream + 1)))
+
+# The first line, and the rest
+cut : bytes -> (bytes, bytes)
+cut(text) =
+  match bytes.find(text, '\n')
+    Some(at) -> (slice(text, 0, at), slice(text, at + 1, len(text)))
+    None -> (text, "")
+
+# Tells the one who has logged in how it ended, and ends the connection.
+export see_out! : (Guest, i32) -> ()
+see_out!(guest, status) =
+  io.Stream(id) = guest.stream
+  _ = dismiss!(id, status)
+  ()
+
+# Two lines: the public part of a key, and its fingerprint
+export public_key! : bytes -> bytes
+public_key!(key) =
+  stream = io.Stream(host_key!(key))
+  text = io.read_all!(stream)
+  io.close!(stream)
+  match text
+    Ok(lines) -> lines
+    Error(_) -> ""
+
+# The columns and rows of the terminal
+export terminal_size! : (i32, i32)
+terminal_size! =
+  both = size!
+  (both >> 16, both & 0xffff)
 
 export user_number! : i32
 user_number! = user!

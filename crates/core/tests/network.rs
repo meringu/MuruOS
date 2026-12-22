@@ -2,11 +2,14 @@
 
 use muru_core::files::Files;
 use muru_core::host::Host;
-use muru_core::net::Card;
+use muru_core::net::{Card, Net, Settings};
 use muru_core::process::Kernel;
 use muru_core::users::ROOT;
-use std::path::Path;
-use std::process::Command;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output as Ended, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -116,6 +119,7 @@ fn image() -> &'static [u8] {
             "etc/hosts",
             b"# The computers of the test\n10.0.0.1 one muru.test\n10.0.0.2 two\nfd00::1 one6\n",
         );
+        pack(&mut image, "etc/users", b"root:0:/\nmuru:1000:/home\n");
         pack(&mut image, "home/echo.muru", &std::fs::read(here.join("tests/network/echo.muru")).unwrap());
         pack(&mut image, "home/serve.muru", &std::fs::read(here.join("tests/network/serve.muru")).unwrap());
         pack(&mut image, "bin/serve-rust", &rust_server(here));
@@ -261,4 +265,222 @@ fn a_computer_connects_to_itself() {
     let script = format!("{BUILD} echo '{client}' > client; ./serve.wasm 80 2 big | mush client");
     let (text, _) = computer(None, Output::default(), Arc::default(), &script);
     assert_eq!(text, "ready\n100000\n 100000\n");
+}
+
+// --- logging in -----------------------------------------------------------
+
+/// Both ends of a connection, and what still has to go to the far and to the near one
+type Carried = (TcpStream, Arc<muru_core::net::Connection>, Vec<u8>, Vec<u8>);
+
+/// Carries connections from a port of the computer that runs the test to port 22 of the other end of the cable.
+fn bridge(cable: Cable, listener: TcpListener, end: &AtomicBool) {
+    let start = Instant::now();
+    let mut net = Net::new(Some(Box::new(cable)), Settings::read("address 10.0.0.2/24"), 1);
+    let mut open: Vec<Carried> = Vec::new();
+    listener.set_nonblocking(true).unwrap();
+    while !end.load(Relaxed) {
+        let now = start.elapsed().as_nanos() as u64;
+        net.poll(now);
+        if let Ok((stream, _)) = listener.accept() {
+            stream.set_nonblocking(true).unwrap();
+            open.push((stream, net.connect("10.0.0.1".into(), 22, now), Vec::new(), Vec::new()));
+        }
+        open.retain_mut(|(stream, far, to_far, to_near)| {
+            let Some(result) = net.connected(far) else { return true };
+            let mut data = [0; 4096];
+            let mut goes_on = result.is_ok();
+            if to_far.is_empty() {
+                match stream.read(&mut data) {
+                    Ok(0) => goes_on = false,
+                    Ok(n) => to_far.extend(&data[..n]),
+                    Err(_) => {}
+                }
+            }
+            if let Some(Ok(n)) = net.write(far, to_far) {
+                to_far.drain(..n);
+            }
+            if to_near.is_empty() {
+                match net.read(far, &mut data) {
+                    Some(Ok(n)) if n > 0 => to_near.extend(&data[..n]),
+                    Some(_) => goes_on = false,
+                    None => {}
+                }
+            }
+            if let Ok(n) = stream.write(to_near) {
+                to_near.drain(..n);
+            }
+            goes_on
+        });
+        thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// Ends the server and the bridge also if the test fails.
+struct AtTheEnd<'a>(&'a AtomicBool, &'a AtomicBool);
+
+impl Drop for AtTheEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+        self.1.store(true, Relaxed);
+    }
+}
+
+struct Client {
+    folder: PathBuf,
+    port: u16,
+}
+
+impl Client {
+    /// `ssh` or `scp`. Without a password it uses its key.
+    fn program(&self, name: &str, password: Option<&str>) -> Command {
+        let answers = self.folder.join(format!("answer-{}", password.unwrap_or("").replace(' ', "-")));
+        std::fs::write(&answers, format!("#!/bin/sh\necho '{}'\n", password.unwrap_or(""))).unwrap();
+        std::fs::set_permissions(&answers, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut program = Command::new(name);
+        program
+            .args(["-F", "none", "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
+            .args(["-o", "UserKnownHostsFile=/dev/null", "-o", "IdentityAgent=none", "-o", "NumberOfPasswordPrompts=1"])
+            .args([
+                "-o",
+                if password.is_some() { "PubkeyAuthentication=no" } else { "PasswordAuthentication=no" },
+                "-i",
+            ])
+            .arg(self.folder.join("key"))
+            .env("SSH_ASKPASS", answers)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        program
+    }
+
+    fn command(&self, password: Option<&str>, args: &[&str]) -> Command {
+        let mut ssh = self.program("ssh", password);
+        ssh.args(["-p", &self.port.to_string()]).args(args);
+        ssh
+    }
+
+    fn run(&self, password: Option<&str>, args: &[&str], input: &[u8]) -> Ended {
+        let mut child = self.command(password, args).spawn().unwrap();
+        let mut to = child.stdin.take().unwrap();
+        thread::scope(|s| {
+            s.spawn(move || drop(to.write_all(input)));
+            child.wait_with_output().unwrap()
+        })
+    }
+
+    fn says(&self, command: &str) -> String {
+        let out = self.run(None, &["muru@127.0.0.1", command], b"");
+        String::from_utf8(out.stdout).unwrap() + &String::from_utf8_lossy(&out.stderr)
+    }
+}
+
+/// Types something, and waits until the terminal shows an answer.
+fn type_at(child: &mut Child, keys: &str, answer: &str) {
+    child.stdin.as_mut().unwrap().write_all(keys.as_bytes()).unwrap();
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains(answer) {
+        let mut byte = [0];
+        let n = child.stdout.as_mut().unwrap().read(&mut byte).unwrap();
+        assert!(n > 0, "{answer:?} is missing in {:?}", String::from_utf8_lossy(&seen));
+        seen.push(byte[0]);
+    }
+}
+
+#[test]
+fn users_log_in_from_another_computer() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("login");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let made =
+        Command::new("ssh-keygen").args(["-q", "-N", "", "-t", "ed25519", "-f"]).arg(folder.join("key")).status();
+    assert!(made.unwrap().success());
+    let public = std::fs::read_to_string(folder.join("key.pub")).unwrap();
+
+    let [one, two] = cable(0);
+    let (out, end) = (Output::default(), Arc::new(AtomicBool::new(false)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client { folder, port: listener.local_addr().unwrap().port() };
+    let server = format!(
+        "mkdir /home/.ssh; echo '{}' > /home/.ssh/authorized_keys; user add mere 2> /dev/null; \
+         printf 'kia ora\\nkia ora\\n' | passwd mere 2> /dev/null; sshd & sleep 0.5; sshd -k; echo ready; cat",
+        public.trim()
+    );
+    thread::scope(|s| {
+        let running = s.spawn({
+            let (out, end) = (out.clone(), end.clone());
+            move || computer(Some(one), out, end, &server).0
+        });
+        let over = AtomicBool::new(false);
+        let over = Box::leak(Box::new(over));
+        s.spawn(|| bridge(two, listener, over));
+        let at_the_end = AtTheEnd(&end, over);
+        while !running.is_finished() && !String::from_utf8_lossy(&out.lock().unwrap()).contains("ready\n") {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // A command: its input, output, errors and status
+        let done = client.run(None, &["muru@127.0.0.1", "whoami; pwd; wc -c; echo oh >&2; exit 3"], &[b'x'; 700_000]);
+        let text = String::from_utf8_lossy(&done.stdout);
+        assert_eq!((done.status.code(), &*text, &done.stderr[..]), (Some(3), "muru\n/home\n 700000\n", &b"oh\n"[..]));
+        assert!(client.says("seq 100000") == numbers(100000));
+
+        // Who gets in, and who doesn't
+        let done = client.run(Some("kia ora"), &["mere@127.0.0.1", "id"], b"");
+        assert!(String::from_utf8_lossy(&done.stdout).starts_with("uid=1001(mere)"), "{done:?}");
+        for (user, password) in [("mere", "wrong"), ("muru", ""), ("root", ""), ("nobody", "x")] {
+            let done = client.run(Some(password), &[&format!("{user}@127.0.0.1"), "id"], b"");
+            assert_eq!((done.status.code(), &done.stdout[..]), (Some(255), &b""[..]), "{user}");
+        }
+        let done = client.run(None, &["mere@127.0.0.1", "id"], b"");
+        assert_eq!(done.status.code(), Some(255));
+
+        // Files in both directions
+        let port = client.port.to_string();
+        let local = client.folder.join("files");
+        std::fs::create_dir_all(local.join("sub")).unwrap();
+        let data: Vec<u8> = (0..300_000u32).map(|i| ((i * i) >> 9) as u8).collect();
+        std::fs::write(local.join("sub/data"), &data).unwrap();
+        std::fs::write(local.join("a b.txt"), "kia ora\n").unwrap();
+        let copy = |from: &str, to: &str| {
+            let done = client.program("scp", None).args(["-P", &port, "-r", "-p", from, to]).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        };
+        copy(local.to_str().unwrap(), "muru@127.0.0.1:copy");
+        assert_eq!(
+            client.says("cat 'copy/a b.txt'; wc -c < copy/sub/data; ls copy"),
+            "kia ora\n 300000\na b.txt\nsub/\n"
+        );
+        let back = client.folder.join("back");
+        copy("muru@127.0.0.1:/home/copy", back.to_str().unwrap());
+        assert!(std::fs::read(back.join("sub/data")).unwrap() == data);
+        let time =
+            |p: PathBuf| p.metadata().unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(time(back.join("a b.txt")).as_secs(), time(local.join("a b.txt")).as_secs());
+
+        // A terminal: ctrl-C and ctrl-Z are for what runs there, and the end of the connection ends it.
+        let mut shell = client.command(None, &["-tt", "muru@127.0.0.1"]).spawn().unwrap();
+        type_at(&mut shell, "", "$ ");
+        type_at(&mut shell, "echo $COLUMNS $TERM | rev\r", "08");
+        type_at(&mut shell, "sleep 1000\r", "sleep 1000\r\n");
+        type_at(&mut shell, "\x03", "^C");
+        type_at(&mut shell, "cat\r", "cat\r\n");
+        type_at(&mut shell, "xyz\r", "xyz\r\nxyz\r\n");
+        type_at(&mut shell, "\x1a", "Stopped     cat\r\n");
+        type_at(&mut shell, "fg\r", "cat\r\n");
+        type_at(&mut shell, "abc\r", "abc\r\nabc\r\n");
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        // Only the program that looks after this connection is left.
+        let left = client.says("ps");
+        let count = |end: &str| left.lines().filter(|l| l.contains(" muru ") && l.ends_with(end)).count();
+        assert_eq!((count("  cat"), count(" --guest")), (0, 1), "{left}");
+        let mut shell = client.command(None, &["-tt", "muru@127.0.0.1"]).spawn().unwrap();
+        type_at(&mut shell, "exit 4\r", "exit 4");
+        assert_eq!(shell.wait().unwrap().code(), Some(4));
+        drop(at_the_end);
+        let text = running.join().unwrap();
+        assert!(text.contains("ssh-ed25519 AAAA") && text.contains("SHA256:"), "{text}");
+    });
 }

@@ -5,11 +5,13 @@
 
 use crate::files::{Files, Machine, SEED};
 use crate::host::Host;
+use crate::remote::{Action, Shared};
 use crate::tty::Press;
 use crate::users::ROOT;
 use crate::wasi::{self, Fd, NoProgram, Proc, Request, System, Until};
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem;
@@ -26,8 +28,10 @@ const SHARE: u64 = 2_000_000;
 
 /// The numbers of the signals are those of Unix. A program that one ended has the status 128 and the number.
 mod signal {
+    pub const HANG_UP: i32 = 1;
     pub const INTERRUPT: i32 = 2;
     pub const KILL: i32 = 9;
+    pub const END: i32 = 15;
     pub const CHILD: i32 = 17;
     pub const CONTINUE: i32 = 18;
     pub const STOP: i32 = 19;
@@ -46,6 +50,9 @@ const INVALID: i32 = 28;
 const NO_SUCH: i32 = 71;
 const NOT_YOURS: i32 = 63;
 
+/// Commands for the shell, which root runs at the start
+const START: &str = "/etc/start";
+
 enum State {
     New(TypedFunc<(), ()>),
     Waiting(TypedResumableCallHostTrap<()>, Request),
@@ -57,6 +64,8 @@ enum State {
 struct Program {
     id: Id,
     parent: Id,
+    /// Where it reads keys: 0 for this computer, or the number of somebody at another one
+    terminal: u32,
     name: String,
     state: State,
     /// Ctrl-Z or a signal stopped it, until it may continue.
@@ -108,8 +117,13 @@ impl Kernel {
         self.sys.fs
     }
 
-    /// Runs the shell for as long as the machine is on.
+    /// Runs the shell for as long as the machine is on, and before that the commands in `/etc/start`.
     pub fn run_shell(&mut self) -> ! {
+        if self.sys.fs.read_all(START).is_ok() {
+            if let Err(why) = self.start_program(&["/bin/mush", START], ROOT, true) {
+                self.say(&format!("{START} can't be run: {why}\n"));
+            }
+        }
         loop {
             // It asks who is there, and goes on as that user.
             match self.start(&["/bin/mush", "-l"], ROOT) {
@@ -135,6 +149,10 @@ impl Kernel {
 
     /// Starts a program on the console.
     pub fn start(&mut self, args: &[&str], user: u32) -> Result<Id, String> {
+        self.start_program(args, user, false)
+    }
+
+    fn start_program(&mut self, args: &[&str], user: u32, behind: bool) -> Result<Id, String> {
         let (columns, rows) = self.sys.host.size();
         let env = [
             format!("COLUMNS={columns}"),
@@ -147,8 +165,15 @@ impl Kernel {
         ];
         let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let path = args[0].clone();
-        self.spawn(0, &path, args, env.into(), [Some(Fd::Console), Some(Fd::Console), Some(Fd::Console)], (false, user))
-            .map_err(|e| e.1)
+        self.spawn(
+            0,
+            &path,
+            args,
+            env.into(),
+            [Some(Fd::Console), Some(Fd::Console), Some(Fd::Console)],
+            (behind, user, None),
+        )
+        .map_err(|e| e.1)
     }
 
     /// Runs all programs until this one has ended, and gives its status.
@@ -156,9 +181,12 @@ impl Kernel {
         loop {
             while let Some(key) = self.sys.host.console_poll() {
                 random::mix(&self.sys.host.ticks().to_le_bytes());
-                match self.sys.tty.feed(key, &mut *self.sys.host) {
+                let mut shown = Vec::new();
+                let press = self.sys.tty.feed(key, &mut shown);
+                self.sys.host.console_write(&shown);
+                match press {
                     Some(Press::End) => self.sys.interrupting = true,
-                    Some(Press::Stop) => self.suspend(),
+                    Some(Press::Stop) => self.suspend(0),
                     None => {}
                 }
             }
@@ -166,8 +194,9 @@ impl Kernel {
                 net.poll(self.sys.host.monotonic_ns());
             }
             if self.sys.interrupting {
-                self.interrupt(id);
+                self.sys.interrupting = !self.sys.tty.single_keys() && !self.interrupt(0);
             }
+            self.look_after_remotes();
             let mut any = false;
             let mut i = 0;
             while i < self.programs.len() {
@@ -199,49 +228,88 @@ impl Kernel {
         }
     }
 
+    fn look_after_remotes(&mut self) {
+        for (terminal, action) in self.sys.poll_remotes() {
+            let number = match action {
+                Action::Suspend => {
+                    self.suspend(terminal);
+                    continue;
+                }
+                Action::Resized => signal::WINDOW,
+                Action::HangUp => signal::HANG_UP,
+                Action::Signal(name) => match &*name {
+                    "HUP" => signal::HANG_UP,
+                    "INT" => signal::INTERRUPT,
+                    "KILL" => signal::KILL,
+                    "TERM" => signal::END,
+                    _ => continue,
+                },
+            };
+            for i in 0..self.programs.len() {
+                if self.programs[i].terminal == terminal && !self.programs[i].is_behind() {
+                    self.send(i, number);
+                }
+            }
+        }
+        for i in 0..self.sys.remotes.len() {
+            let remote = self.sys.remotes[i].clone();
+            let (id, pressed, single) = {
+                let r = remote.borrow();
+                (r.id, r.interrupting, r.tty.single_keys())
+            };
+            if pressed && (single || self.interrupt(id)) {
+                remote.borrow_mut().interrupting = false;
+            }
+        }
+    }
+
     /// Ctrl-C ends what runs, but not the shells, which are the programs that started others. A shell that is still
     /// busy starting something gets to finish that first, and one that asks for the next command has nothing to end.
-    fn interrupt(&mut self, first: Id) {
+    /// True if something was ended.
+    fn interrupt(&mut self, terminal: u32) -> bool {
+        let here: Vec<usize> = (0..self.programs.len()).filter(|&i| self.programs[i].terminal == terminal).collect();
         let busy = |p: &Program| {
             p.run.is_some()
                 && !p.is_behind()
                 && !p.stopped
                 && !matches!(p.state, State::Waiting(_, Request::Wait { .. }))
         };
-        if self.sys.tty.single_keys() {
-            self.sys.interrupting = false;
-        } else if !self.programs.iter().any(|p| p.id == first && busy(p)) {
-            for i in 0..self.programs.len() {
-                let p = &self.programs[i];
-                // In a loop of short programs, it has often just ended when the shell gets to wait for it.
-                let awaited =
-                    |w: &Program| matches!(w.state, State::Waiting(_, Request::Wait { id, .. }) if id == p.id);
-                if matches!(p.state, State::Ended(_)) && self.programs.iter().any(awaited) {
-                    self.programs[i].state = State::Ended(128 + signal::INTERRUPT);
-                    self.sys.interrupting = false;
-                } else if busy(p) && !self.programs.iter().any(|child| child.parent == p.id) {
-                    self.send(i, signal::INTERRUPT);
-                    self.sys.interrupting = false;
-                }
-            }
-            // A shell that waits for programs in the background stops waiting.
-            if self.sys.interrupting {
-                let behind = |id| self.programs.iter().any(|p| p.id == id && p.is_behind());
-                let waits = |p: &Program| {
-                    !p.is_behind() && matches!(p.state, State::Waiting(_, Request::Wait { id, .. }) if behind(id))
-                };
-                if let Some(i) = self.programs.iter().position(waits) {
-                    self.programs[i].woken = true;
-                    self.sys.interrupting = false;
-                }
+        let first = here.iter().find(|&&i| !self.programs[i].is_behind());
+        if first.is_some_and(|&i| busy(&self.programs[i])) {
+            return false;
+        }
+        let mut done = false;
+        for &i in &here {
+            let p = &self.programs[i];
+            // In a loop of short programs, it has often just ended when the shell gets to wait for it.
+            let awaited = |w: &Program| matches!(w.state, State::Waiting(_, Request::Wait { id, .. }) if id == p.id);
+            if matches!(p.state, State::Ended(_)) && self.programs.iter().any(awaited) {
+                self.programs[i].state = State::Ended(128 + signal::INTERRUPT);
+                done = true;
+            } else if busy(p) && !self.programs.iter().any(|child| child.parent == p.id) {
+                self.send(i, signal::INTERRUPT);
+                done = true;
             }
         }
+        // A shell that waits for programs in the background stops waiting.
+        if !done {
+            let behind = |id| self.programs.iter().any(|p| p.id == id && p.is_behind());
+            let waits = |p: &Program| {
+                !p.is_behind() && matches!(p.state, State::Waiting(_, Request::Wait { id, .. }) if behind(id))
+            };
+            if let Some(&i) = here.iter().find(|&&i| waits(&self.programs[i])) {
+                self.programs[i].woken = true;
+                done = true;
+            }
+        }
+        done
     }
 
     /// Ctrl-Z stops what the shell waits for. If that is another shell, it stops what that one waits for.
-    fn suspend(&mut self) {
+    fn suspend(&mut self, terminal: u32) {
         let shell = self.programs.iter().rposition(|p| {
-            !p.is_behind() && matches!(p.state, State::Waiting(_, Request::Wait { until: Until::Stopped, .. }))
+            let waits = matches!(p.state, State::Waiting(_, Request::Wait { until: Until::Stopped, .. }));
+            p.terminal == terminal && !p.is_behind() && waits
         });
         let Some(shell) = shell.map(|i| self.programs[i].id) else { return };
         let children: Vec<Id> =
@@ -350,7 +418,7 @@ impl Kernel {
         mut args: Vec<String>,
         env: Vec<String>,
         fds: [Option<Fd>; 3],
-        (behind, user): (bool, u32),
+        (behind, user, remote): (bool, u32, Option<Shared>),
     ) -> Result<Id, NoProgram> {
         let read = |fs: &mut Files, path: &str| {
             fs.read_all(path).map_err(|e| NoProgram(wasi::errno(e), format!("{path} can't be read")))
@@ -372,7 +440,15 @@ impl Kernel {
         let engine = Engine::new(Config::default().compilation_mode(CompilationMode::Lazy).consume_fuel(true));
         let mut proc = Proc::new(args, env, fds);
         proc.open_folders(&mut self.sys.fs);
-        proc.behind = behind;
+        // What somebody at another computer runs is in the foreground there, although what started it isn't here.
+        let given = proc.fds.iter().find_map(|fd| match fd {
+            Some(Fd::Remote(r, _)) => Some(r.clone()),
+            _ => None,
+        });
+        let is_new = given.as_ref().is_some_and(|g| !remote.as_ref().is_some_and(|r| Rc::ptr_eq(g, r)));
+        proc.behind = behind && !is_new;
+        proc.remote = given.or(remote);
+        let terminal = proc.remote.as_ref().map_or(0, |r| r.borrow().id);
         proc.user = user;
         proc.id = self.next_id;
         let (store, start, memory) = wasi::load(&engine, &image, proc)?;
@@ -381,6 +457,7 @@ impl Kernel {
         self.programs.push(Program {
             id,
             parent,
+            terminal,
             name,
             state: State::New(start),
             stopped: false,
@@ -444,7 +521,7 @@ impl Kernel {
                     }
                     Request::Spawn { path, args, env, fds, behind } => {
                         let fds = fds.map(|fd| store.data().fd(fd).cloned());
-                        let whose = (*behind || store.data().behind, store.data().user);
+                        let whose = (*behind || store.data().behind, store.data().user, store.data().remote.clone());
                         // The files are with the running program.
                         mem::swap(&mut store.data_mut().sys, &mut self.sys);
                         let result = self.spawn(self.programs[i].id, path, args.clone(), env.clone(), fds, whose);
@@ -476,9 +553,9 @@ impl Kernel {
             Ok(TypedResumableCall::OutOfFuel(call)) => Ok(State::Paused(call)),
             Ok(TypedResumableCall::HostTrap(call)) => match call.host_error().downcast_ref::<Request>().cloned() {
                 Some(request) => Ok(State::Waiting(call, request)),
-                None => Err(self.status(i, call.host_error())),
+                None => Err(self.status(i, store.data(), call.host_error())),
             },
-            Err(e) => Err(self.status(i, &e)),
+            Err(e) => Err(self.status(i, store.data(), &e)),
         };
         match next {
             Ok(state) => {
@@ -494,12 +571,16 @@ impl Kernel {
     }
 
     /// The status of a program that ended with an error, which is also how it exits.
-    fn status(&mut self, i: usize, e: &Error) -> i32 {
+    fn status(&mut self, i: usize, proc: &Proc, e: &Error) -> i32 {
         match e.i32_exit_status() {
             Some(status) => status & 0xff,
             None => {
                 let name = self.programs[i].name.clone();
-                self.say(&format!("{name} stopped: {e}\n"));
+                let text = format!("{name} stopped: {e}\n");
+                match &proc.remote {
+                    Some(remote) => drop(remote.borrow_mut().write(text.as_bytes(), true)),
+                    None => self.say(&text),
+                }
                 134
             }
         }

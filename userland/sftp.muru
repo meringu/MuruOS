@@ -1,0 +1,308 @@
+# sftp: gives the files of this computer to `scp`, `sftp` and `sshfs` on another one. `sshd` starts it for them.
+#
+# Version 3 of the protocol: messages with a length before them, on the standard input and output
+
+import "lib/system.muru"
+import std/bytes
+import std/file
+import std/io
+import std/list
+import std/process
+import std/wasi
+
+# What the other side has open, by number. `place` is where reading and writing go on.
+type Handle = Handle(number : i32, path : bytes, stream : io.Stream, place : i64, entries : Option([bytes]))
+
+type State = State(handles : [Handle], next : i32)
+
+main!(_) =
+  serve!(State([], 1), "")
+  0
+
+# `before` is the start of a message that isn't there as a whole.
+serve! : (State, bytes) -> ()
+serve!(state, before) =
+  n = if len(before) < 4 then 0 else i32(number(before, 0))
+  if n < 0 or n > 300000 then
+    io.warn!("sftp: The message is too long")
+  else if len(before) >= 4 and len(before) >= 4 + n then
+    serve!(handle!(state, slice(before, 4, 4 + n)), slice(before, 4 + n, len(before)))
+  else
+    more!(state, [before], 4 + n - len(before))
+
+# Collects pieces until as many bytes are there as are needed.
+more! : (State, [bytes], i32) -> ()
+more!(state, pieces, needed) =
+  match io.read!(io.stdin)
+    Ok("") | Error(_) -> ()
+    Ok(piece) if len(piece) < needed -> more!(state, pieces ++ [piece], needed - len(piece))
+    Ok(piece) -> serve!(state, bytes.join(pieces ++ [piece], ""))
+
+# --- the parts of a message
+
+number : (bytes, i32) -> i64
+number(text, at) =
+  if at + 4 > len(text) then 0
+  else i64(text[at]) << 24 | i64(text[at + 1]) << 16 | i64(text[at + 2]) << 8 | i64(text[at + 3])
+
+long : (bytes, i32) -> i64
+long(text, at) = number(text, at) << 32 | number(text, at + 4)
+
+# A text with its length before it, and where the next part starts
+text_at : (bytes, i32) -> (bytes, i32)
+text_at(message, at) =
+  end = min(i64(at + 4) + number(message, at), i64(len(message)))
+  (slice(message, min(at + 4, i32(end)), i32(end)), i32(end))
+
+u32 : i64 -> bytes
+u32(n) = byte(i32(n >> 24 & 255)) ++ byte(i32(n >> 16 & 255)) ++ byte(i32(n >> 8 & 255)) ++ byte(i32(n & 255))
+
+u64 : i64 -> bytes
+u64(n) = u32(n >> 32 & 0xffffffff) ++ u32(n & 0xffffffff)
+
+text : bytes -> bytes
+text(content) = u32(i64(len(content))) ++ content
+
+# --- answers
+
+send! : (i32, bytes) -> ()
+send!(kind, content) = io.print!(u32(i64(len(content) + 1)) ++ byte(kind) ++ content)
+
+status! : (bytes, i64, bytes) -> ()
+status!(id, code, why) = send!(101, id ++ u32(code) ++ text(why) ++ text(""))
+
+done! : (bytes, Result(())) -> ()
+done!(id, Ok(_)) = status!(id, 0, "")
+done!(id, Error(why)) = fail!(id, why)
+
+fail! : (bytes, bytes) -> ()
+fail!(id, why) =
+  code =
+    match why
+      "No such file or directory" -> 2
+      "Permission denied" -> 3
+      _ -> 4
+  status!(id, code, why)
+
+# --- what is asked for
+
+handle! : (State, bytes) -> State
+handle!(state, "") = state
+handle!(state, message) =
+  id = slice(message, 1, min(5, len(message)))
+  (first, next) = text_at(message, 5)
+  match message[0]
+    1 ->
+      send!(2, u32(3) ++ text("posix-rename@openssh.com") ++ text("1"))
+      state
+    3 -> open!(state, id, first, number(message, next))
+    11 ->
+      match file.list!(first)
+        Ok(entries) -> new!(state, id, first, io.stdin, 0, Some([".", ".."] ++ list.map(entries, ((name, _)) => name)))
+        Error(why) ->
+          fail!(id, why)
+          state
+    4 | 5 | 6 | 8 | 10 | 12 ->
+      match list.find(state.handles, h => u32(i64(h.number)) == first)
+        Some(open) -> with_handle!(state, id, open, message, next)
+        None ->
+          fail!(id, "There is no such handle")
+          state
+    kind ->
+      with_path!(kind, id, first, message, next)
+      state
+
+new! : (State, bytes, bytes, io.Stream, i64, Option([bytes])) -> State
+new!(state, id, path, stream, place, entries) =
+  send!(102, id ++ text(u32(i64(state.next))))
+  State(state.handles ++ [Handle(state.next, path, stream, place, entries)], state.next + 1)
+
+# The flags: 1 to read, 2 to write, 4 at the end, 8 to make the file, 16 to empty it, 32 if it has to be new
+open! : (State, bytes, bytes, i64) -> State
+open!(state, id, path, flags) =
+  there = file.exists!(path)
+  opened =
+    if flags & 2 == 0 then file.open!(path)
+    else if flags & 32 != 0 and there then Error("File exists")
+    else if flags & 8 == 0 and not there then Error("No such file or directory")
+    else if flags & 16 != 0 or not there then file.create!(path)
+    else open_to_change!(path)
+  match opened
+    Error(why) ->
+      fail!(id, why)
+      state
+    Ok(stream) ->
+      new!(state, id, path, stream, 0, None)
+
+# Opens a file to write at any place in it
+open_to_change! : bytes -> Result(io.Stream)
+open_to_change!(path) =
+  match wasi.open!(path, 1, false)
+    Ok(fd) -> Ok(io.Stream(fd))
+    Error(why) -> Error(why)
+
+with_handle! : (State, bytes, Handle, bytes, i32) -> State
+with_handle!(state, id, open, message, next) =
+  others = list.filter(state.handles, h => h.number != open.number)
+  match message[0]
+    4 ->
+      if open.entries == None then io.close!(open.stream) else ()
+      status!(id, 0, "")
+      State(handles = others, ..state)
+    5 ->
+      place = long(message, next)
+      match at_place!(open, place)
+        Error(why) ->
+          fail!(id, why)
+          state
+        Ok(_) ->
+          match io.read_at_most!(open.stream, i32(min(number(message, next + 8), 32768)))
+            Ok("") ->
+              status!(id, 1, "")
+              State(handles = others ++ [Handle(place = place, ..open)], ..state)
+            Ok(data) ->
+              send!(103, id ++ text(data))
+              State(handles = others ++ [Handle(place = place + i64(len(data)), ..open)], ..state)
+            Error(why) ->
+              fail!(id, why)
+              state
+    6 ->
+      place = long(message, next)
+      (data, _) = text_at(message, next + 8)
+      result =
+        match at_place!(open, place)
+          Ok(_) -> io.write!(open.stream, data)
+          problem -> problem
+      done!(id, result)
+      State(handles = others ++ [Handle(place = if result == Ok(()) then place + i64(len(data)) else -1, ..open)], ..state)
+    12 ->
+      match open.entries
+        Some([]) | None ->
+          status!(id, 1, "")
+          state
+        Some(names) ->
+          (now, later) = parted(names, 100)
+          items = list.fold!(now, "", (out, name) => out ++ entry!(open.path, name))
+          send!(104, id ++ u32(i64(len(now))) ++ items)
+          State(handles = others ++ [Handle(entries = Some(later), ..open)], ..state)
+    kind ->
+      with_path!(if kind == 8 then 17 else 9, id, open.path, message, next)
+      state
+
+at_place! : (Handle, i64) -> Result(())
+at_place!(open, place) = if open.place == place then Ok(()) else io.seek!(open.stream, place)
+
+parted : ([a], i32) -> ([a], [a])
+parted([x, ..rest], n) if n > 0 =
+  (first, later) = parted(rest, n - 1)
+  ([x] ++ first, later)
+parted(all, _) = ([], all)
+
+# A name in a folder, the line that `ls -l` in the client shows, and what is known about it
+entry! : (bytes, bytes) -> bytes
+entry!(folder, name) =
+  path = file.inside(folder, name)
+  match attributes!(path, false)
+    Ok(about) -> text(name) ++ text(name) ++ about
+    Error(_) -> text(name) ++ text(name) ++ u32(0)
+
+attributes! : (bytes, bool) -> Result(bytes)
+attributes!(path, follow) =
+  about = if follow then file.info!(path) else file.link_info!(path)
+  match (about, system.owner_of!(path, follow))
+    (Ok(info), Ok((mode, owner))) ->
+      kind =
+        match info.kind
+          file.Folder -> 0x4000
+          file.File -> 0x8000
+          file.Link -> 0xa000
+          file.Other -> 0x2000
+      time = u32(info.modified / 1000000000)
+      Ok(u32(15) ++ u64(info.size) ++ u32(i64(owner)) ++ u32(i64(owner)) ++ u32(i64(mode & 0xfff | kind)) ++ time ++ time)
+    (Error(why), _) -> Error(why)
+    (_, Error(why)) -> Error(why)
+
+with_path! : (i32, bytes, bytes, bytes, i32) -> ()
+with_path!(kind, id, path, message, next) =
+  match kind
+    7 | 17 ->
+      match attributes!(path, kind == 17)
+        Ok(about) -> send!(105, id ++ about)
+        Error(why) -> fail!(id, why)
+    9 -> done!(id, change!(path, message, next))
+    13 -> done!(id, file.remove!(path))
+    14 -> done!(id, file.make_folder!(path))
+    15 -> done!(id, file.remove_folder!(path))
+    16 -> name!(id, whole(path, home!))
+    18 ->
+      (to, _) = text_at(message, next)
+      done!(id, if file.exists!(to) then Error("File exists") else file.rename!(path, to))
+    19 ->
+      match file.read_link!(path)
+        Ok(to) -> name!(id, to)
+        Error(why) -> fail!(id, why)
+    20 ->
+      # The client of OpenSSH has these two the other way round than the protocol says, and all follow it.
+      (link, _) = text_at(message, next)
+      done!(id, file.make_link!(link, path))
+    200 if path == "posix-rename@openssh.com" ->
+      (from, after) = text_at(message, next)
+      (to, _) = text_at(message, after)
+      done!(id, file.rename!(from, to))
+    _ -> status!(id, 8, "Not supported")
+
+name! : (bytes, bytes) -> ()
+name!(id, path) = send!(104, id ++ u32(1) ++ text(path) ++ text(path) ++ u32(0))
+
+home! : bytes
+home! =
+  match process.env!("PWD")
+    Some(folder) -> folder
+    None -> "/"
+
+# The path from `/`, without `.` and `..`
+whole : (bytes, bytes) -> bytes
+whole(path, folder) =
+  full = if bytes.starts_with(path, "/") then path else folder ++ "/" ++ path
+  parts =
+    list.fold(bytes.split(full, '/'), [], (out, part) =>
+      match part
+        "" | "." -> out
+        ".." -> without_last(out)
+        _ -> out ++ [part])
+  "/" ++ bytes.join(parts, "/")
+
+without_last : [bytes] -> [bytes]
+without_last([]) = []
+without_last([_]) = []
+without_last([part, ..rest]) = [part] ++ without_last(rest)
+
+# The size, owner, mode and times that the message has, in this order
+change! : (bytes, bytes, i32) -> Result(())
+change!(path, message, at) =
+  flags = number(message, at)
+  after_size = at + 4 + (if has(flags, 1) then 8 else 0)
+  after_owner = after_size + (if has(flags, 2) then 8 else 0)
+  after_mode = after_owner + (if has(flags, 4) then 4 else 0)
+  results =
+    [
+      if has(flags, 1) then set_size!(path, long(message, at + 4)) else Ok(()),
+      if has(flags, 2) then system.change_owner!(path, i32(number(message, after_size))) else Ok(()),
+      if has(flags, 4) then system.change_mode!(path, i32(number(message, after_owner) & 0xfff)) else Ok(()),
+      if has(flags, 8) then file.set_time!(path, number(message, after_mode + 4) * 1000000000) else Ok(())
+    ]
+  match list.find(results, result => result != Ok(()))
+    Some(problem) -> problem
+    None -> Ok(())
+
+has : (i64, i64) -> bool
+has(flags, bit) = flags & bit != 0
+
+set_size! : (bytes, i64) -> Result(())
+set_size!(path, size) =
+  match file.open_end!(path)
+    Error(why) -> Error(why)
+    Ok(stream) ->
+      result = io.set_size!(stream, size)
+      io.close!(stream)
+      result

@@ -67,6 +67,37 @@ pub fn check(fs: &mut Files, name: &str, password: &str) -> Result<(), Problem> 
     }
 }
 
+/// The same for somebody at another computer: a user without a password can't log in with one. It takes as long if there is
+/// no such user, so that it doesn't tell who there is.
+pub fn check_strictly(fs: &mut Files, name: &str, password: &str) -> bool {
+    let has_one = lines(fs, PASSWORDS).iter().any(|l| l.split(':').next() == Some(name));
+    if find(fs, name).is_none() || !has_one {
+        let _ = hash(password.as_bytes(), &[0; 16], WORK);
+        return false;
+    }
+    check(fs, name, password) == Ok(())
+}
+
+/// Whether a user has put this public key into the file `.ssh/authorized_keys`. Others must not be able to change it.
+pub fn has_key(fs: &mut Files, name: &str, key: &[u8]) -> bool {
+    let all = lines(fs, USERS);
+    let Some(line) = all.iter().find(|l| l.split(':').next() == Some(name)) else { return false };
+    let mut parts = line.split(':').skip(1);
+    let number = parts.next().and_then(|n| n.parse::<u32>().ok());
+    let (Some(number), Some(folder)) = (number, parts.next()) else { return false };
+    let path = format!("{}/.ssh/authorized_keys", folder.trim_end_matches('/'));
+    fs.as_root(|fs| {
+        for part in [folder, &path[..path.len() - "/authorized_keys".len()], &path] {
+            let about = fs.resolve(fs.root(), part, true).and_then(|node| fs.attributes(node));
+            if !about.is_ok_and(|a| (a.user == number || a.user == ROOT) && a.mode & 0o022 == 0) {
+                return false;
+            }
+        }
+        let text = fs.read_all(&path).unwrap_or_default();
+        muru_crypto::ssh::has_key(&String::from_utf8_lossy(&text), key)
+    })
+}
+
 /// Gives a user another password, or none if it is empty.
 pub fn set(fs: &mut Files, name: &str, password: &str) -> Result<(), Problem> {
     find(fs, name).ok_or(Problem::NoUser)?;

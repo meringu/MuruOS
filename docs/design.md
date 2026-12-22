@@ -45,6 +45,7 @@ and calls `Kernel::run_shell`. A new board is one more such crate.
 `muru`, who has `/home`. `user add NAME` makes another one with a file system of its own at `/NAME`, so each can have
 snapshots, a limit and a passphrase.
 
+- **At the start** the kernel runs the commands in `/etc/start` as root, if there is such a file.
 - **Logging in.** The kernel starts `mush -l` as root. It asks for a name if there are several users, and for the
   password if that user has one, and goes on as that user. `exit` leads back there.
 - **Changing the user.** There are no programs that run as root for others. `su` calls `become` with a password, the
@@ -64,7 +65,7 @@ snapshots, a limit and a passphrase.
 
 - **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
 - **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
-- **One file per program.** Those in Murulang take 600 KB together at most, which a test checks, so they don't need to
+- **One file per program.** Those in Murulang take 700 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
   and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor
@@ -104,7 +105,8 @@ and write to like a pipe. If the other computer can't be found or reached within
   `fetch` of the browser, which works for servers that send `Access-Control-Allow-Origin`.
   `fetch` sends the whole address there for `https://`, so the browser makes the encrypted connection. The file
   `/etc/web-proxy`, which only the website has, says where.
-- **Ports.** `listen` in the module `muruos` opens one, and `sock_accept` of WASI takes the connections. 16 can wait.
+- **Ports.** `listen` in the module `muruos` opens one, which only root can do below 1024, and `sock_accept` of WASI
+  takes the connections. 16 can wait.
 - **Which address.** If both computers have IPv6, that is tried first. An address that doesn't answer for 2 seconds is
   given up for the next one.
 - **Datagrams.** `datagrams` opens a UDP port. Each read gives one datagram, after a line with the address and port that
@@ -124,6 +126,23 @@ arithmetic slow there. A program calls `encrypt` for a connection that it has, a
   `/etc/certificates/*.pem` add others. Revoked certificates aren't noticed.
 - **Random numbers** come from ChaCha20. Its key is mixed from the instruction of the processor for this (RDRAND, RNDR)
   or a virtio device, the clocks, the times at which keys are pressed, and `/etc/seed`, which each start replaces.
+
+### Logging in from other computers
+
+`ssh`, `scp`, `sftp` and `sshfs` of other computers can use this one while `sshd` runs. The protocol is in
+`crates/crypto` too, and `remote` in `crates/core` connects it with the network and the programs.
+
+- **Who gets in.** The kernel compares passwords, and looks for public keys in `.ssh/authorized_keys` in the folder of
+  the user, if nobody else can write to that file. Ed25519, ECDSA with P-256, and RSA keys work. A user without a password
+  needs a key, and so does root. One password is compared every half second, and after five wrong ones the connection
+  ends.
+- **Encryption.** Keys are agreed on with mlkem768x25519-sha256 or curve25519-sha256, and the data is encrypted with
+  chacha20-poly1305@openssh.com. Other methods aren't there. New keys are made after 1 GB, or when the client asks.
+- **The key of this computer** is `/etc/sshkey`, which the first start of `sshd` makes. `sshd -k` shows the public part.
+- **What runs there.** `sshd` starts a program for each connection, which goes on as the user and starts the shell or the
+  command. Each connection with a terminal has its own ctrl-C, ctrl-Z and size. When the connection ends, its programs get
+  the signal `HUP`, but not those in the background.
+- **Files** go through `/bin/sftp`, which is in Murulang. Ports aren't forwarded.
 
 ## Virtio
 

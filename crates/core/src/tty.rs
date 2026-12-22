@@ -2,7 +2,6 @@
 //!
 //! Programs read whole lines, unless one asked for single keys (as the shell does, to edit lines itself).
 
-use crate::host::{Host, NoHost};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -31,7 +30,7 @@ pub struct Tty {
 
 impl Tty {
     /// Keys that were pressed before the change are treated as if they came after it. True for a Ctrl-C among them.
-    pub fn set_single_keys(&mut self, on: bool, host: &mut dyn Host) -> bool {
+    pub fn set_single_keys(&mut self, on: bool, shown: &mut Vec<u8>) -> bool {
         if on == self.single_keys {
             return false;
         }
@@ -39,7 +38,7 @@ impl Tty {
         if on {
             let started = self.line.clone();
             while !self.line.is_empty() {
-                self.erase(host);
+                self.erase(shown);
             }
             self.ready.extend(started);
             return false;
@@ -48,12 +47,12 @@ impl Tty {
         // The shell shows whole lines when it gets to them.
         let mut stop = false;
         for key in early {
-            stop |= self.feed(key, &mut NoHost) == Some(Press::End);
+            stop |= self.feed(key, &mut Vec::new()) == Some(Press::End);
         }
         if stop {
-            host.console_write(b"^C\n");
+            shown.extend_from_slice(b"^C\n");
         }
-        host.console_write(&self.line);
+        shown.extend_from_slice(&self.line);
         stop
     }
 
@@ -61,8 +60,8 @@ impl Tty {
         self.single_keys
     }
 
-    /// Handles a key.
-    pub fn feed(&mut self, key: u8, host: &mut dyn Host) -> Option<Press> {
+    /// Handles a key. What the terminal shows for it goes to `shown`.
+    pub fn feed(&mut self, key: u8, shown: &mut Vec<u8>) -> Option<Press> {
         if self.single_keys {
             self.ready.push_back(key);
             return None;
@@ -82,33 +81,33 @@ impl Tty {
         }
         match key {
             b'\r' | b'\n' => {
-                host.console_write(b"\n");
+                shown.extend_from_slice(b"\n");
                 self.ready.extend(self.line.drain(..));
                 self.ready.push_back(b'\n');
             }
-            0x7f | 0x08 => self.erase(host),
+            0x7f | 0x08 => self.erase(shown),
             0x15 => {
                 while !self.line.is_empty() {
-                    self.erase(host);
+                    self.erase(shown);
                 }
             }
             END if self.line.is_empty() => self.ready.push_back(END),
             END => self.ready.extend(self.line.drain(..)),
             0x03 => {
-                host.console_write(b"^C\n");
+                shown.extend_from_slice(b"^C\n");
                 self.line.clear();
                 self.ready.clear();
                 return Some(Press::End);
             }
             0x1a => {
-                host.console_write(b"^Z\n");
+                shown.extend_from_slice(b"^Z\n");
                 self.line.clear();
                 return Some(Press::Stop);
             }
             0x1b => self.escape = 1,
             b'\t' | 0x20.. => {
                 self.line.push(key);
-                host.console_write(&[key]);
+                shown.extend_from_slice(&[key]);
             }
             _ => {}
         }
@@ -116,21 +115,21 @@ impl Tty {
     }
 
     /// Removes the last letter, which can be several bytes.
-    fn erase(&mut self, host: &mut dyn Host) {
+    fn erase(&mut self, shown: &mut Vec<u8>) {
         while let Some(b) = self.line.pop() {
             if b & 0xc0 != 0x80 {
-                host.console_write(b"\x08 \x08");
+                shown.extend_from_slice(b"\x08 \x08");
                 break;
             }
         }
     }
 
-    /// Reads what is there: `Some(0)` is the end of the input, `None` means that nothing has been typed yet.
     /// How much there is to read, or `None` if reading would have to wait
     pub fn ready(&self) -> Option<usize> {
         (!self.ready.is_empty()).then_some(self.ready.len())
     }
 
+    /// Reads what is there: `Some(0)` is the end of the input, `None` means that nothing has been typed yet.
     pub fn read(&mut self, buf: &mut [u8]) -> Option<usize> {
         if self.single_keys {
             // One at a time: what comes after a command is for that command, and not for the shell.

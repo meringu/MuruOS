@@ -128,10 +128,11 @@ done
   is an error, which is how `yes | head` ends.
 - **Memory** ends at 64 MB per program.
 - **A file that starts with `#!/bin/mush`** is run by that program. `#!/bin/muru` works the same way.
-- **The screen** has `$COLUMNS` columns and `$LINES` rows. It understands these escape sequences: `ESC [ row ; column H`
-  moves the cursor, `ESC [ K` clears the rest of the row, `ESC [ J` that and the rows below, `ESC [ 2 J` everything, and
-  `ESC [ 7 m` starts inverse letters. `ESC [ 30 m` to `37 m` are the colours black, red, green, yellow, blue, magenta,
-  cyan and white, and `90 m` to `97 m` brighter ones. `ESC [ 0 m` ends all of that.
+- **The screen** has `$COLUMNS` columns and `$LINES` rows, which the shell asks for before each command. It understands
+  these escape sequences: `ESC [ row ; column H` moves the cursor, `ESC [ K` clears the rest of the row, `ESC [ J` that
+  and the rows below, `ESC [ 2 J` everything, and `ESC [ 7 m` starts inverse letters. `ESC [ 30 m` to `37 m` are the
+  colours black, red, green, yellow, blue, magenta, cyan and white, and `90 m` to `97 m` brighter ones. `ESC [ 0 m` ends
+  all of that.
 
 ## Exit status
 
@@ -171,6 +172,11 @@ is the main program to use them.
 | `encrypt_as(descriptor, certificates, key) -> i32` | the same for a server. It doesn't wait for the other side: the first read or write does |
 | `listen(port) -> i32` | opens a port, and gives a descriptor for `sock_accept` or `accept` |
 | `accept(descriptor) -> i32` | waits for the next connection, and gives its descriptor |
+| `admit(descriptor, key) -> i32` | lets somebody at another computer log in with SSH over a connection. `key` is the secret key of this computer, 32 bytes. Gives a descriptor for what they type and see, and the next number is for error messages. Only root can do this |
+| `guest(descriptor) -> i32` | gives a descriptor to read who that is, in lines: the name, the kind of terminal, `shell`, `command` or `service`, and which |
+| `dismiss(descriptor, status) -> i32` | tells them the status of what has run, and ends the connection |
+| `host_key(key) -> i32` | gives a descriptor to read the public part of a key and its fingerprint |
+| `size() -> i32` | the columns of the terminal times 65536, and its rows |
 | `find(name) -> i32` | gives a descriptor to read the addresses of another computer from, a line for each |
 | `datagrams(port) -> i32` | opens a UDP port, or any free one for 0. Each read gives one datagram and each write sends one; both start with a line `ADDRESS PORT` |
 | `ping(address, milliseconds) -> i32` | how many microseconds a computer takes to answer |
