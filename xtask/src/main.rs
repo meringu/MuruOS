@@ -177,7 +177,9 @@ fn keep_disk(path: &Path) {
 /// A network card. Port 80 of 10.0.2.100 answers with a page, for the tests.
 fn network(card: &str) -> [String; 4] {
     let page = "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n6\\r\\nfrom a\\r\\nA\\r\\n web page\\n\\r\\n0\\r\\n\\r\\n";
-    let server = format!("guestfwd=tcp:10.0.2.100:80-cmd:printf '{page}'");
+    // It reads the request first. If it ended before that, QEMU would drop the answer.
+    let request = "while read -r l; do [ ${#l} -lt 2 ] && break; done";
+    let server = format!("guestfwd=tcp:10.0.2.100:80-cmd:sh -c \"{request}; printf '{page}'\"");
     ["-netdev".into(), format!("user,id=net,{server}"), "-device".into(), format!("{card},netdev=net")]
 }
 

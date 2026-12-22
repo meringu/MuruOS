@@ -8,8 +8,8 @@ import std/file
 
 type Place = Place(server : bytes, port : i32, path : bytes)
 
-# The first line, the lines after it, and what follows them
-type Answer = Answer(status : i32, headers : [bytes], body : bytes)
+# The first line, the lines after it, what follows them, and whether the server ended the connection as it should
+type Answer = Answer(status : i32, headers : [bytes], body : bytes, ended : bool)
 
 main!(["-o", name, address]) = get!(address, body => file.write!(name, body), 5)
 main!([address, "-o", name]) = get!(address, body => file.write!(name, body), 5)
@@ -59,20 +59,29 @@ ask!(to) =
   match system.connect!(to.server, to.port)
     Error(why) -> Error(why)
     Ok(stream) ->
+      # A server may answer before it has read all of this. Then writing fails, but reading works.
       _ = io.write!(stream, "GET " ++ to.path ++ " HTTP/1.1\r\nHost: " ++ to.server ++ "\r\nUser-Agent: MuruOS\r\nConnection: close\r\n\r\n")
-      result = io.read_all!(stream)
+      (text, problem) = read!(stream, "")
       io.close!(stream)
-      match result
-        Ok(text) -> answer(text)
-        Error(why) -> Error(why)
+      match problem
+        Some(why) if text == "" -> Error(why)
+        _ -> answer(text, problem == None)
 
-answer : bytes -> Result(Answer)
-answer(text) =
+# What arrives, and the problem that stopped it
+read! : (io.Stream, bytes) -> (bytes, Option(bytes))
+read!(stream, before) =
+  match io.read!(stream)
+    Ok("") -> (before, None)
+    Ok(piece) -> read!(stream, before ++ piece)
+    Error(why) -> (before, Some(why))
+
+answer : (bytes, bool) -> Result(Answer)
+answer(text, ended) =
   end = blank(text, 0)
   lines = bytes.lines(slice(text, 0, end))
   match lines
     [first, ..headers] if bytes.starts_with(first, "HTTP/") and end < len(text) ->
-      Ok(Answer(tool.whole(slice(first, 9, 12), 0), headers, slice(text, end + 4, len(text))))
+      Ok(Answer(tool.whole(slice(first, 9, 12), 0), headers, slice(text, end + 4, len(text)), ended))
     _ -> Error("The answer isn't from a web server")
 
 # Where the empty line is that ends the headers
@@ -95,8 +104,8 @@ content : Answer -> Option(bytes)
 content(a) =
   match (header(a.headers, "transfer-encoding"), header(a.headers, "content-length"))
     (Some(how), _) if bytes.lower(how) == "chunked" -> chunks(a.body, 0, "")
-    (_, Some(size)) if tool.whole(size, 0) > len(a.body) -> None
-    _ -> Some(a.body)
+    (_, Some(size)) -> if tool.whole(size, 0) > len(a.body) then None else Some(a.body)
+    _ -> if a.ended then Some(a.body) else None
 
 # Joins pieces that each come after a line with their size in hexadecimal digits.
 chunks : (bytes, i32, bytes) -> Option(bytes)
