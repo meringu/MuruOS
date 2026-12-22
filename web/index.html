@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- MuruOS asks for http:// addresses. On a page with https://, the browser would refuse those. -->
+<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MuruOS: a small operating system in your browser</title>
 <meta name="description" content="A small operating system that runs in your browser on an emulated PC. Its shell and programs are written in Murulang and compiled to WebAssembly.">
@@ -61,7 +63,8 @@
   <p>A small operating system. Its shell and programs are written in
     <a href="https://murulang.henare.dev">Murulang</a> and compiled to WebAssembly.</p>
   <p>It runs in your browser, on an emulated PC. Files in <code>/home</code> are stored in this browser, on this device, and are
-    there again when you come back. Your commands and files aren't sent to a server.</p>
+    there again when you come back. Your commands and files aren't sent to a server.
+    <code>fetch</code> loads a file from the web server that you name.</p>
   <div id="computer">
     <div id="screen"><div></div><canvas></canvas>
     <textarea id="keys" class="phone_keyboard" aria-label="Keyboard of MuruOS" aria-describedby="leave" autocapitalize="off"
@@ -93,6 +96,7 @@
     <li><button type="button" disabled>seq 1 100000 | grep 77 | head -n 5</button></li>
     <li><button type="button" disabled>echo one two three | tr ' ' '\n' | sort</button></li>
     <li><button type="button" disabled>yes | head -n 3 | nl</button></li>
+    <li><button type="button" disabled>fetch murulang.henare.dev/examples.json | wc</button></li>
     <li><button type="button" disabled>find / -name '*.txt'</button></li>
   </ul>
   <h2>Write a program</h2>
@@ -100,6 +104,10 @@
     there. Change it, and press Ctrl-R to compile and start it, which takes about 3 seconds in the emulator. If there is a
     mistake, the cursor goes to it. Ctrl-Z undoes a change, and Ctrl-X leaves the editor. The sources of the shell and the other programs are in
     <code>/usr/src</code>, and <code>muru build</code> compiles them too.</p>
+  <h2>Files from the web</h2>
+  <p><code>fetch -o FILE ADDRESS</code> saves a file, and without <code>-o</code> it is printed. The emulator turns the request
+    into one of your browser, which only loads from servers that allow other websites to read them (CORS), as GitHub Pages
+    does. Write the address without <code>https://</code>. The browser adds the encryption.</p>
   <h2>How it works</h2>
   <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a <code>.wasm</code> file with memory
     of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator
@@ -162,6 +170,8 @@
       vga_bios: { url: "vgabios.bin" },
       multiboot: { url: "muruos-i686.elf" },
       hda: { buffer: disk },
+      // A network card whose web requests become `fetch` in this page
+      net_device: { type: "ne2k", relay_url: "fetch" },
       memory_size: 256 * 1024 * 1024,
       vga_memory_size: 8 * 1024 * 1024,
       screen_container: find("screen"),

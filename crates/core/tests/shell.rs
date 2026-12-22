@@ -507,6 +507,7 @@ fn programs_work() {
             "a:c\n:b:c\nusage: cut (-f LIST [-d CHAR] | -c LIST) [FILE...]\n",
         ),
         ("date; date +%s", "2026-12-11 14:40:00 UTC\n1797000000\n"),
+        ("fetch example.com; fetch https://a.b", "fetch: example.com: There is no network\nfetch: https://a.b: MuruOS has no encryption for https:// yet. Try it without https://\n"),
         ("mkdir -p a/b; seq 600 > a/b/n; du -h a; du a", "2.2K\ta\n2292\ta\n"),
         ("mkdir -p a/b; touch a/b/x.c a/y.c a/z; find a -name '*.c'; find a -type d", "a/b/x.c\na/y.c\na\na/b\n"),
         ("printenv USER; printenv NOPE || echo none; env | head -1", "muru\nnone\nCOLUMNS=80\n"),

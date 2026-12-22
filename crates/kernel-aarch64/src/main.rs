@@ -54,7 +54,7 @@ macro_rules! println {
 struct Aarch64Host {
     rng: u64,
     #[cfg(feature = "virt")]
-    disk: Option<virtio::Virtio>,
+    disk: Option<virtio::VirtioDisk>,
 }
 
 impl Host for Aarch64Host {
@@ -82,6 +82,10 @@ impl Host for Aarch64Host {
     #[cfg(feature = "virt")]
     fn disk(&mut self) -> Option<&mut dyn muru_core::disk::Disk> {
         self.disk.as_mut().map(|d| d as _)
+    }
+    #[cfg(feature = "virt")]
+    fn card(&mut self) -> Option<Box<dyn muru_core::net::Card>> {
+        virtio::find_card().map(|c| Box::new(c) as _)
     }
     fn shutdown(&mut self) -> ! {
         console_write(b"\nPowering off.\n");
@@ -152,7 +156,7 @@ extern "C" fn kmain(_dtb: usize) -> ! {
     let host = Box::new(Aarch64Host {
         rng: 0x9E37_79B9_7F4A_7C15 ^ time::count(),
         #[cfg(feature = "virt")]
-        disk: virtio::find(),
+        disk: virtio::find_disk(),
     });
     Kernel::new(fs, host).run_shell()
 }

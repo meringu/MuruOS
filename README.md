@@ -23,12 +23,14 @@ two
   one small `.wasm` file each.
 - **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
   the others are in `/usr/src`.
+- **Network:** `fetch` gets files from web servers.
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 
 Files in `/home` are kept on an IDE disk or, on ARM, a virtio disk. All others are in memory only and are as before after
-a restart. There is no driver yet for SATA, NVMe, USB or SD cards. It has no network and no driver for USB keyboards. It hasn't been tried on real hardware
-yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
+a restart. The network needs an NE2000 card or, on ARM, a virtio one: those that emulators have. There is no driver yet for
+SATA, NVMe, USB or SD cards, USB keyboards or other network cards, and no encryption, so no `https://`. It hasn't been tried
+on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
 
 ## Build and run
 

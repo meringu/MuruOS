@@ -1,7 +1,7 @@
 //! Hard disks on the IDE ports of a PC, which emulators have too. Reads and writes wait for the disk.
 
 use crate::disk::{is_ours, Disk, DiskError, SECTOR};
-use core::arch::asm;
+use crate::port;
 
 /// A place for a disk: the first port, and which of the two disks there
 #[derive(Clone, Copy)]
@@ -44,19 +44,17 @@ impl Ata {
             return None;
         }
         let mut about = [0; SECTOR];
-        disk.data(|disk| disk.take(&mut about)).ok()?;
+        disk.data(|disk| port::read_all(disk.port + DATA, &mut about)).ok()?;
         disk.sectors = u32::from_le_bytes(about[120..124].try_into().unwrap()) as u64;
         Some(disk)
     }
 
-    fn out(&self, port: u16, value: u8) {
-        unsafe { asm!("out dx, al", in("dx") self.port + port, in("al") value, options(nomem, nostack)) }
+    fn out(&self, at: u16, value: u8) {
+        port::write8(self.port + at, value);
     }
 
     fn status(&self) -> u8 {
-        let value: u8;
-        unsafe { asm!("in al, dx", in("dx") self.port + STATUS, out("al") value, options(nomem, nostack)) }
-        value
+        port::read8(self.port + STATUS)
     }
 
     fn command(&self, command: u8, sector: u64, count: usize) {
@@ -91,28 +89,6 @@ impl Ata {
         f(self);
         Ok(())
     }
-
-    fn take(&self, sector: &mut [u8]) {
-        let n = sector.len() / 2;
-        unsafe {
-            #[cfg(target_arch = "x86")]
-            asm!("rep insw", in("dx") self.port + DATA, inout("edi") sector.as_mut_ptr() => _, inout("ecx") n => _);
-            #[cfg(target_arch = "x86_64")]
-            asm!("rep insw", in("dx") self.port + DATA, inout("rdi") sector.as_mut_ptr() => _, inout("rcx") n => _);
-        }
-    }
-
-    fn give(&self, sector: &[u8]) {
-        let n = sector.len() / 2;
-        // The compiler keeps `esi` for itself.
-        unsafe {
-            #[cfg(target_arch = "x86")]
-            asm!("xchg esi, {0}", "rep outsw", "xchg esi, {0}", inout(reg) sector.as_ptr() => _,
-                in("dx") self.port + DATA, inout("ecx") n => _);
-            #[cfg(target_arch = "x86_64")]
-            asm!("rep outsw", inout("rsi") sector.as_ptr() => _, in("dx") self.port + DATA, inout("rcx") n => _);
-        }
-    }
 }
 
 /// How many sectors one command moves
@@ -128,7 +104,7 @@ impl Disk for Ata {
             let count = part.len() / SECTOR;
             self.command(0x20, sector, count);
             for s in part.chunks_mut(SECTOR) {
-                self.data(|disk| disk.take(s))?;
+                self.data(|disk| port::read_all(disk.port + DATA, s))?;
             }
             sector += count as u64;
         }
@@ -140,7 +116,7 @@ impl Disk for Ata {
             let count = part.len() / SECTOR;
             self.command(0x30, sector, count);
             for s in part.chunks(SECTOR) {
-                self.data(|disk| disk.give(s))?;
+                self.data(|disk| port::write_all(disk.port + DATA, s))?;
             }
             self.wait()?;
             sector += count as u64;

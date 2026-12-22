@@ -9,7 +9,7 @@ another one or of the kernel.
 
 | Folder | |
 |---|---|
-| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), `/home` on a disk (`disk`), IDE disks (`ata`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`vfs`), `/home` on a disk (`disk`), IDE disks (`ata`), the network (`net`) and a card for it (`ne2k`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
 | `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
@@ -20,7 +20,7 @@ another one or of the kernel.
 | `web` | the page of muruos.henare.dev |
 | `xtask` | `cargo xtask ...`: builds, images, QEMU, boot tests, the website |
 
-A kernel crate implements the trait `Host` (console, clock, random numbers, a disk, idling, power off), unpacks the files and calls
+A kernel crate implements the trait `Host` (console, clock, random numbers, a disk, a network card, idling, power off), unpacks the files and calls
 `Kernel::run_shell`. A new board is one more such crate.
 
 ## How programs run
@@ -64,10 +64,24 @@ before it powers off. Everything outside `/home` is as in the image again after 
 - **The website** gives v86 a disk of 8 MB and stores it in the browser's IndexedDB after each write. A second tab gets an
   empty disk that isn't stored.
 
+## The network
+
+`net` uses [smoltcp](https://github.com/smoltcp-rs/smoltcp) for IPv4, TCP, DHCP and DNS. After the start it asks for an
+address with DHCP, and again until it gets one. A program calls `dial` in the module `muruos` with a name and a port, and
+gets a descriptor to read from and write to like a pipe. If the other computer can't be found or reached within 15 seconds,
+that is an error. `lib/system.muru` has this as `connect!`, and `/bin/fetch` speaks HTTP over it.
+
+- **Cards.** `ne2k` for NE2000 on PCI, which QEMU and v86 have. On QEMU `virt`, virtio. The kernel looks for frames
+  whenever it has been through all programs, so there are no interrupts.
+- **The website.** A page can't open TCP connections. v86 answers on port 80 itself, and turns each HTTP request into a
+  `fetch` of the browser, which works for servers that send `Access-Control-Allow-Origin`.
+- **Not there yet:** TLS, waiting for connections from others, IPv6.
+
 ## Missing
 
 1. **More disks.** SD cards on the Pi, NVMe and AHCI on PCs. FAT32, to exchange files with other systems.
-2. **Network.** virtio-net with smoltcp first. The Pi 3 needs USB for it, the Pi 4 a driver of its own.
+2. **More of the network.** TLS for `https://`, and drivers for the cards of real computers. The Pi 3 needs USB for it, the
+   Pi 4 a driver of its own.
 3. **USB keyboards.** PCs read PS/2, which many BIOS machines also imitate for USB. A Pi has only the serial port.
 4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.
 5. **Raspberry Pi 5**, and asking a Pi how much memory it has.

@@ -2,12 +2,14 @@
 
 use crate::disk::Home;
 use crate::host::{Host, NoHost};
+use crate::net::{Connection, Net};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
 use crate::tty::Tty;
 use crate::vfs::{FsError, NodeId, NodeType, Vfs};
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use wasmi::{
@@ -21,6 +23,7 @@ const EXIST: i32 = 20;
 const FAULT: i32 = 21;
 const INVAL: i32 = 28;
 const ISDIR: i32 = 31;
+const NETDOWN: i32 = 38;
 const NOENT: i32 = 44;
 const NOSYS: i32 = 52;
 const NOTDIR: i32 = 54;
@@ -52,6 +55,7 @@ pub enum Fd {
     PipeRead(Rc<ReadEnd>),
     PipeWrite(Rc<WriteEnd>),
     File(Rc<Open>),
+    Socket(Arc<Connection>),
     /// A directory. `preopen` carries the name WASI libc sees for it.
     Dir {
         node: NodeId,
@@ -74,17 +78,27 @@ pub struct System {
     pub tty: Tty,
     /// Ctrl-C was pressed, and hasn't ended anything yet.
     pub interrupting: bool,
+    pub net: Option<Box<Net>>,
     home: Home,
 }
 
 impl System {
     pub fn new(fs: Vfs, host: Box<dyn Host>) -> Self {
-        System { fs, host, tty: Tty::default(), interrupting: false, home: Home::default() }
+        System { fs, host, tty: Tty::default(), interrupting: false, net: None, home: Home::default() }
     }
 
     /// Takes `/home` from the disk, if there is one.
     pub fn open_home(&mut self) {
         self.home.open(&mut self.fs, &mut *self.host);
+    }
+
+    /// Starts the network, if there is a card.
+    pub fn open_net(&mut self) {
+        if let Some(card) = self.host.card() {
+            let mut seed = [0; 8];
+            self.host.random(&mut seed);
+            self.net = Some(Box::new(Net::new(card, u64::from_le_bytes(seed))));
+        }
     }
 
     pub fn save_home(&mut self, at_once: bool) {
@@ -114,6 +128,7 @@ pub enum Request {
     Write { fd: i32, iovs: i32, n: i32, out: i32 },
     Sleep { until: u64, events: i32, out: i32 },
     Wait { id: i32 },
+    Connect { to: Arc<Connection> },
     Spawn { path: String, args: Vec<String>, env: Vec<String>, fds: [i32; 3] },
 }
 
@@ -172,6 +187,10 @@ impl Proc {
                 Written::Full => Err(Stop::Later),
                 Written::Broken => Err(PIPE.into()),
             },
+            Fd::Socket(c) => match &mut self.sys.net {
+                Some(net) => net.write(&c, data).map_or(Err(Stop::Later), |r| r.map_err(Stop::Error)),
+                None => Err(NETDOWN.into()),
+            },
             Fd::File(open) => {
                 let at = if open.append { self.sys.fs.size(open.node) } else { open.offset.get() };
                 let n = self.sys.fs.write(open.node, at, data).map_err(errno)?;
@@ -187,6 +206,10 @@ impl Proc {
         match self.fd(fd).ok_or(BADF)?.clone() {
             Fd::Console => self.sys.tty.read(buf).ok_or(Stop::Later),
             Fd::PipeRead(end) => end.read(buf).ok_or(Stop::Later),
+            Fd::Socket(c) => match &mut self.sys.net {
+                Some(net) => net.read(&c, buf).map_or(Err(Stop::Later), |r| r.map_err(Stop::Error)),
+                None => Err(NETDOWN.into()),
+            },
             Fd::File(open) => {
                 let n = self.sys.fs.read(open.node, open.offset.get(), buf).map_err(errno)?;
                 open.offset.set(open.offset.get() + n as u64);
@@ -211,6 +234,7 @@ fn filetype(fd: &Fd) -> u8 {
         Fd::Console => 2,
         Fd::Dir { .. } => 3,
         Fd::File(_) => 4,
+        Fd::Socket(_) => 6,
         Fd::PipeRead(_) | Fd::PipeWrite(_) => 0,
     }
 }
@@ -621,8 +645,22 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         p.fds.push(Some(Fd::PipeWrite(to)));
         at
     })?;
+    l.func_wrap(MURUOS, "dial", |mut c: C, name: i32, n: i32, port: i32| {
+        let asked = with(&mut c, |m, p| {
+            let name = m.str(name, n)?;
+            let now = p.sys.host.monotonic_ns();
+            Some(p.sys.net.as_mut().map(|net| Request::Connect { to: net.connect(name, port as u16, now) }))
+        });
+        match asked {
+            Ok(Some(request)) => ask(c, request),
+            Ok(None) => Ok(-NETDOWN),
+            Err(e) => Ok(-e),
+        }
+    })?;
     l.func_wrap(MURUOS, "raw", |mut c: C, on: i32| {
         let sys = &mut c.data_mut().sys;
+        // The shell asks for the next command, so what an earlier Ctrl-C was for has ended.
+        sys.interrupting &= on == 0;
         sys.interrupting |= sys.tty.set_single_keys(on != 0, &mut *sys.host);
     })?;
     l.func_wrap(MURUOS, "poweroff", |mut c: C| -> () {
@@ -667,6 +705,13 @@ fn answer(m: &mut Mem, p: &mut Proc, request: &Request) -> Option<i32> {
         Request::Read { fd, iovs, n, out } => read(m, p, fd, iovs, n).map(|n| (out, n)),
         Request::Write { fd, iovs, n, out } => write(m, p, fd, iovs, n).map(|n| (out, n)),
         Request::Sleep { until, events, out } if p.sys.host.monotonic_ns() >= until => Ok((out, events as usize)),
+        Request::Connect { ref to } => {
+            return match p.sys.net.as_mut().map_or(Some(Err(NETDOWN)), |net| net.connected(to)) {
+                Some(Ok(())) => Some(p.alloc_fd(Fd::Socket(to.clone()))),
+                Some(Err(e)) => Some(-e),
+                None => None,
+            }
+        }
         _ => return None,
     };
     match result {

@@ -11,6 +11,8 @@ host wait! : i32 -> i32 from "muruos"
 host pipe! : i32 from "muruos"
 # Whether keys come one at a time, as they are pressed, or in lines that can be edited first
 host raw! : bool -> () from "muruos"
+# Connects to a port of another computer. Gives the number of the stream, or below 0 that of a problem.
+host dial! : (bytes, i32) -> i32 from "muruos"
 host poweroff! : () from "muruos"
 
 export start! : (bytes, [bytes], [bytes], (io.Stream, io.Stream, io.Stream)) -> Result(i32)
@@ -36,3 +38,14 @@ single_keys!(on) = raw!(on)
 
 export turn_off! : ()
 turn_off! = poweroff!
+
+# Connects to a port of another computer, by its name or its address. Reading and writing work as with files.
+export connect! : (bytes, i32) -> Result(io.Stream)
+connect!(name, port) =
+  match dial!(name, port)
+    -14 -> Error("The connection was refused")
+    -23 -> Error("There is no computer with this name")
+    -38 -> Error("There is no network")
+    -73 -> Error("There was no answer")
+    id if id < 0 -> Error("The connection failed")
+    id -> Ok(io.Stream(id))

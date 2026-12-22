@@ -51,6 +51,7 @@ impl Kernel {
     pub fn new(fs: Vfs, host: Box<dyn Host>) -> Self {
         let mut sys = System::new(fs, host);
         sys.open_home();
+        sys.open_net();
         Kernel { sys, programs: Vec::new(), next_id: 1 }
     }
 
@@ -104,6 +105,9 @@ impl Kernel {
         loop {
             while let Some(key) = self.sys.host.console_poll() {
                 self.sys.interrupting |= self.sys.tty.feed(key, &mut *self.sys.host);
+            }
+            if let Some(net) = &mut self.sys.net {
+                net.poll(self.sys.host.monotonic_ns());
             }
             if self.sys.interrupting {
                 self.interrupt(id);

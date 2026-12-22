@@ -37,7 +37,7 @@ A program that starts with the line `#!/bin/muru` can be started by its name: `.
 | `lib/tool.muru` | options, error messages, reading files or standard input piece by piece or line by line |
 | `lib/tree.muru` | paths, and going through folders |
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
-| `lib/system.muru` | starting programs, pipes, single keys, power off |
+| `lib/system.muru` | starting programs, pipes, connections to other computers, single keys, power off |
 | `lib/keys.muru` | what a pressed key is |
 | `lib/colour.muru` | the colours of a Murulang program in the editor |
 | `lib/syntax.muru`, `lib/editor.muru` | the commands and the line editor of the shell |
@@ -50,6 +50,8 @@ A program that starts with the line `#!/bin/muru` can be started by its name: `.
 - **What stays:** files in `/home`, if there is a disk; `docs/design.md`.
 - **The current folder** is `$PWD`. WASI has none, so a program adds it to relative paths itself, and Murulang's
   `std/file` does. The one folder that is open at the start is `/`.
+- **Connections** come from `connect!(name, port)` in `lib/system.muru`, and are read and written like files. There is no
+  encryption.
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more
   is an error, which is how `yes | head` ends.
 - **Memory** ends at 64 MB per program.

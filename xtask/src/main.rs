@@ -174,6 +174,13 @@ fn keep_disk(path: &Path) {
     });
 }
 
+/// A network card. Port 80 of 10.0.2.100 answers with a page, for the tests.
+fn network(card: &str) -> [String; 4] {
+    let page = "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n6\\r\\nfrom a\\r\\nA\\r\\n web page\\n\\r\\n0\\r\\n\\r\\n";
+    let server = format!("guestfwd=tcp:10.0.2.100:80-cmd:printf '{page}'");
+    ["-netdev".into(), format!("user,id=net,{server}"), "-device".into(), format!("{card},netdev=net")]
+}
+
 fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, img: &str, home: &str) -> Vec<String> {
     let mut args: Vec<String> = vec!["-m".into(), "512M".into(), "-serial".into(), serial.into(), "-no-reboot".into()];
     if !display {
@@ -182,6 +189,7 @@ fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, img: &str, home:
     if !bios {
         args.extend(["-drive".into(), format!("if=pflash,format=raw,readonly=on,file={fw}")]);
     }
+    args.extend(network("ne2k_pci"));
     for disk in [img, home] {
         args.extend(["-drive".into(), format!("format=raw,file={disk}")]);
     }
@@ -255,9 +263,12 @@ fn qemu_aarch64(elf: &Path, home: &Path, platform: &str, serial: &str) -> Comman
             return Vec::new();
         }
         let drive = format!("if=none,id=home,format=raw,file={path}");
-        ["-global", "virtio-mmio.force-legacy=false", "-drive", &drive, "-device", "virtio-blk-device,drive=home"]
-            .map(String::from)
-            .into()
+        let mut all = Vec::from(network("virtio-net-device"));
+        all.extend(
+            ["-global", "virtio-mmio.force-legacy=false", "-drive", &drive, "-device", "virtio-blk-device,drive=home"]
+                .map(String::from),
+        );
+        all
     };
     if have("qemu-system-aarch64") {
         args.extend(disk(&home.display().to_string()));
@@ -282,6 +293,7 @@ fn qemu_i386(elf: &Path, home: &Path, serial: &str) -> Command {
     let mut args: Vec<String> =
         ["-m", "512M", "-display", "none", "-no-reboot", "-serial"].iter().map(|s| s.to_string()).collect();
     args.push(serial.into());
+    args.extend(network("ne2k_pci"));
     if have("qemu-system-i386") {
         args.extend(["-drive".into(), format!("format=raw,file={}", home.display())]);
         args.extend(["-kernel".into(), elf.display().to_string()]);
@@ -340,7 +352,7 @@ fn web() -> PathBuf {
 
 fn test_boot_i686() {
     let elf = kernel_i686();
-    drive(qemu_i386(&elf, &home_disk(true), "stdio"), "i686 multiboot", true);
+    drive(qemu_i386(&elf, &home_disk(true), "stdio"), "i686 multiboot", true, true);
 }
 
 fn kernel_aarch64(platform: &str) -> PathBuf {
@@ -387,7 +399,7 @@ fn pi_image(platform: &str) -> PathBuf {
 fn test_boot_aarch64(platform: &str) {
     let elf = kernel_aarch64(platform);
     let cmd = qemu_aarch64(&elf, &home_disk(true), platform, "stdio");
-    drive(cmd, &format!("aarch64 {platform}"), platform == "virt");
+    drive(cmd, &format!("aarch64 {platform}"), platform == "virt", platform == "virt");
 }
 
 fn test_boot(bios: bool) {
@@ -397,12 +409,13 @@ fn test_boot(bios: bool) {
         qemu_command(&img, &home_disk(true), bios, false, "stdio"),
         if bios { "x86_64 BIOS" } else { "x86_64 UEFI" },
         true,
+        true,
     );
 }
 
 /// Boot a command that exposes the guest's serial port on stdio, type at it, and check the replies. With a disk, turn it
 /// off and on again, and see whether a file is still there.
-fn drive(mut cmd: Command, what: &str, disk: bool) {
+fn drive(mut cmd: Command, what: &str, disk: bool, net: bool) {
     let count = format!("{:7}", fs::read_dir(root().join("target/userland")).unwrap().count());
     let mut steps = vec![
         ("", ":~$ "),
@@ -417,6 +430,9 @@ fn drive(mut cmd: Command, what: &str, disk: bool) {
         ("\x03", "^C"),
         ("ls /bin | wc -l; echo $?\r", &count),
     ];
+    if net {
+        steps.push(("fetch 10.0.2.100/page | tr a-z A-Z\r", "FROM A WEB PAGE"));
+    }
     if disk {
         steps.push(("mkdir -p a/b; echo from the disk > a/b/c; poweroff\r", "Powering off."));
     }

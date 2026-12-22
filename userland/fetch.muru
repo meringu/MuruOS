@@ -1,0 +1,123 @@
+# fetch [-o FILE] ADDRESS: gets a file from a web server, such as `fetch example.com/page`. Without -o it is printed.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/file
+
+type Place = Place(server : bytes, port : i32, path : bytes)
+
+# The first line, the lines after it, and what follows them
+type Answer = Answer(status : i32, headers : [bytes], body : bytes)
+
+main!(["-o", name, address]) = get!(address, body => file.write!(name, body), 5)
+main!([address, "-o", name]) = get!(address, body => file.write!(name, body), 5)
+main!([address]) if slice(address, 0, 1) != "-" = get!(address, body => io.write!(io.stdout, body), 5)
+main!(_) = tool.usage!("fetch [-o FILE] ADDRESS")
+
+# `turns` is how many times a server may still send it somewhere else.
+get! : (bytes, bytes ->! Result(()), i32) -> i32
+get!(address, use!, turns) =
+  match place(address)
+    Error(why) -> tool.fail!("fetch", address, why)
+    Ok(to) ->
+      match ask!(to)
+        Error(why) -> tool.fail!("fetch", to.server, why)
+        Ok(answer) ->
+          match (answer.status / 100, header(answer.headers, "location"))
+            (2, _) -> save!(address, answer, use!)
+            (3, Some(next)) if turns > 0 ->
+              get!(if slice(next, 0, 1) == "/" then to.server ++ ":" ++ bytes.from_int(i64(to.port)) ++ next else next, use!, turns - 1)
+            _ -> tool.fail!("fetch", address, "The server answered " ++ bytes.from_int(i64(answer.status)))
+
+save! : (bytes, Answer, bytes ->! Result(())) -> i32
+save!(address, answer, use!) =
+  match content(answer)
+    Some(body) -> tool.check!(use!(body), "fetch", address)
+    None -> tool.fail!("fetch", address, "The connection ended before the whole file had arrived")
+
+place : bytes -> Result(Place)
+place(address) =
+  if bytes.starts_with(address, "https://") then
+    Error("MuruOS has no encryption for https:// yet. Try it without https://")
+  else
+    rest = if bytes.starts_with(address, "http://") then slice(address, 7, len(address)) else address
+    end = otherwise(bytes.find(rest, '/'), len(rest))
+    name = slice(rest, 0, end)
+    path = if end == len(rest) then "/" else slice(rest, end, len(rest))
+    colon = otherwise(bytes.find(name, ':'), len(name))
+    port = tool.whole(slice(name, colon + 1, len(name)), 80)
+    if colon == 0 then Error("The address has no name") else Ok(Place(slice(name, 0, colon), port, path))
+
+otherwise : (Option(i32), i32) -> i32
+otherwise(Some(n), _) = n
+otherwise(None, other) = other
+
+ask! : Place -> Result(Answer)
+ask!(to) =
+  match system.connect!(to.server, to.port)
+    Error(why) -> Error(why)
+    Ok(stream) ->
+      _ = io.write!(stream, "GET " ++ to.path ++ " HTTP/1.1\r\nHost: " ++ to.server ++ "\r\nUser-Agent: MuruOS\r\nConnection: close\r\n\r\n")
+      result = io.read_all!(stream)
+      io.close!(stream)
+      match result
+        Ok(text) -> answer(text)
+        Error(why) -> Error(why)
+
+answer : bytes -> Result(Answer)
+answer(text) =
+  end = blank(text, 0)
+  lines = bytes.lines(slice(text, 0, end))
+  match lines
+    [first, ..headers] if bytes.starts_with(first, "HTTP/") and end < len(text) ->
+      Ok(Answer(tool.whole(slice(first, 9, 12), 0), headers, slice(text, end + 4, len(text))))
+    _ -> Error("The answer isn't from a web server")
+
+# Where the empty line is that ends the headers
+blank : (bytes, i32) -> i32
+blank(text, at) =
+  if at >= len(text) or slice(text, at, at + 4) == "\r\n\r\n" then min(at, len(text)) else blank(text, at + 1)
+
+# The value of a header, whose name is in small letters
+header : ([bytes], bytes) -> Option(bytes)
+header([], _) = None
+header([line, ..rest], name) =
+  colon = otherwise(bytes.find(line, ':'), 0)
+  if bytes.lower(slice(line, 0, colon)) == name then
+    Some(bytes.trim(slice(line, colon + 1, len(line))))
+  else
+    header(rest, name)
+
+# The file itself, or `None` if a part is missing
+content : Answer -> Option(bytes)
+content(a) =
+  match (header(a.headers, "transfer-encoding"), header(a.headers, "content-length"))
+    (Some(how), _) if bytes.lower(how) == "chunked" -> chunks(a.body, 0, "")
+    (_, Some(size)) if tool.whole(size, 0) > len(a.body) -> None
+    _ -> Some(a.body)
+
+# Joins pieces that each come after a line with their size in hexadecimal digits.
+chunks : (bytes, i32, bytes) -> Option(bytes)
+chunks(text, at, out) =
+  (size, start) = hex(text, at, 0)
+  from = line_end(text, start)
+  if size == 0 and start > at then Some(out)
+  else if start == at or from + size > len(text) then None
+  else chunks(text, from + size + 2, out ++ slice(text, from, from + size))
+
+hex : (bytes, i32, i32) -> (i32, i32)
+hex(text, at, n) =
+  digit = if at < len(text) then value(text[at]) else -1
+  if digit < 0 or n > 0xfffff then (n, at) else hex(text, at + 1, n * 16 + digit)
+
+value : i32 -> i32
+value(c) =
+  if c >= '0' and c <= '9' then c - '0'
+  else if c >= 'a' and c <= 'f' then c - 'a' + 10
+  else if c >= 'A' and c <= 'F' then c - 'A' + 10
+  else -1
+
+line_end : (bytes, i32) -> i32
+line_end(text, at) = if at >= len(text) or text[at] == '\n' then at + 1 else line_end(text, at + 1)

@@ -20,6 +20,8 @@ use muru_core::console::Console;
 use muru_core::disk::Disk;
 use muru_core::fbcon::{Framebuffer, PixelFormat};
 use muru_core::host::Host;
+use muru_core::ne2k;
+use muru_core::net::Card;
 use muru_core::process::Kernel;
 use muru_core::vfs::Vfs;
 use spin::Mutex;
@@ -87,6 +89,9 @@ impl Host for X86Host {
     }
     fn disk(&mut self) -> Option<&mut dyn Disk> {
         self.disk.as_mut().map(|d| d as _)
+    }
+    fn card(&mut self) -> Option<Box<dyn Card>> {
+        ne2k::find().map(|c| Box::new(c) as _)
     }
     fn shutdown(&mut self) -> ! {
         unsafe {
