@@ -65,7 +65,7 @@ snapshots, a limit and a passphrase.
 
 - **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
 - **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
-- **One file per program.** Those in Murulang take 700 KB together at most, which a test checks, so they don't need to
+- **One file per program.** Those in Murulang take 750 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
   and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor
@@ -109,7 +109,9 @@ and write to like a pipe. If the other computer can't be found or reached within
   `fetch` sends the whole address there for `https://`, so the browser makes the encrypted connection. The file
   `/etc/web-proxy`, which only the website has, says where.
 - **Ports.** `listen` in the module `muruos` opens one, which only root can do below 1024, and `sock_accept` of WASI
-  takes the connections. 16 can wait.
+  takes the connections. 16 can wait. While there is no room, requests for more are ignored, and the other computer asks
+  again after about a second.
+- **The web server** is a program in Murulang, `web`. [Its settings](web.md)
 - **Which address.** If both computers have IPv6, that is tried first. An address that doesn't answer for 2 seconds is
   given up for the next one.
 - **Datagrams.** `datagrams` opens a UDP port. Each read gives one datagram, after a line with the address and port that

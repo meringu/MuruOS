@@ -1,0 +1,183 @@
+# The messages of web servers and browsers, HTTP 1.1
+
+import std/bytes
+import std/list
+
+# The start of a message: its first line, and the headers with their names in small letters. `size` is how long it is.
+type Head = Head(first : bytes, headers : [(bytes, bytes)], size : i32)
+
+type Found = Found(Head) | Unfinished | Broken
+
+# The most bytes that a head can have
+most : i32
+most = 32768
+
+export head : bytes -> Found
+head(text) =
+  # Empty lines before it are allowed.
+  start = if bytes.starts_with(text, "\r\n") then 2 else 0
+  match line(text, start)
+    None -> if len(text) > most then Broken else Unfinished
+    Some((first, next)) -> if first == "" then Broken else headers(text, next, first, [])
+
+headers : (bytes, i32, bytes, [(bytes, bytes)]) -> Found
+headers(text, at, first, before) =
+  match line(text, at)
+    None -> if len(text) > most then Broken else Unfinished
+    Some((_, next)) if next > most -> Broken
+    Some(("", next)) -> Found(Head(first, before, next))
+    Some((whole, next)) ->
+      match bytes.find(whole, ':')
+        Some(colon) if colon > 0 and is_name(whole, 0, colon) ->
+          value = bytes.trim(slice(whole, colon + 1, len(whole)))
+          headers(text, next, first, before ++ [(bytes.lower(slice(whole, 0, colon)), value)])
+        _ -> Broken
+
+# The line from a place on, without its end, and where the next one starts
+line : (bytes, i32) -> Option((bytes, i32))
+line(text, at) =
+  match bytes.find(slice(text, at, len(text)), '\n')
+    None -> None
+    Some(n) -> Some((slice(text, at, if n > 0 and text[at + n - 1] == '\r' then at + n - 1 else at + n), at + n + 1))
+
+# Letters, digits and a few signs, so no spaces, which others may read in another way
+is_name : (bytes, i32, i32) -> bool
+is_name(text, at, end) =
+  at == end or text[at] > 32 and text[at] < 127 and not bytes.contains("()<>@,;:\\\"/[]?={}", slice(text, at, at + 1)) and is_name(text, at + 1, end)
+
+# The value of a header, or an empty text
+export header : ([(bytes, bytes)], bytes) -> bytes
+header([], _) = ""
+header([(name, value), ..rest], wanted) = if name == wanted then value else header(rest, wanted)
+
+# Whether a list such as `gzip, br` has a word
+export has_word : (bytes, bytes) -> bool
+has_word(list_of, word) =
+  list.any(bytes.split(bytes.lower(list_of), ','), part =>
+    match bytes.split(part, ';')
+      [first, ..] -> bytes.trim(first) == word
+      [] -> false)
+
+# How much of the contents of a message is still to come
+type Body = Left(i64) | Chunks(Place) | UntilEnd | Finished | Wrong
+
+# Where it is in contents that come in pieces with a line before each
+type Place = Size(bytes) | Data(i64) | Trailer(i32)
+
+# What the headers say about the contents. `otherwise` is for a message without a length: a request has no contents, and
+# an answer goes on until the connection ends.
+export body : ([(bytes, bytes)], Body) -> Body
+body(all, otherwise) =
+  lengths = list.filter(all, ((name, _)) => name == "content-length")
+  codings = list.filter(all, ((name, _)) => name == "transfer-encoding")
+  match (codings, lengths)
+    ([], []) -> otherwise
+    ([], [(_, size)]) ->
+      match bytes.to_int(size)
+        Some(0) -> Finished
+        Some(n) if n > 0 and list.all(bytes.characters(size), c => bytes.is_digit(c[0])) -> Left(n)
+        _ -> Wrong
+    # With both, two servers could disagree about where the message ends.
+    ([(_, how)], []) -> if bytes.lower(how) == "chunked" then Chunks(Size("")) else Wrong
+    _ -> Wrong
+
+# How many of the bytes belong to the contents, and what is still to come after them
+export pass : (Body, bytes) -> (i32, Body)
+pass(Left(n), data) =
+  size = i32(min(n, i64(len(data))))
+  (size, if i64(size) == n then Finished else Left(n - i64(size)))
+pass(UntilEnd, data) = (len(data), UntilEnd)
+pass(Chunks(place), data) = chunks(place, data, 0)
+pass(other, _) = (0, other)
+
+chunks : (Place, bytes, i32) -> (i32, Body)
+chunks(place, data, at) =
+  if at >= len(data) then
+    (len(data), Chunks(place))
+  else
+    match place
+      Data(n) ->
+        size = i32(min(n, i64(len(data) - at)))
+        chunks(if i64(size) == n then Size("") else Data(n - i64(size)), data, at + size)
+      Size(before) ->
+        match data[at]
+          '\n' ->
+            match size_of(before, 0, 0)
+              -1 -> (at, Wrong)
+              0 -> chunks(Trailer(0), data, at + 1)
+              # The contents have an end of a line after them.
+              n -> chunks(Data(n + 2), data, at + 1)
+          c -> if len(before) > 200 then (at, Wrong) else chunks(Size(before ++ byte(c)), data, at + 1)
+      Trailer(length) ->
+        match data[at]
+          '\n' -> if length == 0 then (at + 1, Finished) else chunks(Trailer(0), data, at + 1)
+          '\r' -> chunks(Trailer(length), data, at + 1)
+          _ -> chunks(Trailer(length + 1), data, at + 1)
+
+# The number at the start of a line, in hexadecimal digits, or -1
+size_of : (bytes, i32, i64) -> i64
+size_of(text, at, n) =
+  digit = if at < len(text) then digit_of(text[at]) else -1
+  if digit >= 0 and at < 15 then size_of(text, at + 1, n * 16 + i64(digit))
+  else if at == 0 or at < len(text) and text[at] != '\r' and text[at] != ';' and text[at] != ' ' then -1
+  else n
+
+export digit_of : i32 -> i32
+digit_of(c) =
+  if c >= '0' and c <= '9' then c - '0'
+  else if c >= 'a' and c <= 'f' then c - 'a' + 10
+  else if c >= 'A' and c <= 'F' then c - 'A' + 10
+  else -1
+
+# A path with its `%20` and such replaced. `None` if that isn't valid.
+export decoded : bytes -> Option(bytes)
+decoded(path) = decode(path, 0, "")
+
+decode : (bytes, i32, bytes) -> Option(bytes)
+decode(path, at, out) =
+  if at >= len(path) then
+    Some(out)
+  else if path[at] != '%' then
+    decode(path, at + 1, out ++ byte(path[at]))
+  else
+    high = if at + 2 < len(path) then digit_of(path[at + 1]) else -1
+    low = if at + 2 < len(path) then digit_of(path[at + 2]) else -1
+    if high < 0 or low < 0 or high + low == 0 then None else decode(path, at + 3, out ++ byte(high * 16 + low))
+
+export reason : i32 -> bytes
+reason(status) =
+  match status
+    200 -> "OK"
+    206 -> "Partial Content"
+    301 -> "Moved Permanently"
+    304 -> "Not Modified"
+    308 -> "Permanent Redirect"
+    400 -> "Bad Request"
+    403 -> "Forbidden"
+    404 -> "Not Found"
+    405 -> "Method Not Allowed"
+    408 -> "Request Timeout"
+    416 -> "Range Not Satisfiable"
+    500 -> "Internal Server Error"
+    502 -> "Bad Gateway"
+    503 -> "Service Unavailable"
+    504 -> "Gateway Timeout"
+    _ -> "Unknown"
+
+# What browsers have to know about a file, from the end of its name
+export kind_of : bytes -> bytes
+kind_of(name) =
+  match list.find(kinds, ((end, _)) => bytes.ends_with(name, end))
+    Some((_, kind)) -> kind
+    None -> "application/octet-stream"
+
+kinds : [(bytes, bytes)]
+kinds =
+  [
+    (".html", "text/html; charset=utf-8"), (".css", "text/css; charset=utf-8"), (".js", "text/javascript; charset=utf-8"),
+    (".mjs", "text/javascript; charset=utf-8"), (".json", "application/json"), (".txt", "text/plain; charset=utf-8"),
+    (".md", "text/plain; charset=utf-8"), (".xml", "application/xml"), (".svg", "image/svg+xml"), (".png", "image/png"),
+    (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".webp", "image/webp"), (".avif", "image/avif"),
+    (".gif", "image/gif"), (".ico", "image/x-icon"), (".woff2", "font/woff2"), (".wasm", "application/wasm"),
+    (".pdf", "application/pdf"), (".mp4", "video/mp4"), (".webm", "video/webm"), (".mp3", "audio/mpeg")
+  ]

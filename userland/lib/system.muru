@@ -28,6 +28,17 @@ host pipe! : i32 from "muruos"
 host raw! : bool -> () from "muruos"
 # Connects to a port of another computer. Gives the number of the stream, or below 0 that of a problem.
 host dial! : (bytes, i32) -> i32 from "muruos"
+# The same, but it doesn't wait for the other computer
+host dial_later! : (bytes, i32) -> i32 from "muruos"
+# Writes as much as fits now, and gives how much that was
+host write_now! : (i32, bytes) -> i32 from "muruos"
+# A stream with the address and the port of the other end of a connection
+host peer! : i32 -> i32 from "muruos"
+# Waits until any of several streams can be used, or for so many milliseconds. They are 4 bytes each: 2 times the number,
+# plus 1 for writing. Gives a stream that has those that can be used, a line for each.
+host ready! : (bytes, i32) -> i32 from "muruos"
+# With 4, reading and `accept` give an error where they would wait
+host fd_fdstat_set_flags! : (i32, i32) -> i32 from "wasi_snapshot_preview1"
 # Encrypts a connection, if the other computer proves that it has this name. Gives 0, below 0 the number of a problem, or
 # the number of a stream that says what is wrong.
 host encrypt! : (i32, bytes) -> i32 from "muruos"
@@ -275,6 +286,56 @@ connect!(name, port) =
     id if id < 0 -> Error(network_problem(id))
     id -> Ok(io.Stream(id))
 
+# The same without waiting. It can be written to once the other computer has answered, which `any_ready!` tells. If it
+# doesn't answer, the first write fails.
+export start_connect! : (bytes, i32) -> Result(io.Stream)
+start_connect!(name, port) =
+  match dial_later!(name, port)
+    id if id < 0 -> Error(network_problem(id))
+    id -> Ok(hurried!(id))
+
+hurried! : i32 -> io.Stream
+hurried!(id) =
+  _ = fd_fdstat_set_flags!(id, 4)
+  io.Stream(id)
+
+# Writes the start of a text, as much as fits without waiting. Gives how many bytes that is.
+export write_some! : (io.Stream, bytes) -> Result(i32)
+write_some!(io.Stream(id), text) =
+  match write_now!(id, text)
+    n if n < 0 -> Error(network_problem(n))
+    n -> Ok(n)
+
+# The address of the computer at the other end of a connection
+export peer_of! : io.Stream -> bytes
+peer_of!(io.Stream(id)) =
+  match lines!(io.Stream(peer!(id)))
+    Ok([line, ..]) ->
+      match bytes.find(line, ' ')
+        Some(at) -> slice(line, 0, at)
+        None -> line
+    _ -> ""
+
+# What to wait for: that something can be read, or written, or that somebody connects
+type Event = Reads(io.Stream) | Writes(io.Stream) | Connects(Port)
+
+# Waits until at least one of them happens, or for so many milliseconds. Gives the numbers of those that did, as
+# `event_number` has them.
+export any_ready! : ([Event], i32) -> [i32]
+any_ready!(events, patience) =
+  wanted = list.fold(events, "", (out, event) => out ++ four_bytes(event_number(event)))
+  match lines!(io.Stream(ready!(wanted, patience)))
+    Ok(all) -> list.map(all, line => i32(number(line)))
+    Error(_) -> []
+
+four_bytes : i32 -> bytes
+four_bytes(n) = byte(n) ++ byte(n >> 8) ++ byte(n >> 16) ++ byte(n >> 24)
+
+export event_number : Event -> i32
+event_number(Reads(io.Stream(id))) = 2 * id
+event_number(Connects(Port(id))) = 2 * id
+event_number(Writes(io.Stream(id))) = 2 * id + 1
+
 network_problem : i32 -> bytes
 network_problem(code) =
   match code
@@ -420,6 +481,17 @@ export terminal_size! : (i32, i32)
 terminal_size! =
   both = size!
   (both >> 16, both & 0xffff)
+
+# The same without waiting. `None` if nobody has connected.
+export next_now! : Port -> Option(io.Stream)
+next_now!(Port(id)) =
+  _ = fd_fdstat_set_flags!(id, 4)
+  match accept!(id)
+    stream if stream < 0 -> None
+    stream -> Some(hurried!(stream))
+
+export close_port! : Port -> ()
+close_port!(Port(id)) = io.close!(io.Stream(id))
 
 export user_number! : i32
 user_number! = user!

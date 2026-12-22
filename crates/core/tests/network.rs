@@ -6,7 +6,7 @@ use muru_core::net::{Card, Net, Settings};
 use muru_core::process::Kernel;
 use muru_core::users::ROOT;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output as Ended, Stdio};
@@ -272,18 +272,29 @@ fn a_computer_connects_to_itself() {
 /// Both ends of a connection, and what still has to go to the far and to the near one
 type Carried = (TcpStream, Arc<muru_core::net::Connection>, Vec<u8>, Vec<u8>);
 
-/// Carries connections from a port of the computer that runs the test to port 22 of the other end of the cable.
-fn bridge(cable: Cable, listener: TcpListener, end: &AtomicBool) {
+/// Connects a computer at the other end of the cable with the one that runs the test: `inwards` are listeners here and the
+/// port there that each leads to, `outwards` a port of 10.0.0.2 and the server here that it leads to.
+fn bridge(cable: Cable, inwards: Vec<(TcpListener, u16)>, outwards: Vec<(u16, SocketAddr)>, end: &AtomicBool) {
     let start = Instant::now();
     let mut net = Net::new(Some(Box::new(cable)), Settings::read("address 10.0.0.2/24"), 1);
     let mut open: Vec<Carried> = Vec::new();
-    listener.set_nonblocking(true).unwrap();
+    inwards.iter().for_each(|(l, _)| l.set_nonblocking(true).unwrap());
+    let doors: Vec<_> = outwards.iter().map(|(port, server)| (net.listen(*port).unwrap(), server)).collect();
     while !end.load(Relaxed) {
         let now = start.elapsed().as_nanos() as u64;
         net.poll(now);
-        if let Ok((stream, _)) = listener.accept() {
-            stream.set_nonblocking(true).unwrap();
-            open.push((stream, net.connect("10.0.0.1".into(), 22, now), Vec::new(), Vec::new()));
+        for (listener, port) in &inwards {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(true).unwrap();
+                open.push((stream, net.connect("10.0.0.1".into(), *port, now), Vec::new(), Vec::new()));
+            }
+        }
+        for (door, server) in &doors {
+            if let Some(Ok(far)) = net.accept(door) {
+                let stream = TcpStream::connect(server).unwrap();
+                stream.set_nonblocking(true).unwrap();
+                open.push((stream, far, Vec::new(), Vec::new()));
+            }
         }
         open.retain_mut(|(stream, far, to_far, to_near)| {
             let Some(result) = net.connected(far) else { return true };
@@ -413,7 +424,7 @@ fn users_log_in_from_another_computer() {
         });
         let over = AtomicBool::new(false);
         let over = Box::leak(Box::new(over));
-        s.spawn(|| bridge(two, listener, over));
+        s.spawn(|| bridge(two, vec![(listener, 22)], Vec::new(), over));
         let at_the_end = AtTheEnd(&end, over);
         while !running.is_finished() && !String::from_utf8_lossy(&out.lock().unwrap()).contains("ready\n") {
             thread::sleep(Duration::from_millis(1));
@@ -439,7 +450,7 @@ fn users_log_in_from_another_computer() {
         let port = client.port.to_string();
         let local = client.folder.join("files");
         std::fs::create_dir_all(local.join("sub")).unwrap();
-        let data: Vec<u8> = (0..300_000u32).map(|i| ((i * i) >> 9) as u8).collect();
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(i) >> 9) as u8).collect();
         std::fs::write(local.join("sub/data"), &data).unwrap();
         std::fs::write(local.join("a b.txt"), "kia ora\n").unwrap();
         let copy = |from: &str, to: &str| {
@@ -482,5 +493,291 @@ fn users_log_in_from_another_computer() {
         drop(at_the_end);
         let text = running.join().unwrap();
         assert!(text.contains("ssh-ed25519 AAAA") && text.contains("SHA256:"), "{text}");
+    });
+}
+
+// --- the web server -------------------------------------------------------
+
+/// A server that `web` passes requests on to. What it does depends on the path.
+fn other_server(mut stream: TcpStream, asked: &Mutex<usize>, commands: &Mutex<Vec<String>>) {
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).unwrap_or(0) == 0 {
+            return;
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let path = head.split(' ').nth(1).unwrap().to_string();
+    let plain =
+        |more: &str, text: &str| format!("HTTP/1.1 200 OK\r\n{more}Content-Length: {}\r\n\r\n{text}", text.len());
+    let answer = match path.as_str() {
+        "/command" => plain("", &commands.lock().unwrap().pop().unwrap_or_default()),
+        "/api/head" => plain("Keep-Alive: 5\r\nX-Own: yes\r\n", &head),
+        "/api/count" | "/api/private" => {
+            *asked.lock().unwrap() += 1;
+            let how = if path == "/api/count" { "max-age=60" } else { "private" };
+            plain(&format!("Cache-Control: {how}\r\n"), &format!("{}", asked.lock().unwrap()))
+        }
+        "/api/size" => {
+            if head.contains("Expect: 100-continue") || head.contains("expect: 100-continue") {
+                stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            }
+            let length = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ")?.parse().ok());
+            let mut data = Vec::new();
+            match length {
+                Some(n) => std::io::copy(&mut (&mut stream).take(n), &mut data).unwrap(),
+                None => {
+                    while !data.ends_with(b"0\r\n\r\n") {
+                        assert!(stream.read(&mut byte).unwrap() > 0);
+                        data.push(byte[0]);
+                    }
+                    data.len() as u64
+                }
+            };
+            plain("", &format!("{} {}", if length.is_some() { "length" } else { "chunks" }, data.len()))
+        }
+        "/api/chunks" => {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nkia o\r\n").unwrap();
+            thread::sleep(Duration::from_millis(50));
+            "2\r\nra\r\n0\r\nX-Sum: 7\r\n\r\n".into()
+        }
+        "/api/end" => format!("HTTP/1.0 200 OK\r\n\r\n{}", "e".repeat(200_000)),
+        "/api/short" => "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".into(),
+        "/api/broken" => "what?\r\n\r\n".into(),
+        "/api/socket" => {
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: test\r\nConnection: Upgrade\r\n\r\n")
+                .unwrap();
+            let mut data = [0; 100];
+            while let Ok(n @ 1..) = stream.read(&mut data) {
+                stream.write_all(&data[..n].to_ascii_uppercase()).unwrap();
+            }
+            return;
+        }
+        _ => return,
+    };
+    let _ = stream.write_all(answer.as_bytes());
+}
+
+/// Sends bytes as they are, and gives all that comes until the connection ends.
+fn raw(port: u16, text: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = stream.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const WEB: &str = "listen 80
+listen 443 /etc/keys/p256.pem /etc/keys/p256.key
+metrics 9100
+
+files / /home/site
+proxy /api two:9000
+redirect /old https://example.com/new
+
+site pool.test
+proxy / 127.0.0.1:81 127.0.0.1:82 127.0.0.1:83
+health /healthy
+
+site gone.test   # Nothing has this port.
+proxy / 127.0.0.1:99
+
+site both.test
+proxy / 127.0.0.1:99 two:9000
+cache 60
+";
+
+#[test]
+fn a_web_server() {
+    let [one, two] = cable(0);
+    let (out, end) = (Output::default(), Arc::new(AtomicBool::new(false)));
+    let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &TcpListener| l.local_addr().unwrap().port();
+    let (plain, secure, metrics, other) = (listen(), listen(), listen(), listen());
+    let (http, https, numbers_at, behind) = (port(&plain), port(&secure), port(&metrics), other.local_addr().unwrap());
+    let small: String = [81, 82].map(|p| {
+        format!("mkdir s{p}; echo {p} > s{p}/index.html; echo ok > s{p}/healthy; printf 'listen {p}\nfiles / /home/s{p}\n' > {p}.conf; web {p}.conf > /dev/null & ")
+    }).concat();
+    let server = format!(
+        "cd /home; mkdir site site/docs site/.well-known; echo '<p>hi' > site/index.html; echo docs > site/docs/index.html; \
+         echo secret > site/.env; echo known > site/.well-known/x; seq 100000 > site/big.txt; echo zip > site/index.html.gz; \
+         echo space > 'site/a b.txt'; {small} \
+         echo '{WEB}' > /etc/web; web -t; web > log & echo $! > pid; echo ready; \
+         while true; do fetch two:9000/command > c; mush c; sleep 0.05; done & cat"
+    );
+    let (asked, commands) = (Mutex::new(0), Mutex::new(Vec::new()));
+    let (asked, commands) = (&asked, &commands);
+    thread::scope(|s| {
+        let running = s.spawn({
+            let (out, end) = (out.clone(), end.clone());
+            move || computer(Some(one), out, end, &server).0
+        });
+        let over: &AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        s.spawn(move || bridge(two, vec![(plain, 80), (secure, 443), (metrics, 9100)], vec![(9000, behind)], over));
+        s.spawn(move || {
+            other.set_nonblocking(true).unwrap();
+            while !over.load(Relaxed) {
+                match other.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        s.spawn(move || other_server(stream, asked, commands));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        });
+        let _at_the_end = AtTheEnd(&end, over);
+        let shows = |text: &str| {
+            let start = Instant::now();
+            while !String::from_utf8_lossy(&out.lock().unwrap()).contains(text) {
+                let seen = || String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+                assert!(!running.is_finished() && start.elapsed().as_secs() < 60, "{text:?} isn't in {:?}", seen());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let told = |command: &str| {
+            commands.lock().unwrap().push(format!("{command}; echo did {}", command.len()));
+            shows(&format!("did {}\n", command.len()));
+        };
+        let curl = |args: &[&str]| {
+            let args = args.iter().map(|a| {
+                a.replace("HTTPS", &format!("https://muru.test:{https}"))
+                    .replace("HTTP", &format!("http://muru.test:{http}"))
+            });
+            let done = Command::new("curl")
+                .args(["-sS", "-m", "30", "--noproxy", "*", "--connect-to", "::127.0.0.1:"])
+                .args(["--cacert", concat!(env!("CARGO_MANIFEST_DIR"), "/../crypto/tests/keys/ca.pem")])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr)
+        };
+        shows("ready\n");
+        shows("/etc/web is valid\n");
+
+        // Files
+        assert_eq!(curl(&["--retry", "9", "--retry-connrefused", "HTTP/"]), "<p>hi\n");
+        assert!(curl(&["HTTP/big.txt"]) == numbers(100000));
+        assert!(curl(&["HTTPS/big.txt"]) == numbers(100000));
+        assert_eq!(curl(&["HTTP/docs/", "HTTP/a%20b.txt", "HTTP/.well-known/x"]), "docs\nspace\nknown\n");
+        assert_eq!(curl(&["-r", "6-9", "HTTP/big.txt"]), "4\n5\n");
+        assert_eq!(curl(&["-r", "-3", "HTTP/big.txt"]), "00\n");
+        assert_eq!(curl(&["-H", "Accept-Encoding: gzip", "HTTP/"]), "zip\n");
+        let status = |args: &[&str]| curl(&[&["-o", "/dev/null", "-w", "%{http_code} %{redirect_url}"], args].concat());
+        for (path, expected) in [
+            ("HTTP/none", "404 "),
+            ("HTTP/.env", "404 "),
+            ("HTTP/%2e%2e/c", "404 "),
+            ("HTTP/docs/..%2f..%2fc", "404 "),
+            ("HTTP/a%zz", "404 "),
+            ("HTTP/old/x?y=1", "308 https://example.com/new/x?y=1"),
+        ] {
+            assert_eq!(status(&["--path-as-is", path]), expected, "{path}");
+        }
+        assert_eq!(status(&["HTTP/docs"]), format!("308 http://muru.test:{http}/docs/"));
+        assert_eq!(status(&["-r", "9999999-", "HTTP/big.txt"]), "416 ");
+        assert_eq!(status(&["-d", "x", "HTTP/"]), "405 ");
+        let head = curl(&["-I", "HTTP/"]);
+        assert!(head.contains("Content-Length: 6\r\n") && head.contains("text/html"), "{head}");
+        let tag = head.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap();
+        assert_eq!(status(&["-H", &format!("If-None-Match: {tag}"), "HTTP/"]), "304 ");
+
+        // Requests one after the other on one connection, and wrong ones
+        let two_at_once =
+            raw(http, "GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /docs/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert_eq!(two_at_once.matches("HTTP/1.1 200 OK").count(), 2, "{two_at_once}");
+        for wrong in [
+            "GET / HTTP/1.1\r\n\r\n",
+            "nonsense\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost : x\r\n\r\n",
+            "POST /api/size HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            assert!(raw(http, wrong).starts_with("HTTP/1.1 400 "), "{wrong}");
+        }
+
+        // Another server
+        let head = curl(&["-i", "-H", "X-Forwarded-For: 1.2.3.4", "-H", "TE: x", "HTTPS/api/head"]).to_lowercase();
+        assert!(
+            head.contains(
+                "x-forwarded-for: 1.2.3.4, 10.0.0.2\r\nx-forwarded-proto: https\r\nx-forwarded-host: muru.test\r\n"
+            ),
+            "{head}"
+        );
+        assert!(head.contains("x-own: yes") && !head.contains("keep-alive") && !head.contains("te: x"), "{head}");
+        assert_eq!(curl(&["HTTP/api/chunks", "HTTP/api/chunks"]), "kia orakia ora");
+        assert_eq!(curl(&["HTTP/api/end"]).len(), 200_000);
+        assert_eq!(curl(&["-d", &"x".repeat(100_000), "HTTP/api/size"]), "length 100000");
+        assert_eq!(curl(&["-H", "Expect: 100-continue", "-d", "abc", "HTTP/api/size"]), "length 3");
+        assert_eq!(curl(&["-H", "Transfer-Encoding: chunked", "-d", "abc", "HTTP/api/size"]), "chunks 13");
+        assert!(curl(&["HTTP/api/short"]).starts_with("abccurl: (18)"));
+        assert_eq!(status(&["HTTP/api/broken"]), "502 ");
+        assert_eq!(status(&["HTTP/api/nothing"]), "502 ");
+        assert_eq!(status(&["-H", "Host: gone.test", "HTTP/"]), "502 ");
+        assert_eq!(curl(&["-H", "Host: both.test", "HTTP/api/chunks"]), "kia ora");
+
+        // Answers that are kept
+        assert_eq!(curl(&["HTTP/api/count", "HTTP/api/count", "HTTP/api/private", "HTTP/api/private"]), "1123");
+        assert_eq!(curl(&["-H", "Cookie: a=b", "HTTP/api/count"]), "4");
+        assert!(curl(&["-i", "HTTP/api/count"]).contains("X-Cache: hit\r\n"));
+
+        // After `Upgrade` both sides send what they like.
+        let mut stream = TcpStream::connect(("127.0.0.1", http)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream
+            .write_all(b"GET /api/socket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\nkia")
+            .unwrap();
+        let mut seen = String::new();
+        let mut byte = [0];
+        while !seen.ends_with("KIA") {
+            assert!(stream.read(&mut byte).unwrap() > 0, "{seen}");
+            seen.push(byte[0] as char);
+        }
+        assert!(seen.starts_with("HTTP/1.1 101 ") && seen.contains("upgrade: test\r\n"), "{seen}");
+
+        // Several servers: they take turns, and one that is down gets nothing.
+        let all = || (0..6).map(|_| curl(&["-H", "Host: pool.test", "HTTP/"])).collect::<String>();
+        let mixed = all();
+        assert_eq!((mixed.matches("81").count(), mixed.matches("82").count()), (3, 3), "{mixed}");
+        told("rm s81/healthy; until grep -q 'down.*:81' log; do sleep 0.1; done");
+        assert_eq!(all(), "82\n".repeat(6));
+        told("echo ok > s81/healthy; until grep -q 'up.*:81' log; do sleep 0.1; done");
+        assert!(all().contains("81"));
+
+        let start = Instant::now();
+        let many = curl(&["-Z", "--parallel-max", "50", "HTTP/docs/?[1-200]"]);
+        assert_eq!(many, "docs\n".repeat(200));
+        println!("200 requests in {:?}", start.elapsed());
+
+        // New settings, while the connection above stays open
+        told("echo nonsense > /etc/web; kill -HUP $(cat pid); until grep -q problem log; do sleep 0.1; done");
+        assert_eq!(curl(&["HTTP/docs/"]), "docs\n");
+        told("printf 'listen 80\nmetrics 9100\nfiles / /home/site/docs\n' > /etc/web; kill -HUP $(cat pid); until grep -q 'reload.}' log; do sleep 0.1; done");
+        assert_eq!(curl(&["HTTP/"]), "docs\n");
+        stream.write_all(b"ora").unwrap();
+        let mut three = [0; 3];
+        stream.read_exact(&mut three).unwrap();
+        assert_eq!(&three, b"ORA");
+
+        let numbers = raw(numbers_at, "GET /metrics HTTP/1.0\r\n\r\n");
+        assert!(
+            numbers.contains("web_requests_total{status=\"200\"} ") && numbers.contains("web_cache_hits_total 2\n"),
+            "{numbers}"
+        );
+        assert!(raw(numbers_at, "GET /healthz HTTP/1.0\r\n\r\n").ends_with("ok\n"));
+
+        // It ends when the last request has.
+        told("kill $(cat pid); until grep -q stop log; do sleep 0.1; done");
+        assert!(TcpStream::connect(("127.0.0.1", http))
+            .map_or(String::new(), |_| raw(http, "GET / HTTP/1.0\r\n\r\n"))
+            .is_empty());
+        drop(stream);
+        told("until grep -q '\"end\"' log; do sleep 0.1; done; grep big.txt log | head -1");
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        assert!(text.contains("\"path\":\"/big.txt\",\"via\":\"\",\"status\":200,"), "{text}");
     });
 }

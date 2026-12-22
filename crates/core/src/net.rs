@@ -165,6 +165,7 @@ impl Net {
             card,
             own: VecDeque::new(),
             callers: Vec::new(),
+            room: Vec::new(),
             own6: Vec::new(),
             names: Vec::new(),
         };
@@ -217,6 +218,11 @@ impl Net {
             if let (Some(from), Some(to)) = (socket.remote_endpoint(), socket.local_endpoint()) {
                 self.wire.callers.push((from.addr, from.port, to.port));
             }
+        }
+        self.wire.room.clear();
+        for door in &self.doors {
+            let free = |s: &&SocketHandle| self.sockets.get::<tcp::Socket>(**s).state() == State::Listen;
+            self.wire.room.push((door.port, door.sockets.iter().filter(free).count()));
         }
         self.wire.own6.clear();
         self.wire.own6.extend(self.interface.ip_addrs().iter().map(|a| a.address()));
@@ -669,6 +675,14 @@ impl Net {
         }
     }
 
+    /// The address and the port of the other computer
+    pub fn peer(&self, c: &Connection) -> Option<String> {
+        let line = self.lines.iter().find(|l| l.id == c.0)?;
+        let Stage::Open(handle) = line.stage else { return None };
+        let end = self.sockets.get::<tcp::Socket>(handle).remote_endpoint()?;
+        Some(format!("{} {}", end.addr, end.port))
+    }
+
     /// Encrypts everything from now on.
     pub fn encrypt(&mut self, c: &Connection, session: Session, now: u64) {
         let i = self.index(c);
@@ -720,6 +734,7 @@ impl Net {
         if let Some(socket) = self.mailbox(c) {
             return socket.can_recv().then_some(socket.recv_queue().max(1));
         }
+        self.connected(c)?.ok();
         let i = self.index(c);
         self.carry(i);
         let Stage::Open(handle) = self.lines[i].stage else { return Some(0) };
@@ -736,6 +751,8 @@ impl Net {
         if let Some(socket) = self.mailbox(c) {
             return socket.can_send().then_some(DATAGRAM);
         }
+        // While it connects, there is nowhere to write to.
+        self.connected(c)?.ok();
         let i = self.index(c);
         let Stage::Open(handle) = self.lines[i].stage else { return Some(0) };
         let socket = self.sockets.get::<tcp::Socket>(handle);
@@ -852,6 +869,8 @@ struct Wire {
     own: VecDeque<Vec<u8>>,
     /// The address and port of the other side of each connection, and the port here
     callers: Vec<(IpAddress, u16, u16)>,
+    /// How many more connections each port that waits for them can take now
+    room: Vec<(u16, usize)>,
     /// The addresses of this computer
     own6: Vec<IpAddress>,
     /// DNS servers that IPv6 routers have told
@@ -870,9 +889,10 @@ fn address6(frame: &[u8], at: usize) -> Option<IpAddress> {
 }
 
 impl Wire {
-    /// Whether a frame asks for a connection that is there already. The other computer sends that again if it got no answer
-    /// in time. Another socket that waits at the port would take it for a new one, and then get all that belongs to the first.
-    fn asks_again(&mut self, frame: &[u8]) -> bool {
+    /// Whether a frame asks for a connection that is there already, or for which there is no room yet. The other computer
+    /// sends that again if it got no answer in time. In the first case, another socket that waits at the port would take it
+    /// for a new one, and then get all that belongs to the first. In the second one smoltcp would refuse the connection.
+    fn is_too_early(&mut self, frame: &[u8]) -> bool {
         let kind = frame.get(12..14).unwrap_or_default();
         let (from, start) = match (frame.get(14), frame.get(20), frame.get(23)) {
             (Some(first), _, Some(6)) if kind == IPV4 => {
@@ -887,11 +907,17 @@ impl Wire {
             return false;
         }
         let caller = (from, u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
-        let again = self.callers.contains(&caller);
-        if !again {
-            self.callers.push(caller);
+        if self.callers.contains(&caller) {
+            return true;
         }
-        again
+        if let Some((_, room)) = self.room.iter_mut().find(|(port, _)| *port == caller.2) {
+            if *room == 0 {
+                return true;
+            }
+            *room -= 1;
+        }
+        self.callers.push(caller);
+        false
     }
 
     /// Keeps the DNS servers in what an IPv6 router tells everybody. smoltcp takes only the addresses from that.
@@ -950,7 +976,7 @@ impl Device for Wire {
                 self.card.as_mut()?.receive(&mut frame).then_some(frame)
             })?;
             self.learn_names(&frame);
-            if !self.asks_again(&frame) {
+            if !self.is_too_early(&frame) {
                 break frame;
             }
         };

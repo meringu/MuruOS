@@ -1,0 +1,883 @@
+# web [-t] [FILE]: a web server that gives out files, passes requests on to other servers, and shares them between several
+#
+# The file is /etc/web if it isn't said. -t only checks it. The signal HUP (`kill -HUP NUMBER`) reads it again without
+# ending a connection, and TERM waits for the answers that have begun. docs/web.md describes the file.
+
+import "lib/dates.muru"
+import "lib/http.muru"
+import "lib/system.muru"
+import "lib/tool.muru"
+import "lib/web-config.muru" as config
+import std/bytes
+import std/file
+import std/io
+import std/list
+import std/map
+import std/time
+
+# A port that is open. `proof` are the certificates and the key, if it is encrypted.
+type Door = Door(port : system.Port, listen : config.Listen, proof : Option((bytes, bytes)))
+
+# Another server that requests go to. While it is down, it gets none until `again`, in milliseconds.
+type Server = Server(up : bool, again : i64, turn : i64)
+
+# An answer that is kept: all of it as it came, and until when it is good
+type Page = Page(head : bytes, body : bytes, made : i64, until : i64)
+
+type State =
+  State(
+    path : bytes,
+    config : config.Config,
+    doors : [Door],
+    conns : [Conn],
+    checks : [Check],
+    servers : map.Map(bytes, Server),
+    pages : map.Map(bytes, Page),
+    kept : i64,
+    counts : map.Map(bytes, i64),
+    turn : i64,
+    now : i64,
+    ends : Option(i64)
+  )
+
+# A connection from a browser. `input` has come and isn't used yet, `output` still has to go out, and `body` is what is
+# still to come of the request. `seen` is when something last happened, and `began` when the request did.
+type Conn =
+  Conn(
+    stream : io.Stream,
+    peer : bytes,
+    listen : config.Listen,
+    input : bytes,
+    output : bytes,
+    body : http.Body,
+    work : Work,
+    seen : i64,
+    began : i64,
+    ask : Ask,
+    status : i32,
+    sent : i64,
+    via : bytes,
+    last : bool
+  )
+
+# What is being asked for
+type Ask = Ask(method : bytes, target : bytes, path : bytes, old : bool, headers : [(bytes, bytes)], site : bytes)
+
+# `Ending` has only the output left.
+type Work = Idle | Ending | Sending(io.Stream, i64) | Passing(Up)
+
+# The connection to another server that a request went to. `body` is what is still to come of the answer, once its head
+# is there. In a `tunnel` both sides can send anything, after `Upgrade`.
+type Up =
+  Up(
+    stream : io.Stream,
+    server : bytes,
+    connected : bool,
+    input : bytes,
+    output : bytes,
+    body : Option(http.Body),
+    tunnel : bool,
+    pool : config.Pool,
+    tried : [bytes],
+    keep : Option(Page)
+  )
+
+# Asks a server whether it is well.
+type Check = Check(server : bytes, stream : io.Stream, sent : bool, input : bytes, until : i64)
+
+second : i64
+second = 1000
+
+# Connections at the same time
+most : i32
+most = 1000
+
+# How much can wait to go out before no more is taken in
+full : i32
+full = 65536
+
+# How long a connection may do nothing, and another server may take to accept one
+patience : i64
+patience = 60000
+
+connect_patience : i64
+connect_patience = 5000
+
+# How many bytes of answers are kept, and how long one can be
+most_kept : i64
+most_kept = 16777216
+
+longest_kept : i32
+longest_kept = 1048576
+
+main!(args) =
+  match args
+    ["-t"] -> test!(config.usual)
+    ["-t", path] -> test!(path)
+    [] -> start!(config.usual)
+    [path] if slice(path, 0, 1) != "-" -> start!(path)
+    _ -> tool.usage!("web [-t] [FILE]")
+
+test! : bytes -> i32
+test!(path) =
+  match config.read!(path)
+    Error(why) -> tool.fail!("web", path, why)
+    Ok(_) ->
+      io.print!(path ++ " is valid\n")
+      0
+
+start! : bytes -> i32
+start!(path) =
+  match config.read!(path)
+    Error(why) -> tool.fail!("web", path, why)
+    Ok(settings) ->
+      match open!(settings.listens, [], [])
+        Error(why) -> tool.fail!("web", path, why)
+        Ok(doors) ->
+          signals = system.take_signals!
+          ports = list.map(settings.listens, l => bytes.from_int(i64(l.port)))
+          io.print!("{\"event\":\"start\",\"ports\":[" ++ bytes.join(ports, ",") ++ "]}\n")
+          serve!(State(path, settings, doors, [], [], map.empty, map.empty, 0, map.empty, 0, now!, None), signals)
+
+now! : i64
+now! = time.timer! / 1000000
+
+# Opens the ports, but for those that are open already.
+open! : ([config.Listen], [Door], [Door]) -> Result([Door])
+open!([], _, out) = Ok(out)
+open!([listen, ..rest], old, out) =
+  port =
+    match list.find(old, d => d.listen.port == listen.port)
+      Some(door) -> Ok(door.port)
+      None -> system.open_port!(listen.port)
+  match (port, proof!(listen))
+    (Error(why), _) -> Error("Port " ++ bytes.from_int(i64(listen.port)) ++ ": " ++ why)
+    (_, Error(why)) -> Error(why)
+    (Ok(at), Ok(proof)) -> open!(rest, old, out ++ [Door(at, listen, proof)])
+
+proof! : config.Listen -> Result(Option((bytes, bytes)))
+proof!(listen) =
+  if listen.certificates == "" then
+    Ok(None)
+  else
+    match (file.read!(listen.certificates), file.read!(listen.key))
+      (Error(why), _) -> Error(listen.certificates ++ ": " ++ why)
+      (_, Error(why)) -> Error(listen.key ++ ": " ++ why)
+      (Ok(certificates), Ok(key)) -> Ok(Some((certificates, key)))
+
+# --- going round
+
+serve! : (State, io.Stream) -> i32
+serve!(state, signals) =
+  if state.ends != None and state.conns == [] then
+    io.print!("{\"event\":\"end\"}\n")
+    0
+  else
+    doors = if state.ends == None and len(state.conns) < most then list.map(state.doors, d => system.Connects(d.port)) else []
+    conns = list.fold(state.conns, [], (out, c) => out ++ wants(c))
+    checks = list.map(state.checks, c => if c.sent then system.Reads(c.stream) else system.Writes(c.stream))
+    ready = system.any_ready!([system.Reads(signals)] ++ doors ++ conns ++ checks, 500)
+    now = now!
+    here = State(now = now, ..state)
+    told = if is_ready(ready, system.Reads(signals)) then signalled!(here, signals) else here
+    welcomed = list.fold!(told.doors, told, (s, d) => if is_ready(ready, system.Connects(d.port)) and s.ends == None then welcome!(s, d) else s)
+    served = list.fold!(welcomed.conns, State(conns = [], ..welcomed), (s, c) => served!(s, c, ready))
+    serve!(look_after!(served, ready), signals)
+
+is_ready : ([i32], system.Event) -> bool
+is_ready(ready, event) = list.contains(ready, system.event_number(event))
+
+# What a connection waits for
+wants : Conn -> [system.Event]
+wants(c) =
+  output = if c.output == "" then [] else [system.Writes(c.stream)]
+  match c.work
+    Idle -> if c.output == "" then [system.Reads(c.stream)] else output
+    Ending | Sending(_, _) -> output
+    Passing(up) ->
+      room = len(up.output) < full
+      more = room and (up.tunnel or c.body != http.Finished and c.input == "")
+      (if more then [system.Reads(c.stream)] else [])
+        ++ (if len(c.output) < full and up.connected then [system.Reads(up.stream)] else [])
+        ++ (if up.output != "" or not up.connected then [system.Writes(up.stream)] else [])
+        ++ output
+
+signalled! : (State, io.Stream) -> State
+signalled!(state, signals) =
+  match io.read!(signals)
+    Ok([1, ..]) -> again!(state)
+    Ok([2, ..]) | Ok([15, ..]) ->
+      list.each!(state.doors, d => system.close_port!(d.port))
+      io.print!("{\"event\":\"stop\",\"connections\":" ++ bytes.from_int(i64(len(state.conns))) ++ "}\n")
+      # Those that wait for the next request have nothing to lose.
+      busy = list.fold!(state.conns, [], (out, c) => if c.work == Idle and c.input == "" and c.output == "" then closed!(out, c) else out ++ [Conn(last = true, ..c)])
+      State(doors = [], conns = busy, ends = Some(state.now + 30 * second), ..state)
+    _ -> state
+
+closed! : (a, Conn) -> a
+closed!(out, c) =
+  io.close!(c.stream)
+  out
+
+# Reads the settings again. Connections go on, and so do the old settings if the new ones have a mistake.
+again! : State -> State
+again!(state) =
+  opened =
+    match config.read!(state.path)
+      Error(why) -> Error(why)
+      Ok(settings) ->
+        match open!(settings.listens, state.doors, [])
+          Error(why) -> Error(why)
+          Ok(doors) -> Ok((settings, doors))
+  match opened
+    Error(why) ->
+      io.print!("{\"event\":\"reload\",\"problem\":" ++ quoted(why) ++ "}\n")
+      state
+    Ok((settings, doors)) ->
+      list.each!(state.doors, d =>
+        if list.any(doors, new => new.listen.port == d.listen.port) then () else system.close_port!(d.port))
+      io.print!("{\"event\":\"reload\"}\n")
+      # What was known about servers and answers can be wrong with the new settings.
+      State(config = settings, doors = doors, servers = map.empty, pages = map.empty, kept = 0, ..state)
+
+welcome! : (State, Door) -> State
+welcome!(state, door) =
+  # More than `most` wait until there is room.
+  match if len(state.conns) < most then system.next_now!(door.port) else None
+    None -> state
+    # More than this wait until there is room.
+    Some(stream) if len(state.conns) >= most ->
+      io.close!(stream)
+      state
+    Some(stream) ->
+      secured =
+        match door.proof
+          None -> Ok(())
+          Some((certificates, key)) -> system.secure_as!(stream, certificates, key)
+      match secured
+        Error(why) ->
+          io.close!(stream)
+          io.print!("{\"event\":\"certificate\",\"problem\":" ++ quoted(why) ++ "}\n")
+          state
+        Ok(_) ->
+          conn =
+            Conn(
+              stream, system.peer_of!(stream), door.listen, "", "", http.Finished, Idle, state.now, state.now, nothing, 0, 0, "", false
+            )
+          # Several can wait.
+          welcome!(State(conns = state.conns ++ [conn], ..state), door)
+
+nothing : Ask
+nothing = Ask("", "", "", false, [], "")
+
+# --- one connection
+
+# Does what can be done for a connection, and keeps it if it goes on.
+served! : (State, Conn, [i32]) -> State
+served!(state, conn, ready) =
+  events = wants(conn)
+  if not list.any(events, e => is_ready(ready, e)) then
+    waited!(state, conn)
+  else
+    match flushed!(Conn(seen = state.now, ..conn))
+      Error(_) -> gone!(state, conn)
+      Ok(c) ->
+        reads = list.contains(events, system.Reads(c.stream)) and is_ready(ready, system.Reads(c.stream))
+        match if reads then taken!(c) else Ok(c)
+          Error(_) -> gone!(state, conn)
+          Ok(next) -> step!(state, next, ready)
+
+taken! : Conn -> Result(Conn)
+taken!(c) =
+  match io.read!(c.stream)
+    Ok("") -> Error("The connection has ended")
+    Ok(piece) -> Ok(Conn(input = c.input ++ piece, began = if c.work == Idle and c.input == "" then c.seen else c.began, ..c))
+    Error(why) if why == later -> Ok(c)
+    Error(why) -> Error(why)
+
+later : bytes
+later = "Resource temporarily unavailable"
+
+# Writes what fits.
+flushed! : Conn -> Result(Conn)
+flushed!(c) =
+  if c.output == "" then
+    Ok(c)
+  else
+    match system.write_some!(c.stream, c.output)
+      Error(why) -> Error(why)
+      Ok(n) -> Ok(Conn(output = slice(c.output, n, len(c.output)), sent = c.sent + i64(n), ..c))
+
+# The connection ended in the middle of something, or nothing has happened for too long.
+gone! : (State, Conn) -> State
+gone!(state, c) =
+  after = if c.work == Idle then state else noted!(state, Conn(status = if c.status == 0 then 499 else c.status, ..c))
+  match c.work
+    Passing(up) -> io.close!(up.stream)
+    Sending(source, _) -> io.close!(source)
+    _ -> ()
+  io.close!(c.stream)
+  after
+
+waited! : (State, Conn) -> State
+waited!(state, c) =
+  idle = state.now - c.seen
+  match c.work
+    # Slow heads would use up the connections.
+    Idle if c.input != "" and state.now - c.began > 20 * second -> step!(state, refused(Conn(last = true, ..c), 408), [])
+    Passing(up) if not up.connected and idle > connect_patience -> failed!(state, c, up)
+    Passing(up) if up.body == None and idle > patience ->
+      io.close!(up.stream)
+      step!(state, refused(c, 504), [])
+    Passing(up) if up.tunnel and idle < 10 * patience -> State(conns = state.conns ++ [c], ..state)
+    _ -> if idle > patience then gone!(state, c) else State(conns = state.conns ++ [c], ..state)
+
+step! : (State, Conn, [i32]) -> State
+step!(state, c, ready) =
+  match c.work
+    Idle ->
+      match http.head(c.input)
+        http.Unfinished -> State(conns = state.conns ++ [c], ..state)
+        http.Broken -> step!(state, refused(Conn(last = true, input = "", ..c), 400), [])
+        http.Found(head) -> asked!(state, Conn(input = slice(c.input, head.size, len(c.input)), status = 0, sent = 0, via = "", ..c), head)
+    Sending(source, left) if c.output == "" and left > 0 ->
+      match io.read_at_most!(source, i32(min(left, i64(full))))
+        Ok(piece) if piece != "" -> pushed!(state, Conn(output = piece, work = Sending(source, left - i64(len(piece))), ..c), ready)
+        # The file has become shorter, and the browser was told a longer length.
+        _ -> gone!(state, c)
+    Sending(source, 0) ->
+      io.close!(source)
+      step!(state, Conn(work = Ending, ..c), ready)
+    Sending(_, _) -> State(conns = state.conns ++ [c], ..state)
+    Ending ->
+      if c.output != "" then
+        pushed!(state, c, [])
+      else
+        after = noted!(state, c)
+        if c.last or c.body != http.Finished then
+          io.close!(c.stream)
+          after
+        else
+          # The next request can be there already.
+          step!(after, Conn(work = Idle, began = state.now, ..c), [])
+    Passing(up) -> passed!(state, c, up, ready)
+
+# Tries to write at once, which saves going round again.
+pushed! : (State, Conn, [i32]) -> State
+pushed!(state, c, ready) =
+  match flushed!(c)
+    Error(_) -> gone!(state, c)
+    Ok(next) ->
+      if next.output == "" then step!(state, next, ready) else State(conns = state.conns ++ [next], ..state)
+
+# --- what is asked for
+
+asked! : (State, Conn, http.Head) -> State
+asked!(state, c, head) =
+  body = http.body(head.headers, http.Finished)
+  match bytes.split(head.first, ' ')
+    [method, target, version] if (version == "HTTP/1.1" or version == "HTTP/1.0") and body != http.Wrong and method != "" ->
+      hosts = list.filter(head.headers, ((name, _)) => name == "host")
+      old = version == "HTTP/1.0"
+      (named, rest) = without_server(target)
+      site = config.host_name(if named != "" then named else http.header(hosts, "host"))
+      path =
+        match bytes.find(rest, '?')
+          Some(at) -> slice(rest, 0, at)
+          None -> rest
+      how = http.header(head.headers, "connection")
+      last = c.last or http.has_word(how, "close") or old and not http.has_word(how, "keep-alive")
+      here = Conn(ask = Ask(method, rest, path, old, head.headers, site), body = body, last = last, ..c)
+      if len(hosts) > 1 or hosts == [] and not old or not bytes.starts_with(path, "/") then
+        step!(state, refused(Conn(last = true, ..here), 400), [])
+      else if c.listen.metrics then
+        metrics!(state, here)
+      else
+        match config.route(state.config, site, path)
+          None -> step!(state, refused(here, 404), [])
+          Some(config.Route(place, config.Files(folder))) -> files!(state, here, place, folder)
+          Some(config.Route(place, config.Redirect(to))) ->
+            rest_of = slice(rest, len(place), len(rest))
+            step!(state, plain(here, 308, [("Location", to ++ rest_of)], ""), [])
+          Some(config.Route(_, config.Proxy(pool))) -> proxied!(state, here, pool)
+    _ -> step!(state, refused(Conn(last = true, ask = Ask("-", "", "", false, [], ""), ..c), 400), [])
+
+# A request to a proxy has a whole address. Gives the name of the server in it and the path.
+without_server : bytes -> (bytes, bytes)
+without_server(target) =
+  if bytes.starts_with(target, "http://") then
+    rest = slice(target, 7, len(target))
+    match bytes.find(rest, '/')
+      Some(at) -> (slice(rest, 0, at), slice(rest, at, len(rest)))
+      None -> (rest, "/")
+  else
+    ("", target)
+
+# The answer with a status and nothing more than its name
+refused : (Conn, i32) -> Conn
+refused(c, status) = plain(c, status, [], bytes.from_int(i64(status)) ++ " " ++ http.reason(status) ++ "\n")
+
+plain : (Conn, i32, [(bytes, bytes)], bytes) -> Conn
+plain(c, status, headers, text) =
+  all = headers ++ [("Content-Type", "text/plain; charset=utf-8")]
+  started = answer(c, status, all, i64(len(text)))
+  Conn(output = started.output ++ (if c.ask.method == "HEAD" then "" else text), work = Ending, ..started)
+
+# Adds the head of an answer to the output.
+answer : (Conn, i32, [(bytes, bytes)], i64) -> Conn
+answer(c, status, headers, size) =
+  # Contents of a request that nobody reads are in the way of the next one.
+  last = c.last or c.body != http.Finished
+  length = if status == 304 then [] else [("Content-Length", bytes.from_int(size))]
+  all = headers ++ length ++ (if last then [("Connection", "close")] else if c.ask.old then [("Connection", "keep-alive")] else [])
+  Conn(output = c.output ++ "HTTP/1.1 " ++ bytes.from_int(i64(status)) ++ " " ++ http.reason(status) ++ "\r\n" ++ lines(all) ++ "\r\n", status = status, last = last, ..c)
+
+lines : [(bytes, bytes)] -> bytes
+lines(headers) = list.fold(headers, "", (out, (name, value)) => out ++ name ++ ": " ++ value ++ "\r\n")
+
+# --- files
+
+files! : (State, Conn, bytes, bytes) -> State
+files!(state, c, place, folder) =
+  if c.ask.method != "GET" and c.ask.method != "HEAD" then
+    step!(state, plain(c, 405, [("Allow", "GET, HEAD")], "405 Method Not Allowed\n"), [])
+  else
+    match http.decoded(slice(c.ask.path, len(place), len(c.ask.path)))
+      Some(rest) if not is_hidden(rest) ->
+        path = folder ++ "/" ++ rest
+        if file.is_folder!(path) then
+          if bytes.ends_with(c.ask.path, "/") then file!(state, c, file.inside(path, "index.html"))
+          else step!(state, plain(c, 308, [("Location", c.ask.path ++ "/")], ""), [])
+        else
+          file!(state, c, path)
+      _ -> step!(state, refused(c, 404), [])
+
+# Names that start with a dot aren't for others, and `..` leads out of the folder.
+is_hidden : bytes -> bool
+is_hidden(path) = list.any(bytes.split(path, '/'), part => bytes.starts_with(part, ".") and part != ".well-known")
+
+file! : (State, Conn, bytes) -> State
+file!(state, c, path) =
+  (name, coding) = smaller!(path, http.header(c.ask.headers, "accept-encoding"))
+  match (file.info!(name), file.open!(name))
+    (Ok(info), Ok(source)) if info.kind == file.File ->
+      tag = "\"" ++ bytes.from_int(info.modified / 1000) ++ "-" ++ bytes.from_int(info.size) ++ (if coding == "" then "" else "-" ++ coding) ++ "\""
+      headers =
+        [("Content-Type", http.kind_of(path)), ("ETag", tag), ("Vary", "Accept-Encoding"), ("Accept-Ranges", "bytes")]
+          ++ (if coding == "" then [] else [("Content-Encoding", coding)])
+      asked = http.header(c.ask.headers, "range")
+      condition = http.header(c.ask.headers, "if-range")
+      if same_tag(http.header(c.ask.headers, "if-none-match"), tag) then
+        io.close!(source)
+        step!(state, Conn(work = Ending, ..answer(c, 304, headers, 0)), [])
+      else
+        match if condition == "" or condition == tag then range(asked, info.size) else Whole
+          Impossible ->
+            io.close!(source)
+            step!(state, plain(c, 416, [("Content-Range", "bytes */" ++ bytes.from_int(info.size))], ""), [])
+          Whole -> sent!(state, answer(c, 200, headers, info.size), source, 0, info.size)
+          Part(from, to) ->
+            about = "bytes " ++ bytes.from_int(from) ++ "-" ++ bytes.from_int(to - 1) ++ "/" ++ bytes.from_int(info.size)
+            sent!(state, answer(c, 206, headers ++ [("Content-Range", about)], to - from), source, from, to - from)
+    (_, Ok(source)) ->
+      io.close!(source)
+      step!(state, refused(c, 404), [])
+    (_, Error("Permission denied")) -> step!(state, refused(c, 403), [])
+    _ -> step!(state, refused(c, 404), [])
+
+sent! : (State, Conn, io.Stream, i64, i64) -> State
+sent!(state, c, source, from, size) =
+  if c.ask.method == "HEAD" or size == 0 then
+    io.close!(source)
+    pushed!(state, Conn(work = Ending, ..c), [])
+  else
+    _ = if from == 0 then Ok(()) else io.seek!(source, from)
+    # The first piece goes with the head.
+    match io.read_at_most!(source, i32(min(size, i64(full))))
+      Ok(piece) -> pushed!(state, Conn(output = c.output ++ piece, work = Sending(source, size - i64(len(piece))), ..c), [])
+      Error(_) -> gone!(state, Conn(work = Sending(source, size), ..c))
+
+# `page.html.br` or `page.html.gz`, if there is such a file and the browser can use it
+smaller! : (bytes, bytes) -> (bytes, bytes)
+smaller!(path, accepted) =
+  if http.has_word(accepted, "br") and file.exists!(path ++ ".br") then (path ++ ".br", "br")
+  else if http.has_word(accepted, "gzip") and file.exists!(path ++ ".gz") then (path ++ ".gz", "gzip")
+  else (path, "")
+
+same_tag : (bytes, bytes) -> bool
+same_tag(known, tag) =
+  list.any(bytes.split(known, ','), one =>
+    given = bytes.trim(one)
+    given == tag or given == "W/" ++ tag or given == "*")
+
+type Range = Whole | Part(i64, i64) | Impossible
+
+# `bytes=5-9`, `bytes=5-` or `bytes=-5`. Several at once are allowed to be answered with everything.
+range : (bytes, i64) -> Range
+range(text, size) =
+  if not bytes.starts_with(text, "bytes=") then
+    Whole
+  else
+    match list.map(bytes.split(slice(text, 6, len(text)), '-'), bytes.trim)
+      ["", last] ->
+        match bytes.to_int(last)
+          Some(0) -> Impossible
+          Some(n) if n > 0 -> if size == 0 then Impossible else Part(max(size - n, 0), size)
+          _ -> Whole
+      [first, last] ->
+        match (bytes.to_int(first), if last == "" then Some(size - 1) else bytes.to_int(last))
+          (Some(from), Some(to)) if from >= 0 and (last == "" or to >= from) ->
+            if from >= size then Impossible else Part(from, min(to + 1, size))
+          _ -> Whole
+      _ -> Whole
+
+# --- other servers
+
+proxied! : (State, Conn, config.Pool) -> State
+proxied!(state, c, pool) =
+  key = page_key(c)
+  cacheable = c.ask.method == "GET" and not c.ask.old and list.all(["authorization", "cookie", "range", "upgrade"], name => http.header(c.ask.headers, name) == "")
+  match if cacheable then map.get(state.pages, key) else None
+    Some(page) if page.until > state.now and not http.has_word(http.header(c.ask.headers, "cache-control"), "no-cache") ->
+      age = "Age: " ++ bytes.from_int((state.now - page.made) / second) ++ "\r\nX-Cache: hit\r\n"
+      close = if c.last then "Connection: close\r\n" else ""
+      hit = counted(state, "web_cache_hits_total", 1)
+      pushed!(hit, Conn(output = c.output ++ page.head ++ age ++ close ++ "\r\n" ++ page.body, work = Ending, status = 200, via = "cache", ..c), [])
+    _ -> connected!(state, c, pool, [], cacheable)
+
+# Goes to the server that is up and has the fewest requests, or the next one of those with as few.
+connected! : (State, Conn, config.Pool, [bytes], bool) -> State
+connected!(state, c, pool, tried, cacheable) =
+  left = list.filter(pool.servers, s => not list.contains(tried, s))
+  up = list.filter(left, s => known(state, s).up or known(state, s).again <= state.now)
+  # If all are down, the next check may just not have come yet.
+  candidates = if up == [] and tried == [] then left else up
+  match candidates
+    [] -> step!(state, refused(c, if tried == [] then 503 else 502), [])
+    [first, ..others] ->
+      best = list.fold(others, first, (a, b) =>
+        (x, y) = (load(state, a), load(state, b))
+        if y < x or y == x and known(state, b).turn < known(state, a).turn then b else a)
+      turned = State(servers = map.set(state.servers, best, Server(turn = state.turn, ..known(state, best))), turn = state.turn + 1, ..state)
+      (name, port) = config.address(best)
+      match system.start_connect!(name, port)
+        Error(_) -> connected!(down!(turned, best, pool), c, pool, tried ++ [best], cacheable)
+        Ok(stream) ->
+          keep = if cacheable then Some(Page("", "", 0, 0)) else None
+          upgrade = http.header(c.ask.headers, "upgrade") != ""
+          up_now = Up(stream, best, false, "", request(c, upgrade), None, false, pool, tried ++ [best], keep)
+          State(conns = turned.conns ++ [Conn(work = Passing(up_now), via = best, seen = state.now, ..c)], ..turned)
+
+known : (State, bytes) -> Server
+known(state, name) = map.get_or(state.servers, name, new_server)
+
+# How many requests a server has now
+load : (State, bytes) -> i32
+load(state, name) = list.fold(state.conns, 0, (n, c) => if c.via == name then n + 1 else n)
+
+new_server : Server
+new_server = Server(true, 0, -1)
+
+# The head of the request as the other server gets it
+request : (Conn, bool) -> bytes
+request(c, upgrade) =
+  old = list.filter(c.ask.headers, ((name, _)) => not for_one_connection(name) and not list.contains(forwarded, name))
+  before = http.header(c.ask.headers, "x-forwarded-for")
+  added =
+    [
+      ("x-forwarded-for", if before == "" then c.peer else before ++ ", " ++ c.peer),
+      ("x-forwarded-proto", if c.listen.certificates == "" then "http" else "https"),
+      ("x-forwarded-host", c.ask.site)
+    ]
+  how = if upgrade then [("connection", "upgrade"), ("upgrade", http.header(c.ask.headers, "upgrade"))] else [("connection", "close")]
+  c.ask.method ++ " " ++ c.ask.target ++ (if c.ask.old then " HTTP/1.0\r\n" else " HTTP/1.1\r\n") ++ lines(old ++ added ++ how) ++ "\r\n"
+
+forwarded : [bytes]
+forwarded = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
+
+for_one_connection : bytes -> bool
+for_one_connection(name) =
+  list.contains(["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "upgrade"], name)
+
+# The server can't be reached. Nothing of the request has gone to it, so another one can have it.
+failed! : (State, Conn, Up) -> State
+failed!(state, c, up) =
+  io.close!(up.stream)
+  connected!(down!(state, up.server, up.pool), Conn(via = "", ..c), up.pool, up.tried, up.keep != None)
+
+down! : (State, bytes, config.Pool) -> State
+down!(state, name, pool) =
+  before = map.get_or(state.servers, name, new_server)
+  if before.up then io.print!("{\"event\":\"down\",\"server\":" ++ quoted(name) ++ "}\n") else ()
+  # Without checks it gets a request again after a while, to see whether it works.
+  again = if pool.health == "" then state.now + 5 * second else state.now + 1000000000 * second
+  State(servers = map.set(state.servers, name, Server(up = false, again = again, ..before)), ..state)
+
+up! : (State, bytes) -> State
+up!(state, name) =
+  before = map.get_or(state.servers, name, new_server)
+  if before.up then
+    state
+  else
+    io.print!("{\"event\":\"up\",\"server\":" ++ quoted(name) ++ "}\n")
+    State(servers = map.set(state.servers, name, Server(up = true, ..before)), ..state)
+
+# Moves what there is between the browser and the other server.
+passed! : (State, Conn, Up, [i32]) -> State
+passed!(state, c, up, ready) =
+  writes = is_ready(ready, system.Writes(up.stream))
+  # The contents of the request that have come
+  (n, body) = if up.tunnel then (len(c.input), c.body) else http.pass(c.body, c.input)
+  output = up.output ++ slice(c.input, 0, n)
+  here = Conn(input = slice(c.input, n, len(c.input)), body = body, ..c)
+  match if writes and output != "" then system.write_some!(up.stream, output) else Ok(0)
+    Error(_) if not up.connected -> failed!(state, c, up)
+    # It may have answered before it read everything.
+    Error(_) if up.body == None and not is_ready(ready, system.Reads(up.stream)) and up.input == "" -> broken!(state, here, up)
+    written ->
+      sent =
+        match written
+          Ok(m) -> slice(output, m, len(output))
+          Error(_) -> ""
+      now_up = Up(connected = up.connected or writes, output = sent, ..up)
+      after = if writes and not up.connected and up.pool.health == "" then up!(state, up.server) else state
+      if up.connected and is_ready(ready, system.Reads(up.stream)) then
+        match io.read!(up.stream)
+          Ok("") -> server_ended!(after, here, now_up)
+          Ok(piece) -> answered!(after, here, Up(input = now_up.input ++ piece, ..now_up))
+          Error(why) if why == later -> answered!(after, here, now_up)
+          Error(_) -> server_ended!(after, here, now_up)
+      else
+        State(conns = after.conns ++ [Conn(work = Passing(now_up), ..here)], ..after)
+
+server_ended! : (State, Conn, Up) -> State
+server_ended!(state, c, up) =
+  match up.body
+    Some(http.UntilEnd) -> done!(state, c, up)
+    _ -> broken!(state, c, up)
+
+# The server didn't answer as it should.
+broken! : (State, Conn, Up) -> State
+broken!(state, c, up) =
+  if up.body == None then
+    io.close!(up.stream)
+    step!(state, refused(c, 502), [])
+  else
+    gone!(state, Conn(work = Passing(up), ..c))
+
+done! : (State, Conn, Up) -> State
+done!(state, c, up) =
+  io.close!(up.stream)
+  match up.keep
+    Some(page) if page.until > state.now and up.body == Some(http.Finished) ->
+      step!(kept(state, page_key(c), page), Conn(work = Ending, ..c), [])
+    _ -> step!(state, Conn(work = Ending, ..c), [])
+
+answered! : (State, Conn, Up) -> State
+answered!(state, c, up) =
+  match up.body
+    None ->
+      match http.head(up.input)
+        http.Unfinished -> State(conns = state.conns ++ [Conn(work = Passing(up), ..c)], ..state)
+        http.Broken -> broken!(state, c, up)
+        http.Found(head) ->
+          status = i32(or_zero(bytes.to_int(slice(head.first, 9, 12))))
+          rest = Up(input = slice(up.input, head.size, len(up.input)), ..up)
+          if not bytes.starts_with(head.first, "HTTP/1.") or status < 100 then broken!(state, c, up)
+          else if status > 101 and status < 200 or status == 100 then
+            # Such as `100 Continue`: the real answer comes after it.
+            answered!(state, Conn(output = c.output ++ slice(up.input, 0, head.size), ..c), rest)
+          else
+            begun!(state, c, rest, head, status)
+    Some(body) ->
+      (n, after) = if up.tunnel then (len(up.input), body) else http.pass(body, up.input)
+      piece = slice(up.input, 0, n)
+      keep =
+        match up.keep
+          Some(page) if len(page.body) + n <= longest_kept -> Some(Page(body = page.body ++ piece, ..page))
+          _ -> None
+      next = Conn(output = c.output ++ piece, ..c)
+      now_up = Up(input = slice(up.input, n, len(up.input)), body = Some(after), keep = keep, ..up)
+      match after
+        http.Finished if not up.tunnel -> done!(state, next, now_up)
+        http.Wrong -> broken!(state, next, now_up)
+        _ ->
+          match flushed!(next)
+            Error(_) -> gone!(state, Conn(work = Passing(now_up), ..next))
+            Ok(c2) -> State(conns = state.conns ++ [Conn(work = Passing(now_up), ..c2)], ..state)
+
+or_zero : Option(i64) -> i64
+or_zero(Some(n)) = n
+or_zero(None) = 0
+
+begun! : (State, Conn, Up, http.Head, i32) -> State
+begun!(state, c, up, head, status) =
+  tunnel = status == 101
+  empty = c.ask.method == "HEAD" or status == 204 or status == 304
+  body = if tunnel then http.UntilEnd else if empty then http.Finished else http.body(head.headers, http.UntilEnd)
+  headers = list.filter(head.headers, ((name, _)) => not for_one_connection(name))
+  last = c.last or body == http.UntilEnd or c.body != http.Finished
+  how =
+    if tunnel then [("connection", "upgrade"), ("upgrade", http.header(head.headers, "upgrade"))]
+    else if last then [("connection", "close")]
+    else if c.ask.old then [("connection", "keep-alive")]
+    else []
+  first = "HTTP/1.1" ++ slice(head.first, 8, len(head.first)) ++ "\r\n"
+  good = good_for(headers, up.pool.cache)
+  vary = bytes.lower(http.header(headers, "vary"))
+  keep =
+    if up.keep != None and status == 200 and good > 0 and (vary == "" or vary == "accept-encoding") and body != http.UntilEnd and http.header(headers, "set-cookie") == "" then
+      Some(Page(first ++ lines(headers), "", state.now, state.now + good * second))
+    else
+      None
+  next = Conn(output = c.output ++ first ++ lines(headers ++ how) ++ "\r\n", status = status, last = last, ..c)
+  if tunnel then
+    # The browser may have sent something already.
+    answered!(state, Conn(input = "", ..next), Up(body = Some(body), tunnel = true, keep = None, output = up.output ++ c.input, ..up))
+  else
+    answered!(state, next, Up(body = Some(body), keep = keep, ..up))
+
+# For how many seconds an answer can be kept: what it says, or otherwise what the settings say
+good_for : ([(bytes, bytes)], i64) -> i64
+good_for(headers, otherwise) =
+  says = list.map(bytes.split(bytes.lower(http.header(headers, "cache-control")), ','), bytes.trim)
+  if list.any(says, part => list.contains(["no-store", "no-cache", "private"], part)) then 0
+  else if age(says, "s-maxage=") >= 0 then age(says, "s-maxage=")
+  else if age(says, "max-age=") >= 0 then age(says, "max-age=")
+  else otherwise
+
+# Another server can give a compressed answer to those that can read it.
+page_key : Conn -> bytes
+page_key(c) =
+  bytes.join([if c.listen.certificates == "" then "http" else "https", c.ask.site, c.ask.target, http.header(c.ask.headers, "accept-encoding")], " ")
+
+age : ([bytes], bytes) -> i64
+age(says, name) =
+  list.fold(says, -1, (n, part) => if bytes.starts_with(part, name) then or_zero(bytes.to_int(slice(part, len(name), len(part)))) else n)
+
+size_of : Page -> i64
+size_of(page) = i64(len(page.head) + len(page.body))
+
+kept : (State, bytes, Page) -> State
+kept(state, key, page) =
+  before =
+    match map.get(state.pages, key)
+      Some(old) -> size_of(old)
+      None -> 0
+  total = state.kept - before + size_of(page)
+  if total <= most_kept then
+    State(pages = map.set(state.pages, key, page), kept = total, ..state)
+  else
+    # First those that are too old go, and if that isn't enough all of them.
+    fresh = map.fold(state.pages, map.empty, (out, k, p) => if p.until > state.now and k != key then map.set(out, k, p) else out)
+    left = map.fold(fresh, 0, (n, _, p) => n + size_of(p))
+    if left + size_of(page) <= most_kept then State(pages = map.set(fresh, key, page), kept = left + size_of(page), ..state)
+    else State(pages = map.set(map.empty, key, page), kept = size_of(page), ..state)
+
+# --- checks of the other servers
+
+look_after! : (State, [i32]) -> State
+look_after!(state, ready) =
+  checked = list.fold!(state.checks, State(checks = [], ..state), (s, check) => checked!(s, check, ready))
+  finished =
+    match checked.ends
+      Some(at) if at < checked.now -> State(conns = list.fold!(checked.conns, [], closed!), ..checked)
+      _ -> checked
+  list.fold!(config.pools(state.config), finished, (s, pool) =>
+    if pool.health == "" then s else list.fold!(pool.servers, s, (t, server) => start_check!(t, server, pool.health)))
+
+start_check! : (State, bytes, bytes) -> State
+start_check!(state, name, path) =
+  key = "check " ++ name
+  before = map.get_or(state.servers, key, Server(true, 0, 0))
+  if before.again > state.now or list.any(state.checks, c => c.server == name) then
+    state
+  else
+    next = State(servers = map.set(state.servers, key, Server(again = state.now + 5 * second, ..before)), ..state)
+    (address, port) = config.address(name)
+    match system.start_connect!(address, port)
+      Error(_) -> unwell!(next, name)
+      Ok(stream) -> State(checks = next.checks ++ [Check(name, stream, false, path, state.now + 3 * second)], ..next)
+
+unwell! : (State, bytes) -> State
+unwell!(state, name) = down!(state, name, config.Pool([], "checked", 0))
+
+# Until the question is sent, `input` is the path to ask for.
+checked! : (State, Check, [i32]) -> State
+checked!(state, check, ready) =
+  if not check.sent and is_ready(ready, system.Writes(check.stream)) then
+    question = "GET " ++ check.input ++ " HTTP/1.1\r\nHost: " ++ check.server ++ "\r\nUser-Agent: MuruOS\r\nConnection: close\r\n\r\n"
+    match system.write_some!(check.stream, question)
+      Ok(n) if n == len(question) -> State(checks = state.checks ++ [Check(sent = true, input = "", ..check)], ..state)
+      _ ->
+        io.close!(check.stream)
+        unwell!(state, check.server)
+  else if check.sent and is_ready(ready, system.Reads(check.stream)) then
+    match io.read!(check.stream)
+      Ok(piece) if piece != "" and len(check.input ++ piece) < 12 ->
+        State(checks = state.checks ++ [Check(input = check.input ++ piece, ..check)], ..state)
+      Ok(piece) ->
+        io.close!(check.stream)
+        status = or_zero(bytes.to_int(slice(check.input ++ piece, 9, 12)))
+        if status >= 200 and status < 400 then up!(state, check.server) else unwell!(state, check.server)
+      Error(_) ->
+        io.close!(check.stream)
+        unwell!(state, check.server)
+  else if check.until < state.now then
+    io.close!(check.stream)
+    unwell!(state, check.server)
+  else
+    State(checks = state.checks ++ [check], ..state)
+
+# --- what others can see of it
+
+counted : (State, bytes, i64) -> State
+counted(state, name, n) = State(counts = map.update(state.counts, name, 0, old => old + n), ..state)
+
+# Writes a line about a request, and counts it.
+noted! : (State, Conn) -> State
+noted!(state, c) =
+  if c.listen.metrics then
+    state
+  else
+    milliseconds = state.now - c.began
+    status = bytes.from_int(i64(c.status))
+    size = bytes.from_int(c.sent)
+    texts = [("time", timestamp(time.now!)), ("client", c.peer), ("method", c.ask.method), ("host", c.ask.site), ("path", c.ask.target), ("via", c.via)]
+    parts = list.map(texts, ((name, value)) => quoted(name) ++ ":" ++ quoted(value))
+    numbers = [("status", status), ("bytes", size), ("ms", bytes.from_int(milliseconds))]
+    io.print!("{" ++ bytes.join(parts ++ list.map(numbers, ((name, value)) => quoted(name) ++ ":" ++ value), ",") ++ "}\n")
+    counted(counted(counted(state, "web_requests_total{status=\"" ++ status ++ "\"}", 1), "web_response_bytes_total", c.sent), "web_request_milliseconds_total", milliseconds)
+
+timestamp : i64 -> bytes
+timestamp(at) =
+  (_, _, seconds) = time.clock(at)
+  minutes = dates.minutes(at)
+  slice(minutes, 0, 10) ++ "T" ++ slice(minutes, 11, 16) ++ ":" ++ dates.digits(seconds, 2) ++ "Z"
+
+quoted : bytes -> bytes
+quoted(text) = "\"" ++ escaped(text, "") ++ "\""
+
+escaped : (bytes, bytes) -> bytes
+escaped("", out) = out
+escaped([b, ..rest], out) =
+  escaped(rest, out ++ (if b == '"' or b == '\\' then "\\" ++ byte(b) else if b < 32 or b == 127 then "\\u00" ++ hex(b >> 4) ++ hex(b & 15) else byte(b)))
+
+hex : i32 -> bytes
+hex(n) = slice("0123456789abcdef", n, n + 1)
+
+# `/metrics` in the form that Prometheus reads, and `/healthz` for a load balancer in front of this one
+metrics! : (State, Conn) -> State
+metrics!(state, c) =
+  match c.ask.path
+    "/healthz" -> step!(state, if state.ends == None then plain(c, 200, [], "ok\n") else refused(c, 503), [])
+    "/metrics" ->
+      counts = map.fold(state.counts, "", (out, name, n) => out ++ name ++ " " ++ bytes.from_int(n) ++ "\n")
+      servers =
+        list.fold(config.pools(state.config), "", (out, pool) =>
+          list.fold(pool.servers, out, (text, s) =>
+            up = map.get_or(state.servers, s, new_server).up
+            text ++ "web_server_up{server=\"" ++ s ++ "\"} " ++ (if up then "1" else "0") ++ "\n"))
+      now = "web_connections " ++ bytes.from_int(i64(len(state.conns) + 1)) ++ "\nweb_cache_bytes " ++ bytes.from_int(state.kept) ++ "\n"
+      step!(state, plain(c, 200, [], counts ++ servers ++ now), [])
+    _ -> step!(state, refused(c, 404), [])

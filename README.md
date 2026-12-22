@@ -25,7 +25,9 @@ two
 - **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
   the others are in `/usr/src`.
 - **Network:** IPv4 and IPv6, TCP and UDP. `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`.
-  Programs can also wait for connections: a web server in Murulang or in Rust runs, and other computers can use it.
+  Programs can also wait for connections, in Murulang or in Rust.
+- **Web server:** `web` gives out files, passes requests on to several other servers and checks which of them are up,
+  keeps answers, and reads new settings without ending a connection. [Its settings](docs/web.md)
 - **Logging in from other computers:** `sshd` lets users in with a password or a key, and `scp` copies files.
 - **Users:** files have owners and modes that the kernel checks, passwords are kept as Argon2id hashes, and each user that
   `user add` makes has a file system of their own.

@@ -103,6 +103,8 @@ done
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
 | `lib/copy.muru`, `lib/dates.muru` | copying files with their times, and writing dates |
 | `lib/system.muru` | starting programs, pipes, connections to other computers, single keys, power off |
+| `lib/http.muru` | the headers and contents of HTTP messages, and the types of files |
+| `lib/web-config.muru` | the settings of the [web server](web.md) |
 | `lib/users.muru` | who can use the computer, and modes as text |
 | `lib/keys.muru` | what a pressed key is |
 | `lib/colour.muru` | the colours of a Murulang program in the editor |
@@ -123,7 +125,8 @@ done
   it with files in the PEM format. A program outside `userland/` imports `/usr/src/lib/system.muru`.
   `crates/core/tests/network` has a web server in Murulang and one in Rust.
 - **Several connections at once:** `poll_oneoff` waits for any number of them, and with the flag `NONBLOCK` reading,
-  writing and `sock_accept` give the error `EAGAIN` instead of waiting.
+  writing and `sock_accept` give the error `EAGAIN` instead of waiting. `any_ready!` in `lib/system.muru` waits in the
+  same way, and `userland/web.muru` serves all its connections with it.
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more
   is an error, which is how `yes | head` ends.
 - **Memory** ends at 64 MB per program.
@@ -168,6 +171,10 @@ is the main program to use them.
 | `set_mode(folder, path, mode) -> i32`, `set_owner(folder, path, user) -> i32` | change them. 0, or an error number |
 | `pipe() -> i32` | makes a pipe, and gives the end to read from; the next number is the end to write to |
 | `dial(name, port) -> i32` | connects to another computer, and gives a descriptor or a WASI error number below zero |
+| `dial_later(name, port) -> i32` | the same without waiting. Once the descriptor is ready to write, it is connected or writing gives the error |
+| `write_now(descriptor, bytes) -> i32` | writes what fits without waiting, and gives how many bytes that was |
+| `peer(descriptor) -> i32` | gives a descriptor to read the address and the port of the other side from |
+| `ready(events, milliseconds) -> i32` | waits until one of several descriptors is ready. `events` are numbers of 4 bytes: the descriptor times 2, and 1 more to wait for writing. Gives a descriptor to read those that are ready from, a line for each |
 | `encrypt(descriptor, name) -> i32` | encrypts a connection with TLS. 0 if both sides agreed, otherwise an error number below zero, or a descriptor to read the reason from |
 | `encrypt_as(descriptor, certificates, key) -> i32` | the same for a server. It doesn't wait for the other side: the first read or write does |
 | `listen(port) -> i32` | opens a port, and gives a descriptor for `sock_accept` or `accept` |

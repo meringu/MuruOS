@@ -1,0 +1,161 @@
+# The settings of the web server. `docs/web.md` describes the file.
+
+import "tool.muru"
+import std/bytes
+import std/file
+import std/list
+
+export usual : bytes
+usual = "/etc/web"
+
+# Without certificates it isn't encrypted. A port for `metrics` doesn't have the sites.
+type Listen = Listen(port : i32, certificates : bytes, key : bytes, metrics : bool)
+
+# Servers that share the requests, the path that says whether one is well, and how many seconds answers are kept that
+# don't say it themselves
+type Pool = Pool(servers : [bytes], health : bytes, cache : i64)
+
+type What = Files(bytes) | Proxy(Pool) | Redirect(bytes)
+
+# What to do with paths that start with this one
+type Route = Route(path : bytes, what : What)
+
+# A site without names is for all that no other one has.
+type Site = Site(names : [bytes], routes : [Route])
+
+type Config = Config(listens : [Listen], sites : [Site])
+
+export read! : bytes -> Result(Config)
+read!(path) =
+  match file.read!(path)
+    Error(why) -> Error(why)
+    Ok(text) ->
+      match lines(bytes.lines(text), 1, Config([], []), Site([], []))
+        Ok(Config([], _)) -> Error("There is no line with `listen`")
+        result -> result
+
+lines : ([bytes], i32, Config, Site) -> Result(Config)
+lines([], _, config, site) = Ok(with_site(config, site))
+lines([line, ..rest], n, config, site) =
+  text =
+    match bytes.find(line, '#')
+      Some(at) -> slice(line, 0, at)
+      None -> line
+  match bytes.words(text)
+    [] -> lines(rest, n + 1, config, site)
+    ["listen", port, ..keys] if is_port(port) ->
+      match keys
+        [] -> lines(rest, n + 1, listening(config, Listen(number(port), "", "", false)), site)
+        [certificates, key] -> lines(rest, n + 1, listening(config, Listen(number(port), certificates, key, false)), site)
+        _ -> wrong(n, "After the port come nothing, or the files with the certificates and the key")
+    ["metrics", port] if is_port(port) -> lines(rest, n + 1, listening(config, Listen(number(port), "", "", true)), site)
+    ["listen", ..] | ["metrics", ..] -> wrong(n, "A port is a number from 1 to 65535")
+    ["site", first, ..names] -> lines(rest, n + 1, with_site(config, site), Site(list.map([first] ++ names, bytes.lower), []))
+    ["files", path, folder] if is_path(path) and is_path(folder) -> lines(rest, n + 1, config, with_route(site, path, Files(folder)))
+    ["proxy", path, server, ..servers] if is_path(path) ->
+      all = [server] ++ servers
+      match list.find(all, s => not is_server(s))
+        Some(bad) -> wrong(n, bad ++ " isn't a name and a port, such as 10.0.0.5:8080")
+        None -> lines(rest, n + 1, config, with_route(site, path, Proxy(Pool(all, "", 0))))
+    ["redirect", path, to] if is_path(path) -> lines(rest, n + 1, config, with_route(site, path, Redirect(to)))
+    ["health", path] if is_path(path) and has_proxy(site) -> lines(rest, n + 1, config, with_pool(site, pool => Pool(health = path, ..pool)))
+    ["cache", seconds] if has_proxy(site) and tool.whole(seconds, -1) >= 0 ->
+      lines(rest, n + 1, config, with_pool(site, pool => Pool(cache = i64(tool.whole(seconds, 0)), ..pool)))
+    ["health", _] | ["cache", _] -> wrong(n, "This has to come after a line with `proxy`")
+    [word, ..] ->
+      if list.contains(["files", "proxy", "redirect", "health", "cache", "site"], word) then wrong(n, "`" ++ word ++ "` needs something else after it. Paths start with /")
+      else wrong(n, "There is no setting `" ++ word ++ "`")
+
+wrong : (i32, bytes) -> Result(Config)
+wrong(n, why) = Error("line " ++ bytes.from_int(i64(n)) ++ ": " ++ why)
+
+listening : (Config, Listen) -> Config
+listening(config, listen) = Config(listens = config.listens ++ [listen], ..config)
+
+with_site : (Config, Site) -> Config
+with_site(config, site) = if site.routes == [] then config else Config(sites = config.sites ++ [site], ..config)
+
+with_route : (Site, bytes, What) -> Site
+with_route(site, path, what) = Site(routes = site.routes ++ [Route(path, what)], ..site)
+
+has_proxy : Site -> bool
+has_proxy(site) =
+  match last(site.routes)
+    Some(Route(_, Proxy(_))) -> true
+    _ -> false
+
+last : [a] -> Option(a)
+last([]) = None
+last(all) = Some(all[len(all) - 1])
+
+# Changes the pool of the last route.
+with_pool : (Site, Pool -> Pool) -> Site
+with_pool(site, change) =
+  n = len(site.routes) - 1
+  match last(site.routes)
+    Some(Route(path, Proxy(pool))) -> Site(routes = slice(site.routes, 0, n) ++ [Route(path, Proxy(change(pool)))], ..site)
+    _ -> site
+
+number : bytes -> i32
+number(text) = tool.whole(text, 0)
+
+is_port : bytes -> bool
+is_port(text) = number(text) > 0 and number(text) < 65536
+
+is_path : bytes -> bool
+is_path(text) = bytes.starts_with(text, "/")
+
+is_server : bytes -> bool
+is_server(text) =
+  (name, port) = address(text)
+  name != "" and port > 0 and port < 65536
+
+# The name and the port of a server. An IPv6 address is in brackets.
+export address : bytes -> (bytes, i32)
+address(text) =
+  colon = last_colon(text, len(text) - 1)
+  if colon < 0 then (text, 0)
+  else
+    name = slice(text, 0, colon)
+    bare = if bytes.starts_with(name, "[") and bytes.ends_with(name, "]") then slice(name, 1, len(name) - 1) else name
+    (bare, number(slice(text, colon + 1, len(text))))
+
+last_colon : (bytes, i32) -> i32
+last_colon(text, at) = if at < 0 or text[at] == ':' then at else last_colon(text, at - 1)
+
+# The name in a header such as `Example.com:8080`
+export host_name : bytes -> bytes
+host_name(text) =
+  whole = bytes.lower(text)
+  if bytes.ends_with(whole, "]") then
+    whole
+  else
+    match last_colon(whole, len(whole) - 1)
+      at if at < 0 -> whole
+      at -> slice(whole, 0, at)
+
+# The longest path that fits, of the site with this name or else of the one for all others
+export route : (Config, bytes, bytes) -> Option(Route)
+route(config, name, path) =
+  named = list.find(config.sites, site => list.contains(site.names, name))
+  match if named != None then named else list.find(config.sites, site => site.names == [])
+    None -> None
+    Some(site) ->
+      list.fold(site.routes, None, (best, r) =>
+        longer =
+          match best
+            Some(b) -> len(r.path) > len(b.path)
+            None -> true
+        if longer and fits(r.path, path) then Some(r) else best)
+
+fits : (bytes, bytes) -> bool
+fits(start, path) =
+  bytes.starts_with(path, start) and (bytes.ends_with(start, "/") or len(path) == len(start) or path[len(start)] == '/')
+
+export pools : Config -> [Pool]
+pools(config) =
+  list.fold(config.sites, [], (out, site) =>
+    list.fold(site.routes, out, (all, r) =>
+      match r.what
+        Proxy(pool) -> all ++ [pool]
+        _ -> all))

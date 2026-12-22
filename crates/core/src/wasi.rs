@@ -282,6 +282,11 @@ pub enum Request {
         to: i32,
         out: i32,
     },
+    /// Until any of these is ready: 2 times the descriptor, plus 1 for writing. The time is in nanoseconds.
+    Any {
+        wanted: Vec<i32>,
+        until: u64,
+    },
     Wait {
         id: i32,
         until: Until,
@@ -1273,6 +1278,48 @@ fn define(l: &mut Calls) {
             Ok(Err(e)) | Err(e) => Ok(-e),
         }
     });
+    // The same without waiting: the descriptor can be written to once the other computer has answered.
+    l.add(MURUOS, "dial_later", |mut c: C, name: i32, n: i32, port: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let name = p.sys.address_of(m.str(name, n)?);
+            let now = p.sys.host.monotonic_ns();
+            let Some(port) = u16::try_from(port).ok().filter(|&p| p != 0) else { return Some(-INVAL) };
+            let Some(net) = &mut p.sys.net else { return Some(-NETDOWN) };
+            let to = net.connect(name, port, now);
+            Some(p.alloc_fd(Fd::Socket(to)))
+        }))
+    });
+    // Writes as much as fits now. Gives how much that is, or below 0 the number of a problem.
+    l.add(MURUOS, "write_now", |mut c: C, fd: i32, at: i32, n: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            Some(match p.write_fd(fd, m.get(at, n)?) {
+                Ok(n) => n as i32,
+                Err(Stop::Later) => 0,
+                Err(Stop::Error(e)) => -e,
+            })
+        }))
+    });
+    // The address and the port of the other end of a connection, in a descriptor to read from
+    l.add(MURUOS, "peer", |mut c: C, fd: i32| -> i32 {
+        let p = c.data_mut();
+        let Some(Fd::Socket(to)) = p.fd(fd).cloned() else { return -NOTSOCK };
+        let peer = p.sys.net.as_ref().and_then(|net| net.peer(&to));
+        p.answer_with(&peer.unwrap_or_default())
+    });
+    // Waits until one of several descriptors can be read or written, or for so many milliseconds. They are numbers of 32
+    // bits: 2 times the descriptor, plus 1 if it is for writing. Gives a descriptor to read those from that are ready, a
+    // line for each.
+    l.add(MURUOS, "ready", |mut c: C, at: i32, n: i32, patience: i32| {
+        let asked = with(&mut c, |m, p| {
+            let until = p.sys.host.monotonic_ns().saturating_add(patience.max(0) as u64 * 1_000_000);
+            let wanted = m.get(at, n)?.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
+            Some(Request::Any { wanted, until })
+        });
+        match asked {
+            Ok(request) => ask(c, request),
+            Err(e) => Ok(-e),
+        }
+    });
     // The addresses of another computer. Gives a descriptor to read them from, a line for each.
     l.add(MURUOS, "find", |mut c: C, name: i32, n: i32| {
         let asked = with(&mut c, |m, p| {
@@ -1578,7 +1625,10 @@ fn ask(mut c: C, request: Request) -> Result<i32, Halt> {
     };
     match with(&mut c, |mut m, p| Some(answer(&mut m, p, &request))) {
         Ok(Some(result)) | Err(result) => Ok(result),
-        Ok(None) if c.data().impatient.contains(&fd) => Ok(AGAIN),
+        Ok(None) if c.data().impatient.contains(&fd) => {
+            // `accept` of `muruos` gives a descriptor, or a number below 0.
+            Ok(if matches!(request, Request::Accept { out: None, .. }) { -AGAIN } else { AGAIN })
+        }
         Ok(None) => Err(Halt::Later(request)),
     }
 }
@@ -1598,6 +1648,18 @@ fn answer(m: &mut Mem, p: &mut Proc, request: &Request) -> Option<i32> {
                 Ok((out, all.len()))
             }
         },
+        Request::Any { ref wanted, until } => {
+            let mut text = String::new();
+            for &w in wanted {
+                if p.ready(w >> 1, w & 1 != 0).is_some() {
+                    text += &format!("{w}\n");
+                }
+            }
+            if text.is_empty() && p.sys.host.monotonic_ns() < until {
+                return None;
+            }
+            return Some(p.answer_with(&text));
+        }
         Request::Connect { ref to } => {
             return match p.sys.net.as_mut().map_or(Some(Err(NETDOWN)), |net| net.connected(to)) {
                 Some(Ok(())) => Some(p.alloc_fd(Fd::Socket(to.clone()))),

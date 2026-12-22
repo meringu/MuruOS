@@ -898,8 +898,26 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 7_000 && all < 700_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 750_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
+}
+
+/// What the web server does with requests is in `network.rs`.
+#[test]
+fn settings_of_the_web_server() {
+    for (settings, expected) in [
+        ("listen 80\nfiles / /home # all\n", "/home/w is valid\n"),
+        ("listen 80\nsite a\nproxy / b:1 [::1]:2\ncache 5\nhealth /x", "/home/w is valid\n"),
+        ("files / /home", "There is no line with `listen`"),
+        ("listen 99999", "line 1: A port is a number from 1 to 65535"),
+        ("listen 80\n\nproxy / b", "line 3: b isn't a name and a port, such as 10.0.0.5:8080"),
+        ("listen 80\ncache 5", "line 2: This has to come after a line with `proxy`"),
+        ("listen 80\nfiles x /home", "line 2: `files` needs something else after it. Paths start with /"),
+        ("listen 80\nfile / /home", "line 2: There is no setting `file`"),
+    ] {
+        let out = run(&[&format!("printf '{}' > /home/w; web -t /home/w", settings.replace('\n', "\\n"))]);
+        assert!(out.contains(expected), "{settings}: {out}");
+    }
 }
 
 /// The Murulang compiler, which runs on MuruOS like the other programs
