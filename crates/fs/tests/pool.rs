@@ -342,13 +342,10 @@ fn power_failures() {
             if left % 7 == 0 || whole {
                 check(&mut pool);
                 // It can be used as if nothing had happened.
-                for _ in 0..5 {
-                    let mut model = now.clone();
-                    change(&mut pool, fs, &mut model, &mut r).unwrap();
-                    pool.commit().unwrap();
-                    assert!(state(&mut pool, fs) == model);
-                    break;
-                }
+                let mut model = now.clone();
+                change(&mut pool, fs, &mut model, &mut r).unwrap();
+                pool.commit().unwrap();
+                assert!(state(&mut pool, fs) == model);
             }
             if whole {
                 break;
@@ -747,4 +744,30 @@ fn copies_in_another_pool() {
         assert_eq!(receive_all(&mut two, "copy", &stream, &mut r), Err(Error::Different));
         check(&mut one);
     }
+}
+
+#[test]
+fn a_new_disk_for_a_mirror() {
+    let mut r = Random(8);
+    let (a, b) = (TestDisk::new(2000), TestDisk::new(2500));
+    let mut pool = new_pool(&[&a]);
+    let mut model = State::new();
+    let fs = pool.find("").unwrap();
+    for _ in 0..300 {
+        change(&mut pool, fs, &mut model, &mut r).unwrap();
+    }
+    pool.commit().unwrap();
+    assert!(!muru_fs::is_in_pool(&mut b.clone()) && muru_fs::is_in_pool(&mut a.clone()));
+    assert_eq!(pool.attach(Box::new(TestDisk::new(1000))), Err(Error::NoSpace));
+    pool.attach(Box::new(b.clone())).unwrap();
+    assert_eq!(pool.disks(), [true, true]);
+    for _ in 0..100 {
+        change(&mut pool, fs, &mut model, &mut r).unwrap();
+    }
+    pool.commit().unwrap();
+    drop(pool);
+    let mut pool = open(&[&b]).unwrap();
+    let fs = pool.find("").unwrap();
+    assert!(state(&mut pool, fs) == model);
+    check(&mut pool);
 }

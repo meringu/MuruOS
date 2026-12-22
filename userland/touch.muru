@@ -1,12 +1,13 @@
-# touch FILE...: makes files that don't exist yet
+# touch FILE...: makes files that don't exist yet, and says that the others were modified now
 
 import "lib/tool.muru"
 import std/file
+import std/time
 
 main!([]) = tool.usage!("touch FILE...")
 main!(names) = each!(names, 0)
 
 each!([], status) = status
 each!([name, ..rest], status) =
-  result = if file.exists!(name) then Ok(()) else file.write!(name, "")
+  result = if file.exists!(name) then file.set_time!(name, time.now!) else file.write!(name, "")
   each!(rest, max(status, tool.check!(result, "touch", name)))

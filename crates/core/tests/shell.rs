@@ -1,10 +1,9 @@
 //! Runs the real shell and the real programs on the host, with a scripted console.
 
 use muru_core::console::{Console, Screen, Style};
-use muru_core::disk::{Disk, DiskError, MARK, SECTOR};
+use muru_core::files::{Disk, DiskError, Files, MARK, SECTOR};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
-use muru_core::vfs::{Vfs, ROOT};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -21,7 +20,8 @@ struct TestHost {
     busy: u32,
     t: u64,
     idle: u32,
-    disk: Option<TestDisk>,
+    disks: Vec<TestDisk>,
+    random: u64,
 }
 
 /// The same disk can be put into the next machine.
@@ -79,10 +79,14 @@ impl Host for TestHost {
         assert!(self.idle < 100_000, "every program waits: {}", String::from_utf8_lossy(&self.out.borrow()));
     }
     fn random(&mut self, buf: &mut [u8]) {
-        buf.fill(4);
+        // Always other ones, but the same in each run
+        for b in buf {
+            self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (self.random >> 33) as u8;
+        }
     }
-    fn disk(&mut self) -> Option<&mut dyn Disk> {
-        self.disk.as_mut().map(|d| d as _)
+    fn disks(&mut self) -> Vec<Box<dyn Disk>> {
+        self.disks.drain(..).map(|d| Box::new(d) as _).collect()
     }
     fn shutdown(&mut self) -> ! {
         panic!("shutdown")
@@ -105,35 +109,51 @@ fn start(args: &[&str], keys: &str, early: bool) -> (String, i32) {
 }
 
 /// With files in `/home` besides. Also gives the files that are there at the end.
-fn start_with(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)]) -> (String, i32, Vfs) {
-    machine(args, keys, early, files, None)
+fn start_with(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)]) -> (String, i32, Files) {
+    machine(args, keys, early, files, &[])
 }
 
-fn machine(
-    args: &[&str],
-    keys: &str,
-    early: bool,
-    files: &[(&str, &str)],
-    disk: Option<TestDisk>,
-) -> (String, i32, Vfs) {
+/// Adds a file to an archive, or a folder if its name ends with `/`.
+fn pack(image: &mut Vec<u8>, name: &str, data: &[u8]) {
+    let mut head = [0; 512];
+    head[..name.len()].copy_from_slice(name.as_bytes());
+    head[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+    head[156] = if name.ends_with('/') { b'5' } else { b'0' };
+    image.extend(head);
+    image.extend(data);
+    image.resize(image.len().next_multiple_of(512), 0);
+}
+
+fn new_disk(megabytes: usize) -> TestDisk {
+    let mut data = vec![0; megabytes << 20];
+    data[..MARK.len()].copy_from_slice(MARK);
+    TestDisk(Rc::new(RefCell::new(data)))
+}
+
+fn machine(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)], disks: &[TestDisk]) -> (String, i32, Files) {
     let out = Rc::new(RefCell::new(Vec::new()));
-    let mut fs = Vfs::new();
-    for folder in ["/bin", "/tmp", "/home", "/etc"] {
-        fs.mkdir_p(ROOT, folder).unwrap();
-    }
+    let mut image = Vec::new();
+    pack(&mut image, "tmp/", b"");
     for (name, wasm) in programs() {
-        fs.write_file(ROOT, &format!("/bin/{name}"), wasm).unwrap();
+        pack(&mut image, &format!("bin/{name}"), wasm);
     }
-    fs.write_file(ROOT, "/etc/hostname", b"muruos\n").unwrap();
+    pack(&mut image, "etc/hostname", b"muruos\n");
     for (name, text) in files {
-        if let Some((folder, _)) = name.rsplit_once('/') {
-            fs.mkdir_p(ROOT, &format!("/home/{folder}")).unwrap();
-        }
-        fs.write_file(ROOT, &format!("/home/{name}"), text.as_bytes()).unwrap();
+        pack(&mut image, &format!("home/{name}"), text.as_bytes());
     }
     let input = keys.bytes().collect();
-    let host = TestHost { out: out.clone(), input, next: None, early, busy: 0, t: 0, idle: 0, disk };
-    let mut kernel = Kernel::new(fs, Box::new(host));
+    let host = TestHost {
+        out: out.clone(),
+        input,
+        next: None,
+        early,
+        busy: 0,
+        t: 0,
+        idle: 0,
+        disks: disks.to_vec(),
+        random: 4,
+    };
+    let mut kernel = Kernel::new(&image, Box::new(host));
     let id = kernel.start(args).unwrap();
     let status = kernel.finish(id);
     let text = String::from_utf8(out.borrow().clone()).unwrap();
@@ -145,19 +165,33 @@ fn run(lines: &[&str]) -> String {
 }
 
 #[test]
-fn home_is_kept_on_the_disk() {
-    let mut data = vec![0; 200 * SECTOR];
-    data[..MARK.len()].copy_from_slice(MARK);
-    let disk = TestDisk(Rc::new(RefCell::new(data)));
-    let run = |line: &str| {
-        machine(&["/bin/mush", "-c", line], "", false, &[("hello", "from the image")], Some(disk.clone())).0
+fn files_are_kept_on_the_disk() {
+    let disks = [new_disk(8), new_disk(8)];
+    let on = |line: &str, files: &[(&str, &str)], disks: &[TestDisk]| {
+        machine(&["/bin/mush", "-c", line], "", false, files, disks).0
     };
-    assert_eq!(run("ls; echo one > a; mkdir -p b/c; mv a b/c/d; rm hello; echo no > /tmp/x"), "hello\n");
-    assert_eq!(run("ls; cat b/c/d; ls /tmp; echo two >> b/c/d"), "b/\none\n");
-    assert_eq!(run("cat b/c/d; rm -r /home; mkdir /home; echo three > /home/e"), "one\ntwo\n");
-    let full = "/home doesn't fit on the disk, which has 100 KB. The last changes aren't saved.\n";
-    assert_eq!(run("cat e; ls; seq 100000 > e"), format!("three\ne\n{full}"));
-    assert_eq!(run("cat e"), "three\n");
+    let run = |line: &str| on(line, &[("hello", "from the image")], &disks);
+    assert_eq!(
+        run("ls; echo one > a; mkdir -p b/c; mv a b/c/d; rm hello; echo no > /tmp/x; echo two > /etc/x"),
+        "hello\n"
+    );
+    // What was removed stays that way, and `/tmp` is empty after a start.
+    assert_eq!(run("ls; cat b/c/d /etc/x; ls /tmp; echo three >> b/c/d"), "b/\none\ntwo\n");
+    assert_eq!(run("cat b/c/d; rm -r b; echo four > e"), "one\nthree\n");
+    assert_eq!(run("cat e; ls"), "four\ne\n");
+    let o = run("seq 3000000 > big; echo $?; rm big; ls; echo five > e");
+    assert_eq!(o.split_once('\n').unwrap().1, "1\ne\n", "{o}");
+
+    // One of the two disks has everything.
+    assert_eq!(on("cat e", &[("hello", "from the image")], &disks[1..]), "five\n");
+    // Another version of the system: files that were changed or removed stay, and new ones come.
+    let newer = [("hello", "of the new image"), ("new", "new\n")];
+    let o = on("ls; cat new e", &newer, &disks);
+    let (first, rest) = o.split_once('\n').unwrap();
+    assert!(first.starts_with("This is another version of MuruOS. The files from before are in /.snapshots/before-"));
+    assert_eq!(rest, "e\tnew\nnew\nfive\n".replace('\t', "  "));
+    let o = on("ls /.snapshots/before-*; ls /; ls -a / | grep snap; echo no > /.snapshots/x", &newer, &disks);
+    assert_eq!(o, "bin/  etc/  tmp/\nbin/  dev/  etc/  home/  tmp/\nmush: /.snapshots/x: Read-only file system\n");
 }
 
 #[test]
@@ -438,15 +472,14 @@ const EXIT: &str = "\x18";
 
 /// Edits a file. Gives the file after that, and the screen before the last key, with the row and column of the cursor.
 fn edited(text: &str, keys: &str) -> (String, Vec<String>, (usize, usize)) {
-    let (out, status, fs) = start_with(&["/bin/edit", "f"], &format!("{keys}{EXIT}"), false, &[("f", text)]);
+    let (out, status, mut fs) = start_with(&["/bin/edit", "f"], &format!("{keys}{EXIT}"), false, &[("f", text)]);
     assert_eq!(status, 0, "{out}");
     let grid = Rc::new(RefCell::new((vec![vec![' '; 80]; 25], (0, 0))));
     let mut console = Console::new(Grid(grid.clone()));
     console.write(out.strip_suffix("\x1b[2J\x1b[H").expect("it clears the screen at the end").as_bytes());
     let (rows, (col, row)) = &*grid.borrow();
     let rows = rows.iter().map(|r| r.iter().collect::<String>().trim_end().to_string()).collect();
-    let file = fs.resolve(ROOT, "/home/f").and_then(|n| fs.read_all(n)).unwrap();
-    (String::from_utf8(file.to_vec()).unwrap(), rows, (*row, *col))
+    (String::from_utf8(fs.read_all("/home/f").unwrap()).unwrap(), rows, (*row, *col))
 }
 
 #[test]
@@ -599,7 +632,7 @@ fn programs_work() {
         ("mkdir d; echo hi > d/f; grep -r h .", "./d/f:hi\n"),
         ("seq 5 | head -n 2; seq 5 | tail -n2; seq 5 | head -0", "1\n2\n4\n5\n"),
         ("hostname; whoami; id; uname; uname -a", "muruos\nmuru\nuid=0(muru) gid=0(muru)\nMuruOS\nMuruOS muruos 0.3 wasm32\n"),
-        ("mkdir d; echo 12345 > d/n; ls -l . d; ls nope", ".:\nd        0 d/\n\nd:\n-        6 n\nls: nope: No such file or directory\n"),
+        ("mkdir d; echo 12345 > d/n; ls -l . d; ls nope", ".:\nd        0 2026-12-11 14:40 d/\n\nd:\n-        6 2026-12-11 14:40 n\nls: nope: No such file or directory\n"),
         ("mkdir d; rmdir d; rmdir d; mkdir x/y", "rmdir: d: No such file or directory\nmkdir: x/y: No such file or directory\n"),
         ("touch a; mkdir d; mv a d; ls d; mv d/a b; mv d e; ls", "a\nb  e/\n"),
         (
@@ -625,7 +658,7 @@ fn programs_work() {
         ("seq 10 | sort | head -2; seq 10 | sort -nr | head -2; echo a > f; sort -u f f", "1\n10\n10\n9\na\n"),
         (
             "echo a > f; stat f /; echo b | tee -a f; cat f",
-            "  File: f\n  Size: 2\n  Type: regular file\n  File: /\n  Size: 0\n  Type: directory\nb\na\nb\n",
+            "  File: f\n  Size: 2\n  Type: regular file\n Names: 1\nChange: 2026-12-11 14:40\n  File: /\n  Size: 0\n  Type: directory\n Names: 1\nChange: 2026-12-11 14:40\nb\na\nb\n",
         ),
         ("[ a = a ] && echo 1; [ 2 -gt 10 ] || echo 2; test -d /bin && echo 3; [ ! -e /x ] && echo 4; [ 1", "1\n2\n3\n4\n[: missing ]\n"),
         ("echo b > f; cat f f | uniq -c; seq 2 | uniq -d", "      2 b\n"),
@@ -644,7 +677,7 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 6_000 && all < 400_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 450_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 
@@ -666,9 +699,9 @@ fn compiling() {
     // The same file as the compiler makes elsewhere, with imports, and in another folder
     let files = ["cat.muru", "lib/tool.muru"].map(|f| (f, source(&format!("userland/{f}"))));
     let files = files.each_ref().map(|(f, s)| (*f, s.as_str()));
-    let (_, status, fs) =
+    let (_, status, mut fs) =
         start_with(&["/bin/mush", "-c", "cd /tmp; muru build ../home/cat.muru -o cat"], "", false, &files);
-    let made = fs.resolve(ROOT, "/tmp/cat").and_then(|n| fs.read_all(n)).unwrap();
+    let made = fs.read_all("/tmp/cat").unwrap();
     assert!(status == 0 && made == programs().iter().find(|p| p.0 == "cat").unwrap().1);
 
     // Its status is that of the program, and it uses the same pipes.
@@ -702,4 +735,54 @@ fn from_the_editor_to_the_program() {
     let o = session(&format!("edit a.muru\n{program}{SAVE}{EXIT}muru run a.muru\n\x03echo $?"));
     assert!(o.contains("muru run a.muru\nit runs\n"), "{o}");
     assert!(o.ends_with("^C\nmuru:~$ echo $?\n130\n"), "{o}");
+}
+
+#[test]
+fn links_and_times() {
+    let o = run(&[
+        "mkdir d; echo one > d/a; ln d/a b; ln -s d/a c; ln -s /home/d /tmp/e; echo two >> c; cat b /tmp/e/a",
+        "ls -l | sed 's/ 20[0-9-]* [0-9:]* / /'; readlink c; stat b | grep Names",
+        "test -L c && echo link; test -f c && echo file; ln -s nothing n; cat n; echo made > n; cat nothing",
+        "ln -s loop loop; cat loop; find . -type l; cp c copied; test -L copied || echo copied",
+        "rm -r /tmp/e; ls d; ln d/a /tmp/a; ln d x; mv d /tmp; cat /tmp/d/a; ls; rm b; cat /tmp/d/a | wc -l",
+        "touch /tmp/new; mkdir /tmp/t; cp -rp /tmp/d /tmp/t; ls /tmp/t/d/",
+    ]);
+    let want = "one\ntwo\none\ntwo
+-        8 b\nl        3 c -> d/a\nd        0 d/\nd/a\n Names: 2
+link\nfile\ncat: n: No such file or directory\nmade
+cat: loop: Too many levels of symbolic links\n./c\n./loop\n./n\ncopied
+a\nln: /tmp/a: Cross-device link\nln: x: Is a directory\none\ntwo\nb\nc\ncopied\nloop\nn\nnothing\n      2\na\n";
+    assert_eq!(o, want.replace("b\nc\ncopied\nloop\nn\nnothing", "b  c  copied  loop  n  nothing"));
+}
+
+#[test]
+fn snapshots_and_copies() {
+    let disk = [new_disk(32)];
+    let on = |lines: &[&str]| machine(&["/bin/mush", "-c", &lines.join("\n")], "", false, &[], &disk).0;
+    let o = on(&[
+        "echo one > a; fs snapshot /home@first; echo two > a; echo b > b; cat .snapshots/first/a; ls /home/.snapshots/first",
+        "fs snapshot /home@second; rm a; cat .snapshots/second/a; fs back /home@first; fs back /home@second; cat a",
+        "fs snapshots /home | sed 's/ .*//'; fs send /home@first > /tmp/1; fs send /home@second /home@first > /tmp/2",
+        "fs receive /copy < /tmp/2; fs receive /copy < /tmp/1; cat /copy/a; ls /; fs receive /copy < /tmp/2; cat /copy/a /copy/b",
+        "echo x > /copy/a; head -c 100 /tmp/1 > /tmp/3; fs receive /other < /tmp/3; ls /copy/.snapshots",
+        "fs writable /copy; echo changed > /copy/a; cat /copy/a; fs receive /copy < /tmp/2",
+        "fs clone /home@first /old; cat /old/a; fs remove /home@first; fs remove /old; fs remove /home@first; fs snapshots /home | wc -l",
+        "fs create /small; fs quota /small 100K; seq 100000 > /small/x; fs | sed 's/  .*//'; fs scrub | cut -d , -f 2-; fs nope 2> /dev/null; echo $?",
+    ]);
+    let want = "one\na\ntwo
+fs: /home@first: There are newer snapshots, which have to be removed first\ntwo
+snapshot\n/home@first\n/home@second
+fs: /copy: The stream has only changes, and there is no copy here that they are for\none\nbin/  copy/  dev/  etc/  home/  tmp/\ntwo\nb
+mush: /copy/a: Read-only file system\nfs: /other: The stream is damaged, or its end is missing\nfirst/  second/
+changed\nfs: /copy: It has this snapshot already
+one\nfs: /home@first: Something still uses it\n      2
+The output can't be written: Disk quota exceeded
+";
+    let (start, end) = o.split_at(want.len().min(o.len()));
+    assert_eq!(start, want);
+    assert!(
+        end.contains("file system\n/\n") && end.contains(" 0 repaired, 0 damaged\n") && end.ends_with("\n2\n"),
+        "{end}"
+    );
+    assert_eq!(on(&["cat a /copy/a /home/.snapshots/second/b"]), "two\nchanged\nb\n");
 }

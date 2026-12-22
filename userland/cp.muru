@@ -1,75 +1,24 @@
-# cp [-r] FROM... TO: copies files, and with -r whole folders
+# cp [-rp] FROM... TO: copies files. -r whole folders too, -p with the times of the originals
 
+import "lib/copy.muru"
 import "lib/tool.muru"
 import "lib/tree.muru"
 import std/file
-import std/io
 
 usage : bytes
-usage = "cp [-r] FROM... TO"
+usage = "cp [-rp] FROM... TO"
 
 main!(args) =
-  (letters, names) = tool.options!(args, "rR", usage)
+  (letters, names) = tool.options!(args, "rRp", usage)
   n = len(names) - 1
   if n < 1 then
     tool.usage!(usage)
   else if n > 1 and not file.is_folder!(names[n]) then
     tool.fail!("cp", names[n], "Not a directory")
   else
-    all!(slice(names, 0, n), names[n], tool.has(letters, 'r') or tool.has(letters, 'R'), 0)
+    all!(slice(names, 0, n), names[n], tool.has(letters, 'r') or tool.has(letters, 'R'), tool.has(letters, 'p'), 0)
 
-all!([], _, _, status) = status
-all!([from, ..rest], to, whole, status) =
-  problem = tool.check!(copy!(from, tree.destination!(from, to), whole), "cp", from)
-  all!(rest, to, whole, max(status, problem))
-
-copy! : (bytes, bytes, bool) -> Result(())
-copy!(from, to, whole) =
-  match file.stat!(from)
-    Error(why) -> Error(why)
-    Ok((file.Folder, _)) ->
-      if not whole then
-        Error("Is a directory (use -r)")
-      else if slice(to ++ "/", 0, len(from) + 1) == from ++ "/" then
-        Error("Can't copy a directory into itself")
-      else
-        match file.list!(from)
-          Error(why) -> Error(why)
-          Ok(entries) ->
-            made = if file.is_folder!(to) then Ok(()) else file.make_folder!(to)
-            match made
-              Ok(_) -> copy_entries!(entries, from, to)
-              problem -> problem
-    Ok(_) -> if from == to then Error("Is the same file") else copy_file!(from, to)
-
-copy_entries! : ([(bytes, file.Kind)], bytes, bytes) -> Result(())
-copy_entries!([], _, _) = Ok(())
-copy_entries!([(name, _), ..rest], from, to) =
-  match copy!(file.inside(from, name), file.inside(to, name), true)
-    Ok(_) -> copy_entries!(rest, from, to)
-    problem -> problem
-
-copy_file! : (bytes, bytes) -> Result(())
-copy_file!(from, to) =
-  match file.open!(from)
-    Error(why) -> Error(why)
-    Ok(source) ->
-      result =
-        match file.create!(to)
-          Error(why) -> Error(why)
-          Ok(target) ->
-            copied = pour!(source, target)
-            io.close!(target)
-            copied
-      io.close!(source)
-      result
-
-pour! : (io.Stream, io.Stream) -> Result(())
-pour!(source, target) =
-  match io.read!(source)
-    Error(why) -> Error(why)
-    Ok("") -> Ok(())
-    Ok(piece) ->
-      match io.write!(target, piece)
-        Ok(_) -> pour!(source, target)
-        problem -> problem
+all!([], _, _, _, status) = status
+all!([from, ..rest], to, whole, keep, status) =
+  problem = tool.check!(copy.copy!(from, tree.destination!(from, to), whole, keep), "cp", from)
+  all!(rest, to, whole, keep, max(status, problem))

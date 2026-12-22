@@ -1,9 +1,10 @@
 # ls [-1ahl] [PATH...]: what is in a folder
 #
-# -a names that start with a dot too   -l with sizes   -h sizes such as 1.5K   -1 one name on each line
+# -a names that start with a dot too   -l with sizes and times   -h sizes such as 1.5K   -1 one name on each line
 
 import "lib/tool.muru"
 import "lib/tree.muru"
+import "lib/dates.muru"
 import std/bytes
 import std/file
 import std/io
@@ -53,13 +54,21 @@ entries!(path, hidden) =
 
 long! : (bytes, bytes, file.Kind, bytes) -> bytes
 long!(folder, name, kind, letters) =
-  size =
-    match file.stat!(file.inside(folder, name))
-      Ok((_, n)) -> n
-      Error(_) -> 0
+  path = file.inside(folder, name)
+  (size, modified) =
+    match file.link_info!(path)
+      Ok(about) -> (about.size, about.modified)
+      Error(_) -> (0, 0)
   shown = if tool.has(letters, 'h') then tool.human(size) else bytes.from_int(size)
-  (sign, end) = if kind == file.Folder then ("d ", "/\n") else ("- ", "\n")
-  sign ++ bytes.pad_left(shown, 8) ++ " " ++ name ++ end
+  (sign, end) =
+    match kind
+      file.Folder -> ("d ", "/\n")
+      file.Link ->
+        match file.read_link!(path)
+          Ok(target) -> ("l ", " -> " ++ target ++ "\n")
+          Error(_) -> ("l ", "\n")
+      _ -> ("- ", "\n")
+  sign ++ bytes.pad_left(shown, 8) ++ " " ++ dates.minutes(modified) ++ " " ++ name ++ end
 
 # In as many columns as fit, read from top to bottom
 columns : ([bytes], i32) -> bytes

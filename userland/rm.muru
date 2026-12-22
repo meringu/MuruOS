@@ -14,8 +14,8 @@ main!(args) =
 each!([], _, status) = status
 each!([name, ..rest], letters, status) =
   result =
-    match file.stat!(name)
+    match file.link_info!(name)
       Error(why) -> if tool.has(letters, 'f') then Ok(()) else Error(why)
-      Ok((file.Folder, _)) if not (tool.has(letters, 'r') or tool.has(letters, 'R')) -> Error("Is a directory (use -r)")
-      Ok((kind, _)) -> tree.remove!(name, kind)
+      Ok(about) if about.kind == file.Folder and not (tool.has(letters, 'r') or tool.has(letters, 'R')) -> Error("Is a directory (use -r)")
+      Ok(about) -> tree.remove!(name, about.kind)
   each!(rest, letters, max(status, tool.check!(result, "rm", name)))

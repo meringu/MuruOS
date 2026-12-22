@@ -1,5 +1,6 @@
 # mv FROM... TO: moves or renames files and folders
 
+import "lib/copy.muru"
 import "lib/tool.muru"
 import "lib/tree.muru"
 import std/file
@@ -19,5 +20,16 @@ main!(args) =
 
 each!([], _, status) = status
 each!([from, ..rest], to, status) =
-  problem = tool.check!(file.rename!(from, tree.destination!(from, to)), "mv", from)
+  problem = tool.check!(move!(from, tree.destination!(from, to)), "mv", from)
   each!(rest, to, max(status, problem))
+
+# Between file systems, it copies everything first and removes the original after that.
+move! : (bytes, bytes) -> Result(())
+move!(from, to) =
+  match file.rename!(from, to)
+    Error(why) if why == file.other_system ->
+      match (copy.copy!(from, to, true, true), file.link_info!(from))
+        (Ok(_), Ok(about)) -> tree.remove!(from, about.kind)
+        (Error(problem), _) -> Error(problem)
+        (_, Error(problem)) -> Error(problem)
+    result -> result

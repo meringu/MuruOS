@@ -3,8 +3,8 @@
 //! Every program has its own interpreter. One runs until it asks for something that isn't there yet (input, room in a
 //! pipe, the end of another program), or until it has had its share of time. Then it is the next one's turn.
 
+use crate::files::{Files, Machine};
 use crate::host::Host;
-use crate::vfs::{Vfs, ROOT};
 use crate::wasi::{self, Fd, NoProgram, Proc, Request, System};
 use alloc::boxed::Box;
 use alloc::format;
@@ -48,15 +48,19 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    pub fn new(fs: Vfs, host: Box<dyn Host>) -> Self {
+    /// `image` is an archive with the files that the system comes with.
+    pub fn new(image: &[u8], mut host: Box<dyn Host>) -> Self {
+        let mut id = [0; 16];
+        host.random(&mut id);
+        let machine = Machine { disks: host.disks(), memory: host.memory(), now: host.realtime_ns(), id };
+        let fs = Files::start(machine, image, &mut |text| host.console_write(text.as_bytes()));
         let mut sys = System::new(fs, host);
-        sys.open_home();
         sys.open_net();
         Kernel { sys, programs: Vec::new(), next_id: 1 }
     }
 
     /// The files, once nothing runs any more
-    pub fn into_files(self) -> Vfs {
+    pub fn into_files(self) -> Files {
         self.sys.fs
     }
 
@@ -119,7 +123,7 @@ impl Kernel {
                 i += 1;
             }
             let status = self.take_status(id);
-            self.sys.save_home(!any || status.is_some());
+            self.sys.settle(!any || status.is_some());
             if let Some(status) = status {
                 return status;
             }
@@ -181,17 +185,16 @@ impl Kernel {
         env: Vec<String>,
         fds: [Option<Fd>; 3],
     ) -> Result<Id, NoProgram> {
-        let read = |fs: &Vfs, path: &str| {
-            let found = fs.resolve(ROOT, path).and_then(|n| fs.read_all(n).map(|d| d.to_vec()));
-            found.map_err(|_| NoProgram(44, format!("there is no {path}")))
+        let read = |fs: &mut Files, path: &str| {
+            fs.read_all(path).map_err(|e| NoProgram(wasi::errno(e), format!("{path} can't be read")))
         };
         let name = args.first().cloned().unwrap_or_default();
-        let mut image = read(&self.sys.fs, path)?;
+        let mut image = read(&mut self.sys.fs, path)?;
         // `#!/bin/mush` on the first line: that program runs this file.
         if let Some(rest) = image.strip_prefix(b"#!") {
             let line = rest.split(|&b| b == b'\n').next().unwrap_or(&[]);
             let interpreter = String::from_utf8_lossy(line).trim().to_string();
-            image = read(&self.sys.fs, &interpreter)?;
+            image = read(&mut self.sys.fs, &interpreter)?;
             if !args.is_empty() {
                 args.remove(0);
             }
@@ -201,7 +204,7 @@ impl Kernel {
         // A function is checked and translated when it is first called, which skips the ones that aren't.
         let engine = Engine::new(Config::default().compilation_mode(CompilationMode::Lazy).consume_fuel(true));
         let mut proc = Proc::new(args, env, fds);
-        proc.open_folders(&self.sys.fs);
+        proc.open_folders(&mut self.sys.fs);
         let (store, start, memory) = wasi::load(&engine, &image, proc)?;
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
@@ -213,6 +216,8 @@ impl Kernel {
     fn turn(&mut self, mut i: usize) -> bool {
         let Some((mut store, memory)) = self.programs[i].run.take() else { return false };
         let state = mem::replace(&mut self.programs[i].state, State::Ended(0));
+        let now = self.sys.host.realtime_ns();
+        self.sys.fs.set_time(now);
         mem::swap(&mut store.data_mut().sys, &mut self.sys);
         let result = match state {
             State::New(start) => {

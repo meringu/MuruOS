@@ -1,0 +1,7 @@
+# sync: waits until everything written so far would survive a power failure
+
+import "lib/tool.muru"
+import std/io
+
+main!([]) = tool.check!(io.sync!(io.stdin), "sync", "the disk")
+main!(_) = tool.usage!("sync")

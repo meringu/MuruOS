@@ -10,17 +10,17 @@ mod time;
 mod vga;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
-use muru_core::ata::{self, Ata};
+use muru_core::ata;
 use muru_core::console::Console;
-use muru_core::disk::Disk;
+use muru_core::files::Disk;
 use muru_core::host::Host;
 use muru_core::ne2k;
 use muru_core::net::Card;
 use muru_core::process::Kernel;
-use muru_core::vfs::Vfs;
 use spin::Mutex;
 
 #[global_allocator]
@@ -72,7 +72,6 @@ macro_rules! println {
 
 struct I686Host {
     input: input::Input,
-    disk: Option<Ata>,
 }
 
 impl Host for I686Host {
@@ -91,8 +90,11 @@ impl Host for I686Host {
     fn random(&mut self, buf: &mut [u8]) {
         time::random(buf)
     }
-    fn disk(&mut self) -> Option<&mut dyn Disk> {
-        self.disk.as_mut().map(|d| d as _)
+    fn disks(&mut self) -> Vec<Box<dyn Disk>> {
+        ata::find()
+    }
+    fn memory(&self) -> usize {
+        ALLOCATOR.lock().size()
     }
     fn card(&mut self) -> Option<Box<dyn Card>> {
         ne2k::find().map(|c| Box::new(c) as _)
@@ -150,12 +152,8 @@ extern "C" fn kmain(magic: u32, mbi: *const u32) -> ! {
     time::init();
     println!("MuruOS 0.3 on i686: {} MiB heap", size >> 20);
 
-    let mut fs = Vfs::new();
-    if let Err(e) = fs.load_tar(INITRAMFS) {
-        println!("initramfs: {e:?}");
-    }
-    let host = Box::new(I686Host { input: input::Input::new(), disk: ata::find() });
-    Kernel::new(fs, host).run_shell()
+    let host = Box::new(I686Host { input: input::Input::new() });
+    Kernel::new(INITRAMFS, host).run_shell()
 }
 
 #[panic_handler]

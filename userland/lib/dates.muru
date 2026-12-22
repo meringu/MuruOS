@@ -1,0 +1,17 @@
+# Dates and times as text, in UTC
+
+import std/bytes
+import std/time
+
+# Such as `2026-12-22 08:05`
+export minutes : i64 -> bytes
+minutes(at) =
+  (year, month, day) = time.date(at)
+  (hour, minute, _) = time.clock(at)
+  digits(year, 4) ++ "-" ++ digits(month, 2) ++ "-" ++ digits(day, 2) ++ " " ++ digits(hour, 2) ++ ":" ++ digits(minute, 2)
+
+# A number with zeros before it
+export digits : (i32, i32) -> bytes
+digits(n, width) =
+  text = bytes.from_int(i64(n))
+  bytes.repeat("0", width - len(text)) ++ text

@@ -1,6 +1,7 @@
 # test CONDITION, or [ CONDITION ]: succeeds if the condition is true
 #
-# -e PATH exists   -f PATH is a file   -d PATH is a folder   -s PATH isn't empty   -n TEXT isn't empty   -z TEXT is empty
+# -e PATH exists   -f PATH is a file   -d PATH is a folder   -L PATH is a symbolic link   -s PATH isn't empty
+#  -n TEXT isn't empty   -z TEXT is empty
 # A = B, A != B compare text; A -eq B, -ne, -lt, -le, -gt, -ge compare whole numbers; ! CONDITION is the opposite
 
 import std/bytes
@@ -41,6 +42,10 @@ holds!(["-d", path]) = Some(file.is_folder!(path))
 holds!(["-f", path]) =
   match file.stat!(path)
     Ok((kind, _)) -> Some(kind == file.File)
+    Error(_) -> Some(false)
+holds!(["-L", path]) =
+  match file.link_info!(path)
+    Ok(about) -> Some(about.kind == file.Link)
     Error(_) -> Some(false)
 holds!(["-s", path]) =
   match file.stat!(path)

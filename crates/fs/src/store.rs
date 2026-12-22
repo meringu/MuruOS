@@ -24,27 +24,53 @@ pub trait Disk {
     fn write(&mut self, sector: u64, data: &[u8]) -> core::result::Result<(), DiskError>;
     /// Waits until everything that was written would survive a power failure.
     fn flush(&mut self) -> core::result::Result<(), DiskError>;
+    /// Nothing needs what is in these sectors any more.
+    fn discard(&mut self, _sector: u64, _count: u64) {}
 }
 
-/// A disk in memory, for machines without one
-pub struct Memory(pub Vec<u8>);
+/// A disk in memory, for machines without one. It takes only as much memory as there is on it.
+pub struct Memory {
+    units: u64,
+    used: BTreeMap<u64, Box<[u8; UNIT]>>,
+}
+
+impl Memory {
+    pub fn new(bytes: usize) -> Memory {
+        Memory { units: (bytes / UNIT) as u64, used: BTreeMap::new() }
+    }
+}
 
 impl Disk for Memory {
     fn sectors(&self) -> u64 {
-        (self.0.len() / SECTOR) as u64
+        self.units * SECTORS
     }
     fn read(&mut self, sector: u64, data: &mut [u8]) -> core::result::Result<(), DiskError> {
-        let at = sector as usize * SECTOR;
-        data.copy_from_slice(self.0.get(at..at + data.len()).ok_or(DiskError)?);
+        for (n, part) in data.chunks_mut(SECTOR).enumerate() {
+            let sector = sector + n as u64;
+            let at = (sector % SECTORS) as usize * SECTOR;
+            match self.used.get(&(sector / SECTORS)) {
+                Some(unit) => part.copy_from_slice(&unit[at..at + part.len()]),
+                None => part.fill(0),
+            }
+        }
         Ok(())
     }
     fn write(&mut self, sector: u64, data: &[u8]) -> core::result::Result<(), DiskError> {
-        let at = sector as usize * SECTOR;
-        self.0.get_mut(at..at + data.len()).ok_or(DiskError)?.copy_from_slice(data);
+        for (n, part) in data.chunks(SECTOR).enumerate() {
+            let sector = sector + n as u64;
+            let at = (sector % SECTORS) as usize * SECTOR;
+            let unit = self.used.entry(sector / SECTORS).or_insert_with(|| Box::new([0; UNIT]));
+            unit[at..at + part.len()].copy_from_slice(part);
+        }
         Ok(())
     }
     fn flush(&mut self) -> core::result::Result<(), DiskError> {
         Ok(())
+    }
+    fn discard(&mut self, sector: u64, count: u64) {
+        for unit in sector.div_ceil(SECTORS)..(sector + count) / SECTORS {
+            self.used.remove(&unit);
+        }
     }
 }
 
@@ -69,6 +95,10 @@ impl Raw {
 
     pub fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
         self.each(|disk| disk.write(sector, data))
+    }
+
+    pub fn discard(&mut self, unit: u64, units: u64) {
+        self.disks.iter_mut().for_each(|disk| disk.discard(unit * SECTORS, units * SECTORS));
     }
 
     pub fn flush(&mut self) -> Result<()> {

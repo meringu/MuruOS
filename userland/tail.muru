@@ -1,19 +1,43 @@
-# tail [-n COUNT] [FILE...]: the last lines, 10 of them
+# tail [-n COUNT] [-c COUNT] [FILE...]: the last lines, 10 of them, or with -c the last bytes
 
 import "lib/tool.muru"
 import std/io
 
 main!(args) =
-  (n, names) = tool.count_option(args, 10)
+  match args
+    ["-c", count, ..names] -> show!(names, stream => end!(stream, "", max(0, tool.whole(count, 0))))
+    _ ->
+      (n, names) = tool.count_option(args, 10)
+      show!(names, stream => lines!(stream, n))
+
+lines! : (io.Stream, i32) -> Result(())
+lines!(stream, n) =
+  match tool.stream_lines!(stream, [], (lines, line) => (last(lines ++ [line], n), ""))
+    Error(why) -> Error(why)
+    Ok(lines) ->
+      tool.print_lines!(lines)
+      Ok(())
+
+end! : (io.Stream, bytes, i32) -> Result(())
+end!(stream, before, n) =
+  match io.read!(stream)
+    Error(why) -> Error(why)
+    Ok("") ->
+      io.print!(before)
+      Ok(())
+    Ok(piece) ->
+      text = before ++ piece
+      end!(stream, slice(text, len(text) - n, len(text)), n)
+
+show! : ([bytes], io.Stream ->! Result(())) -> i32
+show!(names, print!) =
   many = len(names) > 1
   (status, _) =
     tool.files!("tail", names, true, (stream, name, first) =>
       if many then io.print!((if first then "" else "\n") ++ "==> " ++ name ++ " <==\n") else ()
-      match tool.stream_lines!(stream, [], (lines, line) => (last(lines ++ [line], n), ""))
+      match print!(stream)
         Error(why) -> Error(why)
-        Ok(lines) ->
-          tool.print_lines!(lines)
-          Ok(false))
+        Ok(_) -> Ok(false))
   status
 
 last : ([bytes], i32) -> [bytes]

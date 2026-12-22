@@ -1,0 +1,16 @@
+# readlink PATH...: where symbolic links lead
+
+import "lib/tool.muru"
+import std/file
+import std/io
+
+main!([]) = tool.usage!("readlink PATH...")
+main!(paths) = each!(paths, 0)
+
+each!([], status) = status
+each!([path, ..rest], status) =
+  match file.read_link!(path)
+    Ok(target) ->
+      io.print!(target ++ "\n")
+      each!(rest, status)
+    Error(why) -> each!(rest, tool.fail!("readlink", path, why))

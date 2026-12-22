@@ -1,8 +1,9 @@
 //! What the architecture-specific kernel provides to the portable core.
 
-use crate::disk::Disk;
+use crate::files::Disk;
 use crate::net::Card;
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 /// Hardware services.
 pub trait Host {
@@ -26,9 +27,13 @@ pub trait Host {
     }
     /// Fill with random bytes.
     fn random(&mut self, buf: &mut [u8]);
-    /// The disk that `/home` is kept on, if there is one.
-    fn disk(&mut self) -> Option<&mut dyn Disk> {
-        None
+    /// All disks. Only those with the mark of MuruOS are used. Asked for once.
+    fn disks(&mut self) -> Vec<Box<dyn Disk>> {
+        Vec::new()
+    }
+    /// How many bytes of memory there are for everything
+    fn memory(&self) -> usize {
+        256 << 20
     }
     /// The network card, if there is one. Asked for once.
     fn card(&mut self) -> Option<Box<dyn Card>> {

@@ -1,7 +1,9 @@
 //! Hard disks on the IDE ports of a PC, which emulators have too. Reads and writes wait for the disk.
 
-use crate::disk::{is_ours, Disk, DiskError, SECTOR};
+use crate::files::{Disk, DiskError, SECTOR};
 use crate::port;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 /// A place for a disk: the first port, and which of the two disks there
 #[derive(Clone, Copy)]
@@ -22,12 +24,12 @@ const BUSY: u8 = 0x80;
 const FAILED: u8 = 0x21;
 const READY: u8 = 8;
 
-/// The first disk that is for MuruOS. Others are only looked at.
-pub fn find() -> Option<Ata> {
+pub fn find() -> Vec<Box<dyn Disk>> {
     [(0x1f0, false), (0x1f0, true), (0x170, false), (0x170, true)]
         .into_iter()
         .filter_map(|(port, second)| Ata::at(port, second))
-        .find_map(|mut disk| is_ours(&mut disk).then_some(disk))
+        .map(|disk| Box::new(disk) as _)
+        .collect()
 }
 
 impl Ata {
@@ -74,17 +76,17 @@ impl Ata {
         for _ in 0..50_000_000 {
             let status = self.status();
             if status & BUSY == 0 {
-                return if status & FAILED == 0 { Ok(status) } else { Err(DiskError::Broken) };
+                return if status & FAILED == 0 { Ok(status) } else { Err(DiskError) };
             }
             core::hint::spin_loop();
         }
-        Err(DiskError::Broken)
+        Err(DiskError)
     }
 
     /// Moves a sector once the disk is ready for it.
     fn data(&self, mut f: impl FnMut(&Self)) -> Result<(), DiskError> {
         if self.wait()? & READY == 0 {
-            return Err(DiskError::Broken);
+            return Err(DiskError);
         }
         f(self);
         Ok(())

@@ -21,9 +21,10 @@ mod tree;
 
 pub use copy::{Receiver, Sender};
 pub use files::{Attributes, Entry, Kind, Node, ROOT_FOLDER};
-pub use pool::{format, FileSystem, Pool, MARK};
+pub use pool::{format, is_in_pool, FileSystem, Pool, MARK};
 pub use snapshot::{Scrubbed, Snapshot};
 pub use store::{Disk, DiskError, Memory, SECTOR, UNIT};
+pub use sum::sum;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

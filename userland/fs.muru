@@ -1,0 +1,155 @@
+# fs [COMMAND]: the disk, the file systems on it, and their snapshots. `fs help` shows the commands.
+
+import "lib/copy.muru"
+import "lib/dates.muru"
+import "lib/system.muru"
+import "lib/tool.muru"
+import std/bytes
+import std/io
+import std/list
+
+help : bytes
+help = bytes.join([
+  "fs                             the disk, and the file systems on it",
+  "fs snapshots PATH              the snapshots of a file system",
+  "fs snapshot PATH@NAME          keeps a file system as it is now, readable in PATH/.snapshots/NAME",
+  "fs back PATH@NAME              makes a file system what it was at its last snapshot",
+  "fs remove PATH[@NAME]          removes a snapshot, or a file system without snapshots",
+  "fs create PATH                 makes a file system, such as /data",
+  "fs clone PATH@NAME NEW         makes a file system that starts with the files of a snapshot",
+  "fs quota PATH SIZE             limits the size of a file system, such as 500M; 0 is no limit",
+  "fs send PATH@NAME [PATH@OLD]   writes a snapshot to the output, or only what changed since an older one",
+  "fs receive PATH                reads one from the input, into a new file system or the copy that has the older one",
+  "fs writable PATH               lets a received copy be changed; it can't receive any more after that",
+  "fs scrub                       reads everything on the disk, and repairs what another disk has right",
+], "\n") ++ "\n"
+
+main!([]) =
+  match (answer!(["status"]), answer!(["list"]))
+    (Ok(status), Ok(all)) ->
+      match bytes.split(bytes.trim(status), '\t')
+        [place, size, free, disks, working, repaired] ->
+          io.print!(place!(place, disks, working) ++ ": " ++ human(size) ++ ", " ++ human(free) ++ " free\n")
+          if repaired != "0" then io.print!(repaired ++ " bad blocks were repaired since the start\n") else ()
+        _ -> ()
+      table!(["file system", "size", "limit", ""], list.map(rows(all), system))
+    (Error(why), _) -> tool.fail!("fs", "status", why)
+    (_, Error(why)) -> tool.fail!("fs", "status", why)
+main!(["help" | "--help" | "-h"]) =
+  io.print!(help)
+  0
+main!(["snapshots", path]) =
+  match answer!(["snapshots", path])
+    Ok(all) -> table!(["snapshot", "size", "made"], list.map(rows(all), snapshot))
+    Error(why) -> tool.fail!("fs", path, why)
+main!(["send", snapshot]) = send!(["send", snapshot])
+main!(["send", snapshot, old]) = send!(["send", snapshot, old])
+main!(["receive", path]) =
+  match system.storage!(["receive", path])
+    Error(why) -> tool.fail!("fs", path, why)
+    Ok(stream) ->
+      match copy.pour!(io.stdin, stream)
+        Ok(_) -> tool.check!(whole(io.sync!(stream)), "fs", path)
+        problem -> tool.check!(whole(problem), "fs", path)
+main!(["scrub"]) =
+  match answer!(["scrub"])
+    Error(why) -> tool.fail!("fs", "scrub", why)
+    Ok(text) ->
+      match bytes.split(bytes.trim(text), '\t')
+        [blocks, repaired, damaged, space] ->
+          io.print!(blocks ++ " blocks, " ++ repaired ++ " repaired, " ++ damaged ++ " damaged\n")
+          if space != "right" then io.print!("The list of free blocks is wrong.\n") else ()
+          if damaged == "0" and space == "right" then 0 else 1
+        _ -> 1
+main!(["quota", path, size]) =
+  match size_of(size)
+    Some(n) -> done!(["quota", path, bytes.from_int(n)], path)
+    None -> tool.fail!("fs", size, "Not a size")
+main!(["writable", path]) = done!(["copy", path, "off"], path)
+main!(["clone", from, to]) = done!(["clone", from, to], to)
+main!([command, path]) if list.contains(["snapshot", "back", "remove", "create"], command) = done!([command, path], path)
+main!(_) =
+  io.warn!(help)
+  2
+
+done! : ([bytes], bytes) -> i32
+done!(command, path) =
+  match answer!(command)
+    Ok(_) -> 0
+    Error(why) -> tool.fail!("fs", path, why)
+
+answer! : [bytes] -> Result(bytes)
+answer!(command) =
+  match system.storage!(command)
+    Error(why) -> Error(why)
+    Ok(stream) ->
+      text = io.read_all!(stream)
+      io.close!(stream)
+      text
+
+send!(command) =
+  if io.is_terminal!(io.stdout) then
+    tool.fail!("fs", command[1], "The stream isn't text. Write it to a file with >, or to another program with |")
+  else
+    match system.storage!(command)
+      Error(why) -> tool.fail!("fs", command[1], why)
+      Ok(stream) -> tool.check!(copy.pour!(stream, io.stdout), "fs", command[1])
+
+whole : Result(()) -> Result(())
+whole(Error("Input/output error")) = Error("The stream is damaged, or its end is missing")
+whole(Error(why)) = Error(system.storage_problem(why))
+whole(result) = result
+
+place!(place, disks, working) =
+  if place == "memory" then "in memory, until the next start"
+  else if disks == "1" then "on a disk"
+  else if disks == working then "on " ++ disks ++ " disks with the same contents"
+  else "on " ++ working ++ " of " ++ disks ++ " disks, the others don't work"
+
+rows : bytes -> [[bytes]]
+rows(text) = list.map(bytes.lines(text), line => bytes.split(line, '\t'))
+
+system : [bytes] -> [bytes]
+system([path, size, limit, copied]) =
+  [path, human(size), if limit == "0" then "-" else human(limit), if copied == "" then "" else "a copy, read-only"]
+system(row) = row
+
+snapshot : [bytes] -> [bytes]
+snapshot([path, size, time]) =
+  match bytes.to_int(time)
+    Some(seconds) -> [path, human(size), dates.minutes(seconds * 1_000_000_000)]
+    None -> [path, human(size), ""]
+snapshot(row) = row
+
+human : bytes -> bytes
+human(size) =
+  match bytes.to_int(size)
+    Some(n) -> tool.human(n)
+    None -> size
+
+table! : ([bytes], [[bytes]]) -> i32
+table!(head, all) =
+  width = list.fold(all, 11, (most, row) => max(most, len(row[0])))
+  list.each!([head] ++ all, row => io.print!(line(row, width)))
+  0
+
+line : ([bytes], i32) -> bytes
+line([first, size, ..rest], width) =
+  text = bytes.pad_right(first, width) ++ "  " ++ bytes.pad_left(size, 8) ++ list.fold(rest, "", (out, t) => out ++ "  " ++ bytes.pad_right(t, 8))
+  bytes.trim(text) ++ "\n"
+line(row, _) = bytes.join(row, "  ") ++ "\n"
+
+# `500M`, `2G` or a number of bytes
+size_of : bytes -> Option(i64)
+size_of("") = None
+size_of(text) =
+  n = len(text) - 1
+  unit =
+    match text[n]
+      'K' | 'k' -> 1024
+      'M' | 'm' -> 1048576
+      'G' | 'g' -> 1073741824
+      _ -> 1
+  match bytes.to_int(if unit == 1 then text else slice(text, 0, n))
+    Some(number) if number >= 0 -> Some(number * unit)
+    _ -> None

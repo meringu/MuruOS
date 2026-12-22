@@ -38,6 +38,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// How many bytes its files have on the disk. Others can have the same blocks.
+    pub fn bytes(&self) -> u64 {
+        self.units * UNIT as u64
+    }
+
     fn write(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.text(&self.name);
@@ -389,8 +394,9 @@ impl Pool {
                 let data = self.store.good_copy(&ptr)?;
                 whole &= self.store.raw.disks[disk].write(ptr.at * sectors, &data).is_ok();
             }
-            // Everything before the first block of a file: the bits for the units in use, and the starts
-            for unit in 0..self.store.space.first() {
+            // Everything before the first block of a file: the bits for the units in use, and the starts, also those at the end
+            let units = self.store.space.units();
+            for unit in (0..self.store.space.first()).chain(units - crate::pool::places_at_end()..units) {
                 let sectors = (UNIT / SECTOR) as u64;
                 let mut data = alloc::vec![0; UNIT];
                 let from = self.store.raw.behind.iter().position(|b| !b).ok_or(Error::Broken)?;

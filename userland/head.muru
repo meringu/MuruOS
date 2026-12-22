@@ -1,18 +1,35 @@
-# head [-n COUNT] [FILE...]: the first lines, 10 of them
+# head [-n COUNT] [-c COUNT] [FILE...]: the first lines, 10 of them, or with -c the first bytes
 
 import "lib/tool.muru"
 import std/io
 
 main!(args) =
-  (n, names) = tool.count_option(args, 10)
+  match args
+    ["-c", count, ..names] -> show!(names, (stream) => first!(stream, tool.whole(count, 0)))
+    _ ->
+      (n, names) = tool.count_option(args, 10)
+      show!(names, stream => top!(stream, n))
+
+show! : ([bytes], io.Stream ->! Result(())) -> i32
+show!(names, print!) =
   many = len(names) > 1
   (status, _) =
     tool.files!("head", names, true, (stream, name, first) =>
       if many then io.print!((if first then "" else "\n") ++ "==> " ++ name ++ " <==\n") else ()
-      match top!(stream, n)
+      match print!(stream)
         Ok(_) -> Ok(false)
         Error(why) -> Error(why))
   status
+
+first! : (io.Stream, i32) -> Result(())
+first!(_, n) if n < 1 = Ok(())
+first!(stream, n) =
+  match io.read!(stream)
+    Error(why) -> Error(why)
+    Ok("") -> Ok(())
+    Ok(piece) ->
+      io.print!(slice(piece, 0, n))
+      first!(stream, n - len(piece))
 
 # Stops reading as soon as it has enough, so that it also ends when the input doesn't.
 top! : (io.Stream, i32) -> Result(())

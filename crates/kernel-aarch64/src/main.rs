@@ -14,13 +14,14 @@ mod uart;
 mod virtio;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
 use muru_core::console::Console;
 use muru_core::fbcon::{Framebuffer, PixelFormat};
+use muru_core::files::Disk;
 use muru_core::host::Host;
 use muru_core::process::Kernel;
-use muru_core::vfs::Vfs;
 use platform::p;
 use spin::Mutex;
 
@@ -53,8 +54,6 @@ macro_rules! println {
 
 struct Aarch64Host {
     rng: u64,
-    #[cfg(feature = "virt")]
-    disk: Option<virtio::VirtioDisk>,
 }
 
 impl Host for Aarch64Host {
@@ -79,9 +78,14 @@ impl Host for Aarch64Host {
             *b = (self.rng >> 24) as u8;
         }
     }
-    #[cfg(feature = "virt")]
-    fn disk(&mut self) -> Option<&mut dyn muru_core::disk::Disk> {
-        self.disk.as_mut().map(|d| d as _)
+    fn disks(&mut self) -> Vec<Box<dyn Disk>> {
+        #[cfg(feature = "virt")]
+        return virtio::find_disks();
+        #[cfg(not(feature = "virt"))]
+        Vec::new()
+    }
+    fn memory(&self) -> usize {
+        HEAP_SIZE
     }
     #[cfg(feature = "virt")]
     fn card(&mut self) -> Option<Box<dyn muru_core::net::Card>> {
@@ -149,16 +153,8 @@ extern "C" fn kmain(_dtb: usize) -> ! {
 
     println!("MuruOS 0.3 on aarch64 ({}): {} MiB heap at {:#x}", p::NAME, HEAP_SIZE >> 20, heap_start);
 
-    let mut fs = Vfs::new();
-    if let Err(e) = fs.load_tar(INITRAMFS) {
-        println!("initramfs: {e:?}");
-    }
-    let host = Box::new(Aarch64Host {
-        rng: 0x9E37_79B9_7F4A_7C15 ^ time::count(),
-        #[cfg(feature = "virt")]
-        disk: virtio::find_disk(),
-    });
-    Kernel::new(fs, host).run_shell()
+    let host = Box::new(Aarch64Host { rng: 0x9E37_79B9_7F4A_7C15 ^ time::count() });
+    Kernel::new(INITRAMFS, host).run_shell()
 }
 
 /// Route PL011 to GPIO 14/15 (alt function 0) and turn pulls off.

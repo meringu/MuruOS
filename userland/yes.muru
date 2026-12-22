@@ -7,7 +7,7 @@ main!(args) =
   line = (if args == [] then "y" else bytes.join(args, " ")) ++ "\n"
   forever!(bytes.repeat(line, max(1, 4096 / len(line))))
 
+forever! : bytes -> i32
 forever!(text) =
-  match io.write!(io.stdout, text)
-    Ok(_) -> forever!(text)
-    Error(_) -> 0
+  io.print!(text)
+  forever!(text)

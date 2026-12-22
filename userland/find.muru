@@ -1,4 +1,4 @@
-# find [PATH...] [-name PATTERN] [-type f|d]: everything under a path
+# find [PATH...] [-name PATTERN] [-type f|d|l]: everything under a path
 
 import "lib/pattern.muru"
 import "lib/tool.muru"
@@ -11,8 +11,8 @@ main!(args) = options!(args, [], "*", "")
 options! : ([bytes], [bytes], bytes, bytes) -> i32
 options!([], paths, name, kind) = each!(if paths == [] then ["."] else paths, name, kind, 0)
 options!(["-name", name, ..rest], paths, _, kind) = options!(rest, paths, name, kind)
-options!(["-type", kind, ..rest], paths, name, _) if kind == "f" or kind == "d" = options!(rest, paths, name, kind)
-options!(["-" ++ _, ..], _, _, _) = tool.usage!("find [PATH...] [-name PATTERN] [-type f|d]")
+options!(["-type", kind, ..rest], paths, name, _) if kind == "f" or kind == "d" or kind == "l" = options!(rest, paths, name, kind)
+options!(["-" ++ _, ..], _, _, _) = tool.usage!("find [PATH...] [-name PATTERN] [-type f|d|l]")
 options!([path, ..rest], paths, name, kind) = options!(rest, paths ++ [path], name, kind)
 
 each!([], _, _, status) = status
@@ -26,5 +26,10 @@ each!([path, ..rest], name, wanted, status) =
 
 show! : (bytes, file.Kind, bytes, bytes) -> ()
 show!(path, kind, name, wanted) =
-  right = wanted == "" or (kind == file.Folder) == (wanted == "d")
+  right =
+    match kind
+      _ if wanted == "" -> true
+      file.Folder -> wanted == "d"
+      file.Link -> wanted == "l"
+      _ -> wanted == "f"
   if right and pattern.name_fits(name, file.name(path)) then io.print!(path ++ "\n") else ()

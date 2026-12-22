@@ -163,6 +163,15 @@ fn units(disk: &dyn Disk) -> u64 {
     disk.sectors() / (UNIT / SECTOR) as u64
 }
 
+/// Whether a disk belongs to a pool already
+pub fn is_in_pool(disk: &mut dyn Disk) -> bool {
+    let mut data = alloc::vec![0; UNIT];
+    let ends = units(disk).checked_sub(STARTS).into_iter().flat_map(|end| end..end + STARTS);
+    (FIRST_START..FIRST_START + STARTS)
+        .chain(ends)
+        .any(|unit| disk.read(unit * (UNIT / SECTOR) as u64, &mut data).is_ok() && Start::read(&data).is_some())
+}
+
 /// How many units at the end of the disk are for starts
 pub(crate) fn places_at_end() -> u64 {
     STARTS
@@ -261,6 +270,24 @@ impl Pool {
         Err(Error::Damaged)
     }
 
+    /// Adds an empty disk, which gets a copy of everything.
+    pub fn attach(&mut self, disk: Box<dyn Disk>) -> Result<()> {
+        if units(&*disk) < self.store.space.units() {
+            return Err(Error::NoSpace);
+        }
+        self.commit()?;
+        self.store.raw.disks.push(disk);
+        self.store.raw.behind.push(true);
+        let mut had = alloc::vec![self.last_commit(); self.store.raw.disks.len()];
+        *had.last_mut().expect("it was just added") = 0;
+        self.catch_up(&had)
+    }
+
+    /// For each disk, whether it can be used. One that couldn't be written has to be opened again.
+    pub fn disks(&self) -> Vec<bool> {
+        self.store.raw.behind.iter().map(|b| !b).collect()
+    }
+
     /// Whether the first blocks of everything can be read
     fn usable(&mut self) -> bool {
         self.list()
@@ -325,6 +352,12 @@ impl Pool {
         self.make_root_folder(id)?;
         self.commit()?;
         Ok(id)
+    }
+
+    /// How many bytes a file system may have, or 0, and whether it is a copy from another pool
+    pub fn limits(&mut self, id: u64) -> Result<(u64, bool)> {
+        let (info, _) = self.info(id)?;
+        Ok((info.quota * UNIT as u64, info.copy))
     }
 
     pub fn set_quota(&mut self, id: u64, bytes: u64) -> Result<()> {
@@ -435,7 +468,7 @@ impl Pool {
             store.raw.write(at, &start)?;
         }
         store.raw.flush()?;
-        store.space.saved(store.commit);
+        store.space.saved(&mut store.raw, store.commit);
         store.commit += 1;
         self.log = Log::new(sum(&start[..SECTOR]));
         Ok(())

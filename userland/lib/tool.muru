@@ -124,10 +124,8 @@ lines_after!(stream, left, state, step) =
         Ok(last)
     Ok(piece) ->
       (rest, next, out) = lines_in(left ++ piece, len(left), state, "", step)
-      match io.write!(io.stdout, out)
-        Ok(_) -> lines_after!(stream, rest, next, step)
-        # Nobody reads the output any more.
-        Error(_) -> Ok(next)
+      io.print!(out)
+      lines_after!(stream, rest, next, step)
 
 lines_in : (bytes, i32, a, bytes, (a, bytes) -> (a, bytes)) -> (bytes, a, bytes)
 lines_in(text, at, state, out, step) =
@@ -153,9 +151,8 @@ print_from!([line, ..rest], out) =
   if len(out) < 8192 then
     print_from!(rest, out ++ line ++ "\n")
   else
-    match io.write!(io.stdout, out)
-      Ok(_) -> print_from!(rest, line ++ "\n")
-      Error(_) -> ()
+    io.print!(out)
+    print_from!(rest, line ++ "\n")
 
 # A size as `ls -h` and `du -h` show it
 export human : i64 -> bytes

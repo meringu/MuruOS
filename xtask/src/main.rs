@@ -7,7 +7,7 @@
 //!   run [--bios]        boot in QEMU (window + serial on the terminal)
 //!   test-boot [--bios]  boot headless, type commands on the serial port, check the replies
 //!   test-boot-i686      boot the 32-bit kernel (the one the website runs) in QEMU
-//!   disk FILE            make a disk image that MuruOS keeps /home on
+//!   disk FILE            make an empty disk image for the files of MuruOS
 //!   web                 build the static site in target/web (page + i686 kernel + v86)
 //!   kernel-aarch64 [--platform virt|rpi3|rpi4]       build the aarch64 kernel
 //!   pi-image --platform rpi3|rpi4                    kernel8.img + config.txt for an SD card
@@ -145,33 +145,67 @@ fn ovmf() -> Option<PathBuf> {
 }
 
 thread_local! {
-    static CONTAINER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Its name, and where the files are that were copied into it
+    static CONTAINER: std::cell::RefCell<Option<(String, Vec<(PathBuf, String)>)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// A disk that MuruOS takes for `/home`. It writes only to one that starts like this.
+/// A disk for the files of MuruOS. It writes only to one that starts like this.
 fn new_disk(path: &Path) {
-    let mut data = vec![0; 16 << 20];
-    data[..muru_core::disk::MARK.len()].copy_from_slice(muru_core::disk::MARK);
+    let mut data = vec![0; 64 << 20];
+    data[..muru_core::files::MARK.len()].copy_from_slice(muru_core::files::MARK);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, data).unwrap();
 }
 
-/// The disk for `run`, which stays, or a new one for a test
-fn home_disk(test: bool) -> PathBuf {
-    let path = root().join(if test { "target/test-home.img" } else { "target/home.img" });
-    if test || !path.exists() {
+/// The disk for `run`, which stays
+fn home_disk() -> PathBuf {
+    let path = root().join("target/home.img");
+    if !path.exists() {
         new_disk(&path);
     }
     path
 }
 
-/// Gets the disk back from the container, if QEMU ran in one.
-fn keep_disk(path: &Path) {
+/// Where a disk is in the container
+fn inside(n: usize) -> String {
+    format!("/home{n}.img")
+}
+
+/// Gets the disks back from the container, if QEMU ran in one.
+fn keep_disks(paths: &[&Path]) {
     CONTAINER.with(|c| {
-        if let Some(name) = c.borrow().as_ref() {
-            run(Command::new("docker").arg("cp").arg(format!("{name}:/home.img")).arg(path));
+        if let Some((name, files)) = c.borrow().as_ref() {
+            for (path, inside) in files.iter().filter(|f| paths.contains(&f.0.as_path())) {
+                run(Command::new("docker").args(["cp", "-q"]).arg(format!("{name}:{inside}")).arg(path));
+            }
         }
     });
+}
+
+/// QEMU with its files and disks, on this computer or in the container. `args` gets their paths.
+fn qemu(
+    program: &str,
+    files: &[(&Path, &str)],
+    disks: &[&Path],
+    args: impl Fn(&[String], &[String]) -> Vec<String>,
+) -> Command {
+    if have(program) {
+        let here = |p: &Path| p.display().to_string();
+        let files: Vec<_> = files.iter().map(|f| here(f.0)).collect();
+        let disks: Vec<_> = disks.iter().map(|d| here(d)).collect();
+        let mut c = Command::new(program);
+        c.args(args(&files, &disks));
+        return c;
+    }
+    let places: Vec<String> = (0..disks.len()).map(inside).collect();
+    let mut all = files.to_vec();
+    all.extend(disks.iter().zip(&places).map(|(d, p)| (*d, &p[..])));
+    let files: Vec<_> = files.iter().map(|f| f.1.to_string()).collect();
+    container_command(program, &args(&files, &places), &all)
+}
+
+fn drives(disks: &[String]) -> impl Iterator<Item = String> + '_ {
+    disks.iter().flat_map(|d| ["-drive".into(), format!("format=raw,file={d}")])
 }
 
 /// A network card. Port 80 of 10.0.2.100 answers with a page, for the tests.
@@ -183,7 +217,7 @@ fn network(card: &str) -> [String; 4] {
     ["-netdev".into(), format!("user,id=net,{server}"), "-device".into(), format!("{card},netdev=net")]
 }
 
-fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, img: &str, home: &str) -> Vec<String> {
+fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, disks: &[String]) -> Vec<String> {
     let mut args: Vec<String> = vec!["-m".into(), "512M".into(), "-serial".into(), serial.into(), "-no-reboot".into()];
     if !display {
         args.extend(["-display".into(), "none".into()]);
@@ -192,9 +226,7 @@ fn qemu_args(bios: bool, display: bool, serial: &str, fw: &str, img: &str, home:
         args.extend(["-drive".into(), format!("if=pflash,format=raw,readonly=on,file={fw}")]);
     }
     args.extend(network("ne2k_pci"));
-    for disk in [img, home] {
-        args.extend(["-drive".into(), format!("format=raw,file={disk}")]);
-    }
+    args.extend(drives(disks));
     args
 }
 
@@ -222,7 +254,8 @@ fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) ->
     let mut create = Command::new("docker");
     create.args(["create", "-i", "--name", &name, QEMU_IMAGE, program]).args(args);
     run(&mut create);
-    CONTAINER.with(|c| *c.borrow_mut() = Some(name.clone()));
+    let list = files.iter().map(|(path, inside)| (path.to_path_buf(), inside.to_string())).collect();
+    CONTAINER.with(|c| *c.borrow_mut() = Some((name.clone(), list)));
     for (host, inside) in files {
         run(Command::new("docker").arg("cp").arg(host).arg(format!("{name}:{inside}")));
     }
@@ -233,55 +266,40 @@ fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) ->
 
 fn cleanup() {
     CONTAINER.with(|c| {
-        if let Some(n) = c.borrow_mut().take() {
+        if let Some((n, _)) = c.borrow_mut().take() {
             let _ = Command::new("docker").args(["rm", "-f", &n]).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
     });
 }
 
-fn qemu_command(img: &Path, home: &Path, bios: bool, display: bool, serial: &str) -> Command {
-    if have("qemu-system-x86_64") && (bios || ovmf().is_some()) {
-        let fw = ovmf().map(|p| p.display().to_string()).unwrap_or_default();
-        let mut c = Command::new("qemu-system-x86_64");
-        c.args(qemu_args(bios, display, serial, &fw, &img.display().to_string(), &home.display().to_string()));
-        return c;
-    }
-    let args = qemu_args(bios, display, serial, "/usr/share/OVMF/OVMF_CODE_4M.fd", "/disk.img", "/home.img");
-    container_command("qemu-system-x86_64", &args, &[(img, "/disk.img"), (home, "/home.img")])
+fn qemu_command(img: &Path, homes: &[&Path], bios: bool, display: bool, serial: &str) -> Command {
+    let fw = ovmf().filter(|_| have("qemu-system-x86_64"));
+    let fw = fw.map_or("/usr/share/OVMF/OVMF_CODE_4M.fd".into(), |p| p.display().to_string());
+    let disks = [&[img], homes].concat();
+    qemu("qemu-system-x86_64", &[], &disks, |_, disks| qemu_args(bios, display, serial, &fw, disks))
 }
 
 /// QEMU for the aarch64 kernels. `platform` is virt, rpi3 or rpi4 (rpi4 needs QEMU 9+).
-fn qemu_aarch64(elf: &Path, home: &Path, platform: &str, serial: &str) -> Command {
+fn qemu_aarch64(elf: &Path, homes: &[&Path], platform: &str, serial: &str) -> Command {
     let machine: &[&str] = match platform {
-        "virt" => &["-M", "virt", "-cpu", "cortex-a72", "-m", "1G"],
+        "virt" => &["-M", "virt", "-cpu", "cortex-a72", "-m", "1G", "-global", "virtio-mmio.force-legacy=false"],
         "rpi3" => &["-M", "raspi3b"],
         "rpi4" => &["-M", "raspi4b"],
         p => panic!("unknown platform {p}"),
     };
-    let mut args: Vec<String> = machine.iter().map(|s| s.to_string()).collect();
-    args.extend(["-display".into(), "none".into(), "-serial".into(), serial.into(), "-no-reboot".into()]);
-    let disk = |path: &str| -> Vec<String> {
-        if platform != "virt" {
-            return Vec::new();
+    let virt = platform == "virt";
+    qemu("qemu-system-aarch64", &[(elf, "/kernel.elf")], if virt { homes } else { &[] }, |files, disks| {
+        let mut args: Vec<String> = machine.iter().map(|s| s.to_string()).collect();
+        args.extend(["-display", "none", "-serial", serial, "-no-reboot", "-kernel", &files[0]].map(String::from));
+        if virt {
+            args.extend(network("virtio-net-device"));
         }
-        let drive = format!("if=none,id=home,format=raw,file={path}");
-        let mut all = Vec::from(network("virtio-net-device"));
-        all.extend(
-            ["-global", "virtio-mmio.force-legacy=false", "-drive", &drive, "-device", "virtio-blk-device,drive=home"]
-                .map(String::from),
-        );
-        all
-    };
-    if have("qemu-system-aarch64") {
-        args.extend(disk(&home.display().to_string()));
-        args.extend(["-kernel".into(), elf.display().to_string()]);
-        let mut c = Command::new("qemu-system-aarch64");
-        c.args(args);
-        return c;
-    }
-    args.extend(disk("/home.img"));
-    args.extend(["-kernel".into(), "/kernel.elf".into()]);
-    container_command("qemu-system-aarch64", &args, &[(elf, "/kernel.elf"), (home, "/home.img")])
+        for (n, disk) in disks.iter().enumerate() {
+            args.extend(["-drive".into(), format!("if=none,id=home{n},format=raw,file={disk}")]);
+            args.extend(["-device".into(), format!("virtio-blk-device,drive=home{n}")]);
+        }
+        args
+    })
 }
 
 fn kernel_i686() -> PathBuf {
@@ -291,21 +309,15 @@ fn kernel_i686() -> PathBuf {
     dir.join("target/i686-muruos/release/muruos-i686")
 }
 
-fn qemu_i386(elf: &Path, home: &Path, serial: &str) -> Command {
-    let mut args: Vec<String> =
-        ["-m", "512M", "-display", "none", "-no-reboot", "-serial"].iter().map(|s| s.to_string()).collect();
-    args.push(serial.into());
-    args.extend(network("ne2k_pci"));
-    if have("qemu-system-i386") {
-        args.extend(["-drive".into(), format!("format=raw,file={}", home.display())]);
-        args.extend(["-kernel".into(), elf.display().to_string()]);
-        let mut c = Command::new("qemu-system-i386");
-        c.args(args);
-        return c;
-    }
-    args.extend(["-drive".into(), "format=raw,file=/home.img".into()]);
-    args.extend(["-kernel".into(), "/kernel.elf".into()]);
-    container_command("qemu-system-i386", &args, &[(elf, "/kernel.elf"), (home, "/home.img")])
+fn qemu_i386(elf: &Path, homes: &[&Path], serial: &str) -> Command {
+    qemu("qemu-system-i386", &[(elf, "/kernel.elf")], homes, |files, disks| {
+        let mut args: Vec<String> =
+            ["-m", "512M", "-display", "none", "-no-reboot", "-serial", serial].map(String::from).into();
+        args.extend(network("ne2k_pci"));
+        args.extend(drives(disks));
+        args.extend(["-kernel".into(), files[0].clone()]);
+        args
+    })
 }
 
 // v86 (browser PC emulator) assets, pinned. The BIOS files are not in the npm package.
@@ -354,7 +366,7 @@ fn web() -> PathBuf {
 
 fn test_boot_i686() {
     let elf = kernel_i686();
-    drive(qemu_i386(&elf, &home_disk(true), "stdio"), "i686 multiboot", true, true);
+    drive(&|disks| qemu_i386(&elf, disks, "stdio"), "i686 multiboot", true, true);
 }
 
 fn kernel_aarch64(platform: &str) -> PathBuf {
@@ -400,24 +412,24 @@ fn pi_image(platform: &str) -> PathBuf {
 
 fn test_boot_aarch64(platform: &str) {
     let elf = kernel_aarch64(platform);
-    let cmd = qemu_aarch64(&elf, &home_disk(true), platform, "stdio");
-    drive(cmd, &format!("aarch64 {platform}"), platform == "virt", platform == "virt");
+    let machine = |disks: &[&Path]| qemu_aarch64(&elf, disks, platform, "stdio");
+    drive(&machine, &format!("aarch64 {platform}"), platform == "virt", platform == "virt");
 }
 
 fn test_boot(bios: bool) {
     let (uefi, bios_img) = images();
     let img = if bios { bios_img } else { uefi };
     drive(
-        qemu_command(&img, &home_disk(true), bios, false, "stdio"),
+        &|disks| qemu_command(&img, disks, bios, false, "stdio"),
         if bios { "x86_64 BIOS" } else { "x86_64 UEFI" },
         true,
         true,
     );
 }
 
-/// Boot a command that exposes the guest's serial port on stdio, type at it, and check the replies. With a disk, turn it
-/// off and on again, and see whether a file is still there.
-fn drive(mut cmd: Command, what: &str, disk: bool, net: bool) {
+/// Boot a command that exposes the guest's serial port on stdio, type at it, and check the replies. With a disk, start it
+/// again with a second one, and then with only that one, which must have the files too.
+fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: bool) {
     let count = format!("{:7}", fs::read_dir(root().join("target/userland")).unwrap().count());
     let mut steps = vec![
         ("", ":~$ "),
@@ -436,11 +448,37 @@ fn drive(mut cmd: Command, what: &str, disk: bool, net: bool) {
         steps.push(("fetch 10.0.2.100/page | tr a-z A-Z\r", "FROM A WEB PAGE"));
     }
     if disk {
-        steps.push(("mkdir -p a/b; echo from the disk > a/b/c; poweroff\r", "Powering off."));
+        steps.push(("mkdir -p a/b; echo from the disk > a/b/c; fs snapshot /home@first\r", ":~$ "));
+        steps.push(("rm -r a; poweroff\r", "Powering off."));
     }
-    let mut ok = talk(&mut cmd, &steps);
+    let disks = ["target/test-home.img", "target/test-mirror.img"].map(|p| root().join(p));
+    let [first, second] = disks.each_ref().map(|d| d.as_path());
+    if disk {
+        new_disk(first);
+        new_disk(second);
+    }
+    let mut ok = talk(&mut machine(&[first][..disk as usize]), &steps);
     if ok && disk {
-        ok = talk(&mut cmd, &[("", ":~$ "), ("cat a/b/c | tr a-z A-Z; ls\r", "FROM THE DISK"), ("\r", "hello.wasm")]);
+        keep_disks(&[first]);
+        let steps = [
+            ("", "It has a copy of all files now."),
+            ("", ":~$ "),
+            ("ls; cat .snapshots/first/a/b/c | tr a-z A-Z\r", "FROM THE DISK"),
+            ("fs back /home@first; cat a/b/c | rev\r", "ksid eht morf"),
+            ("fs scrub\r", " 0 repaired, 0 damaged"),
+            ("poweroff\r", "Powering off."),
+        ];
+        ok = talk(&mut machine(&[first, second]), &steps);
+    }
+    if ok && disk {
+        keep_disks(&[first, second]);
+        let steps = [
+            ("", ":~$ "),
+            ("cat a/b/c | tr a-z A-Z; ls\r", "FROM THE DISK"),
+            ("fs scrub\r", " 0 repaired, 0 damaged"),
+            ("poweroff\r", "Powering off."),
+        ];
+        ok = talk(&mut machine(&[second]), &steps);
     }
     cleanup();
     if !ok {
@@ -524,9 +562,9 @@ fn main() {
         }
         Some("run") => {
             let (u, b) = images();
-            let home = home_disk(false);
-            run(&mut qemu_command(if bios { &b } else { &u }, &home, bios, true, "stdio"));
-            keep_disk(&home);
+            let home = home_disk();
+            run(&mut qemu_command(if bios { &b } else { &u }, &[&home], bios, true, "stdio"));
+            keep_disks(&[&home]);
             cleanup();
         }
         Some("test-boot") => test_boot(bios),
@@ -546,9 +584,9 @@ fn main() {
         Some("kernel-aarch64") => println!("{}", kernel_aarch64(&platform).display()),
         Some("pi-image") => println!("{}", pi_image(&platform).display()),
         Some("run-aarch64") => {
-            let home = home_disk(false);
-            run(&mut qemu_aarch64(&kernel_aarch64(&platform), &home, &platform, "stdio"));
-            keep_disk(&home);
+            let home = home_disk();
+            run(&mut qemu_aarch64(&kernel_aarch64(&platform), &[&home], &platform, "stdio"));
+            keep_disks(&[&home]);
             cleanup();
         }
         Some("test-boot-aarch64") => test_boot_aarch64(&platform),

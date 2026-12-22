@@ -1,11 +1,11 @@
-//! The disk and the network card of QEMU's `virt` machine: virtio 1.0 over MMIO. The kernel asks whether something is done.
+//! The disks and the network card of QEMU's `virt` machine: virtio 1.0 over MMIO. The kernel asks whether something is done.
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
-use muru_core::disk::{is_ours, Disk, DiskError};
+use muru_core::files::{Disk, DiskError};
 use muru_core::net::Card;
 
 const FIRST: usize = 0x0a00_0000;
@@ -37,10 +37,10 @@ const DISK: u32 = 2;
 struct Device(usize);
 
 impl Device {
-    fn find(kind: u32) -> Option<Device> {
+    fn find(kind: u32) -> impl Iterator<Item = Device> {
         (0..PLACES)
             .map(|n| Device(FIRST + n * STEP))
-            .find(|d| d.get(MAGIC) == 0x7472_6976 && d.get(VERSION) == 2 && d.get(KIND) == kind)
+            .filter(move |d| d.get(MAGIC) == 0x7472_6976 && d.get(VERSION) == 2 && d.get(KIND) == kind)
     }
 
     fn get(&self, at: usize) -> u32 {
@@ -188,17 +188,18 @@ pub struct VirtioDisk {
     flush: bool,
 }
 
-/// The disk, if it is for MuruOS
-pub fn find_disk() -> Option<VirtioDisk> {
+pub fn find_disks() -> Vec<Box<dyn Disk>> {
+    Device::find(DISK).filter_map(open_disk).map(|disk| Box::new(disk) as _).collect()
+}
+
+fn open_disk(device: Device) -> Option<VirtioDisk> {
     const FLUSH: u32 = 1 << 9;
-    let device = Device::find(DISK)?;
     let flush = device.start(FLUSH)? != 0;
     let queue = Queue::new(device, 0);
     device.go();
     let sectors = device.get(CONFIG) as u64 | (device.get(CONFIG + 4) as u64) << 32;
     let order = Box::new(Order { kind: 0, unused: 0, sector: 0, result: 0 });
-    let mut disk = VirtioDisk { queue, order, sectors, flush };
-    is_ours(&mut disk).then_some(disk)
+    Some(VirtioDisk { queue, order, sectors, flush })
 }
 
 impl VirtioDisk {
@@ -218,7 +219,7 @@ impl VirtioDisk {
         if self.queue.wait() && unsafe { read_volatile(result) } == 0 {
             Ok(())
         } else {
-            Err(DiskError::Broken)
+            Err(DiskError)
         }
     }
 }
@@ -258,7 +259,7 @@ pub struct VirtioCard {
 
 pub fn find_card() -> Option<VirtioCard> {
     const HAS_ADDRESS: u32 = 1 << 5;
-    let device = Device::find(NETWORK)?;
+    let device = Device::find(NETWORK).next()?;
     device.start(HAS_ADDRESS)?;
     let (arriving, leaving) = (Queue::new(device, 0), Queue::new(device, 1));
     device.go();

@@ -26,6 +26,5 @@ count!(n, step, last, out) =
   else if len(out) < 8192 then
     count!(n + step, step, last, out ++ bytes.from_int(n) ++ "\n")
   else
-    match io.write!(io.stdout, out)
-      Ok(_) -> count!(n, step, last, "")
-      Error(_) -> 0
+    io.print!(out)
+    count!(n, step, last, "")

@@ -1,0 +1,16 @@
+# ln [-sf] TARGET NAME: gives a file a second name. -s makes a symbolic link, which can lead to anything. -f replaces NAME.
+
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/file
+
+usage : bytes
+usage = "ln [-sf] TARGET NAME"
+
+main!(args) =
+  match tool.options!(args, "sf", usage)
+    (letters, [target, name]) ->
+      path = tree.destination!(target, name)
+      _ = if tool.has(letters, 'f') then file.remove!(path) else Ok(())
+      tool.check!(if tool.has(letters, 's') then file.make_link!(path, target) else file.add_name!(target, path), "ln", path)
+    _ -> tool.usage!(usage)

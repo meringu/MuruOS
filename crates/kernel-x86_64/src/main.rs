@@ -10,20 +10,20 @@ mod serial;
 mod time;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use bootloader_api::config::Mapping;
 use bootloader_api::info::MemoryRegionKind;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::fmt::{self, Write};
 use linked_list_allocator::LockedHeap;
-use muru_core::ata::{self, Ata};
+use muru_core::ata;
 use muru_core::console::Console;
-use muru_core::disk::Disk;
+use muru_core::files::Disk;
 use muru_core::fbcon::{Framebuffer, PixelFormat};
 use muru_core::host::Host;
 use muru_core::ne2k;
 use muru_core::net::Card;
 use muru_core::process::Kernel;
-use muru_core::vfs::Vfs;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
 
@@ -65,7 +65,6 @@ macro_rules! println {
 }
 struct X86Host {
     input: input::Input,
-    disk: Option<Ata>,
 }
 
 impl Host for X86Host {
@@ -87,8 +86,11 @@ impl Host for X86Host {
     fn random(&mut self, buf: &mut [u8]) {
         time::random(buf)
     }
-    fn disk(&mut self) -> Option<&mut dyn Disk> {
-        self.disk.as_mut().map(|d| d as _)
+    fn disks(&mut self) -> Vec<Box<dyn Disk>> {
+        ata::find()
+    }
+    fn memory(&self) -> usize {
+        ALLOCATOR.lock().size()
     }
     fn card(&mut self) -> Option<Box<dyn Card>> {
         ne2k::find().map(|c| Box::new(c) as _)
@@ -138,12 +140,8 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
 
     println!("MuruOS 0.3 on x86_64: {} MiB heap, tsc ok", size >> 20);
 
-    let mut fs = Vfs::new();
-    if let Err(e) = fs.load_tar(INITRAMFS) {
-        println!("initramfs: {e:?}");
-    }
-    let host = Box::new(X86Host { input: input::Input::new(), disk: ata::find() });
-    Kernel::new(fs, host).run_shell()
+    let host = Box::new(X86Host { input: input::Input::new() });
+    Kernel::new(INITRAMFS, host).run_shell()
 }
 
 #[panic_handler]

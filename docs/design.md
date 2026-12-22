@@ -37,7 +37,7 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, a di
 
 - **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
 - **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
-- **One file per program.** Those in Murulang take 340 KB together at most, which a test checks, so they don't need to
+- **One file per program.** Those in Murulang take 450 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
   and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor about 15.

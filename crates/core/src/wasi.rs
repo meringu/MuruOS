@@ -1,18 +1,19 @@
-//! WASI preview 1 on top of wasmi, backed by the in-memory [`Vfs`].
+//! WASI preview 1 on top of wasmi, with the files of [`Files`].
 
-use crate::disk::Home;
+use crate::files::{
+    device, Answer, Attributes, Device, Error, Files, FsError, Held, Kind, Node, Receiver, Sending, NOT_FOUND,
+};
 use crate::host::{Host, NoHost};
 use crate::net::{Connection, Net};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
 use crate::tty::Tty;
-use crate::vfs::{FsError, NodeId, NodeType, Vfs, ROOT};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use wasmi::{
     Caller, Engine, Extern, ExternType, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder,
     TypedFunc, Val,
@@ -32,6 +33,14 @@ const NOTEMPTY: i32 = 55;
 const NOEXEC: i32 = 45;
 const PIPE: i32 = 64;
 const SPIPE: i32 = 70;
+const BUSY: i32 = 10;
+const DQUOT: i32 = 19;
+const IO: i32 = 29;
+const LOOP: i32 = 32;
+const NOSPC: i32 = 51;
+const ROFS: i32 = 69;
+const STALE: i32 = 72;
+const XDEV: i32 = 75;
 
 /// The most memory that one program can have.
 const MEMORY: usize = 64 << 20;
@@ -39,14 +48,27 @@ const MEMORY: usize = 64 << 20;
 const MODULE: &str = "wasi_snapshot_preview1";
 const MURUOS: &str = "muruos";
 
-fn errno(e: FsError) -> i32 {
+/// The number of an error in WASI
+pub fn errno(e: FsError) -> i32 {
     match e {
-        FsError::NotFound => NOENT,
-        FsError::Exists => EXIST,
-        FsError::NotDir => NOTDIR,
-        FsError::IsDir => ISDIR,
-        FsError::NotEmpty => NOTEMPTY,
-        FsError::Invalid => INVAL,
+        FsError::Pool(e) => match e {
+            Error::NotFound => NOENT,
+            Error::Exists => EXIST,
+            Error::NotFolder => NOTDIR,
+            Error::IsFolder => ISDIR,
+            Error::NotEmpty => NOTEMPTY,
+            Error::Invalid => INVAL,
+            Error::NoSpace => NOSPC,
+            Error::OverQuota => DQUOT,
+            Error::ReadOnly => ROFS,
+            Error::Busy => BUSY,
+            Error::Different => STALE,
+            Error::Damaged | Error::Broken => IO,
+        },
+        FsError::Loop => LOOP,
+        FsError::OtherFileSystem => XDEV,
+        FsError::InUse => BUSY,
+        FsError::NotTheLast => NOTEMPTY,
     }
 }
 
@@ -56,41 +78,43 @@ pub enum Fd {
     PipeRead(Rc<ReadEnd>),
     PipeWrite(Rc<WriteEnd>),
     File(Rc<Open>),
+    Device(Device),
     Socket(Arc<Connection>),
     /// A directory. `preopen` carries the name WASI libc sees for it.
     Dir {
-        node: NodeId,
+        node: Node,
         preopen: Option<Arc<str>>,
     },
+    /// An answer of the storage, and how much of it was read
+    Text(Rc<str>, Rc<Cell<usize>>),
+    /// A stream with a snapshot, to read or to write. `fd_sync` puts what was written in place.
+    Send(Rc<RefCell<Box<Sending>>>),
+    Receive(Rc<RefCell<Option<Box<Receiver>>>>),
 }
 
 /// An open file. Programs that got it from another one share the position in it.
 pub struct Open {
-    node: NodeId,
+    node: Node,
     offset: Cell<u64>,
-    append: bool,
-    _held: Rc<()>,
+    append: Cell<bool>,
+    _held: Held,
 }
 
 /// The parts of the machine that all programs share. The running program has it.
 pub struct System {
-    pub fs: Vfs,
+    pub fs: Files,
     pub host: Box<dyn Host>,
     pub tty: Tty,
     /// Ctrl-C was pressed, and hasn't ended anything yet.
     pub interrupting: bool,
     pub net: Option<Box<Net>>,
-    home: Home,
+    /// The disk failed, and the user knows.
+    failed: bool,
 }
 
 impl System {
-    pub fn new(fs: Vfs, host: Box<dyn Host>) -> Self {
-        System { fs, host, tty: Tty::default(), interrupting: false, net: None, home: Home::default() }
-    }
-
-    /// Takes `/home` from the disk, if there is one.
-    pub fn open_home(&mut self) {
-        self.home.open(&mut self.fs, &mut *self.host);
+    pub fn new(fs: Files, host: Box<dyn Host>) -> Self {
+        System { fs, host, tty: Tty::default(), interrupting: false, net: None, failed: false }
     }
 
     /// Starts the network, if there is a card.
@@ -102,13 +126,23 @@ impl System {
         }
     }
 
-    pub fn save_home(&mut self, at_once: bool) {
-        self.home.save(&self.fs, &mut *self.host, at_once);
+    /// Writes what changed to the disk, at once if nothing runs.
+    pub fn settle(&mut self, at_once: bool) {
+        let now = self.host.monotonic_ns();
+        let result = self.fs.settle(now, at_once);
+        self.report(result);
+    }
+
+    pub fn report(&mut self, result: Result<(), FsError>) {
+        if result.is_err() && !self.failed {
+            self.failed = true;
+            self.host.console_write(b"The disk doesn't work any more. The last changes aren't saved.\n");
+        }
     }
 
     /// What a program has while another one runs.
     pub fn absent() -> Self {
-        System::new(Vfs::new(), Box::new(NoHost))
+        System::new(Files::default(), Box::new(NoHost))
     }
 }
 
@@ -157,7 +191,7 @@ impl Proc {
     pub fn new(args: Vec<String>, env: Vec<String>, [stdin, stdout, stderr]: [Option<Fd>; 3]) -> Self {
         Proc {
             sys: System::absent(),
-            fds: alloc::vec![stdin, stdout, stderr, Some(Fd::Dir { node: ROOT, preopen: Some("/".into()) })],
+            fds: alloc::vec![stdin, stdout, stderr],
             args,
             env,
             limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
@@ -167,15 +201,17 @@ impl Proc {
     /// Opens the current folder for programs in other languages, whose WASI library knows only the folders that are open at
     /// the start. It removes the `/` from a path, and looks for a folder whose name the path starts with, from the last
     /// one to the first. So the folders at the top need their names here, and any other path is in the current folder.
-    pub fn open_folders(&mut self, fs: &Vfs) {
+    pub fn open_folders(&mut self, fs: &mut Files) {
+        let root = fs.root();
+        self.fds.push(Some(Fd::Dir { node: root, preopen: Some("/".into()) }));
         let current = self.env.iter().find_map(|e| e.strip_prefix("PWD=")).unwrap_or("/");
-        let Ok(current) = fs.resolve(ROOT, current) else { return };
-        if current == ROOT || fs.node_type(current) != NodeType::Dir {
+        let Ok(current) = fs.resolve(root, current, true) else { return };
+        if current == root || !fs.is_folder(current) {
             return;
         }
-        for (name, node) in fs.list(ROOT).unwrap_or_default() {
-            if fs.node_type(node) == NodeType::Dir {
-                self.fds.push(Some(Fd::Dir { node, preopen: Some(format!("/{name}").into()) }));
+        for (entry, node) in fs.list(root, 0, usize::MAX).unwrap_or_default() {
+            if entry.kind == Kind::Folder {
+                self.fds.push(Some(Fd::Dir { node, preopen: Some(format!("/{}", entry.name).into()) }));
             }
         }
         self.fds.push(Some(Fd::Dir { node: current, preopen: Some(".".into()) }));
@@ -210,12 +246,22 @@ impl Proc {
                 None => Err(NETDOWN.into()),
             },
             Fd::File(open) => {
-                let at = if open.append { self.sys.fs.size(open.node) } else { open.offset.get() };
-                let n = self.sys.fs.write(open.node, at, data).map_err(errno)?;
-                open.offset.set(at + n as u64);
-                Ok(n)
+                let end = if open.append.get() { Some(self.sys.fs.size(open.node).map_err(errno)?) } else { None };
+                let at = end.unwrap_or(open.offset.get());
+                self.sys.fs.write(open.node, at, data).map_err(errno)?;
+                open.offset.set(at + data.len() as u64);
+                Ok(data.len())
             }
-            Fd::PipeRead(_) => Err(BADF.into()),
+            Fd::Device(_) => Ok(data.len()),
+            Fd::Receive(r) => {
+                let mut r = r.borrow_mut();
+                let result = self.sys.fs.write_stream(r.as_mut().ok_or(BADF)?, data);
+                if result.is_err() {
+                    *r = None;
+                }
+                result.map(|_| data.len()).map_err(|e| errno(e).into())
+            }
+            Fd::PipeRead(_) | Fd::Text(..) | Fd::Send(_) => Err(BADF.into()),
             Fd::Dir { .. } => Err(ISDIR.into()),
         }
     }
@@ -233,12 +279,34 @@ impl Proc {
                 open.offset.set(open.offset.get() + n as u64);
                 Ok(n)
             }
-            Fd::PipeWrite(_) => Err(BADF.into()),
+            Fd::Device(Device::Zero) => {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            Fd::Device(Device::Random) => {
+                self.sys.host.random(buf);
+                Ok(buf.len())
+            }
+            Fd::Device(_) => Ok(0),
+            Fd::Text(text, at) => {
+                let rest = &text.as_bytes()[at.get()..];
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                at.set(at.get() + n);
+                Ok(n)
+            }
+            Fd::Send(s) => self.sys.fs.read_stream(&mut s.borrow_mut(), buf).map_err(|e| errno(e).into()),
+            Fd::PipeWrite(_) | Fd::Receive(_) => Err(BADF.into()),
             Fd::Dir { .. } => Err(ISDIR.into()),
         }
     }
 
-    fn dir_node(&self, fd: i32) -> Result<NodeId, i32> {
+    fn path(&mut self, folder: i32, path: &str, follow: bool) -> Result<Node, i32> {
+        let base = self.dir_node(folder)?;
+        self.sys.fs.resolve(base, path, follow).map_err(errno)
+    }
+
+    fn dir_node(&self, fd: i32) -> Result<Node, i32> {
         match self.fd(fd).ok_or(BADF)? {
             Fd::Dir { node, .. } => Ok(*node),
             _ => Err(NOTDIR),
@@ -249,11 +317,11 @@ impl Proc {
 /// What `fd_fdstat_get` calls each kind: programs ask it whether they write to a terminal.
 fn filetype(fd: &Fd) -> u8 {
     match fd {
-        Fd::Console => 2,
+        Fd::Console | Fd::Device(_) => 2,
         Fd::Dir { .. } => 3,
         Fd::File(_) => 4,
         Fd::Socket(_) => 6,
-        Fd::PipeRead(_) | Fd::PipeWrite(_) => 0,
+        _ => 0,
     }
 }
 
@@ -285,6 +353,15 @@ impl Mem<'_> {
     fn vector(&self, iovs: i32, i: i32) -> Option<(i32, i32)> {
         let at = iovs.wrapping_add(i.wrapping_mul(8));
         Some((self.u32(at)? as i32, self.u32(at.wrapping_add(4))? as i32))
+    }
+    /// The data to write, from all its parts
+    fn gather(&self, iovs: i32, n: i32) -> Option<Vec<u8>> {
+        let mut data = Vec::new();
+        for i in 0..n {
+            let (at, len) = self.vector(iovs, i)?;
+            data.extend_from_slice(self.get(at, len)?);
+        }
+        Some(data)
     }
     /// Texts with a 0 after each
     fn strings(&self, ptr: i32, len: i32) -> Option<Vec<String>> {
@@ -381,12 +458,15 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     })?;
     l.func_wrap(MODULE, "fd_seek", |mut c: C, fd: i32, off: i64, whence: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
-            Some(match p.fd(fd) {
+            Some(match p.fd(fd).cloned() {
                 Some(Fd::File(open)) => {
                     let base = match whence {
                         0 => 0i64,
                         1 => open.offset.get() as i64,
-                        2 => p.sys.fs.size(open.node) as i64,
+                        2 => match p.sys.fs.size(open.node) {
+                            Ok(size) => size as i64,
+                            Err(e) => return Some(errno(e)),
+                        },
                         _ => return Some(INVAL),
                     };
                     match base.checked_add(off).filter(|v| *v >= 0) {
@@ -422,7 +502,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             let b = m.get_mut(out, 24)?;
             b.fill(0);
             b[0] = ft;
-            if matches!(&f, Fd::File(open) if open.append) {
+            if matches!(&f, Fd::File(open) if open.append.get()) {
                 b[2] = 1;
             }
             // wasi-libc's isatty() wants a character device without seek/tell rights.
@@ -432,12 +512,46 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Some(SUCCESS)
         }))
     })?;
-    l.func_wrap(MODULE, "fd_fdstat_set_flags", |_c: C, _fd: i32, _f: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_fdstat_set_flags", |c: C, fd: i32, flags: i32| -> i32 {
+        if let Some(Fd::File(open)) = c.data().fd(fd) {
+            open.append.set(flags & 1 != 0);
+        }
+        SUCCESS
+    })?;
     l.func_wrap(MODULE, "fd_fdstat_set_rights", |_c: C, _fd: i32, _a: i64, _b: i64| -> i32 { SUCCESS })?;
-    l.func_wrap(MODULE, "fd_sync", |_c: C, _fd: i32| -> i32 { SUCCESS })?;
-    l.func_wrap(MODULE, "fd_datasync", |_c: C, _fd: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_sync", |mut c: C, fd: i32| -> i32 { sync(c.data_mut(), fd) })?;
+    l.func_wrap(MODULE, "fd_datasync", |mut c: C, fd: i32| -> i32 { sync(c.data_mut(), fd) })?;
+    l.func_wrap(MODULE, "fd_pread", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let Some(Fd::File(open)) = p.fd(fd).cloned() else { return Some(SPIPE) };
+            let mut done = 0;
+            for i in 0..n {
+                let (to, len) = m.vector(iovs, i)?;
+                match p.sys.fs.read(open.node, at as u64 + done, m.get_mut(to, len)?) {
+                    Ok(n) => done += n as u64,
+                    Err(e) => return Some(errno(e)),
+                }
+            }
+            m.put_u32(out, done as u32)?;
+            Some(SUCCESS)
+        }))
+    })?;
+    l.func_wrap(MODULE, "fd_pwrite", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let Some(Fd::File(open)) = p.fd(fd).cloned() else { return Some(SPIPE) };
+            let data = m.gather(iovs, n)?;
+            m.put_u32(out, data.len() as u32)?;
+            Some(p.sys.fs.write(open.node, at as u64, &data).map_or_else(errno, |_| SUCCESS))
+        }))
+    })?;
     l.func_wrap(MODULE, "fd_advise", |_c: C, _fd: i32, _o: i64, _l: i64, _a: i32| -> i32 { SUCCESS })?;
-    l.func_wrap(MODULE, "fd_allocate", |_c: C, _fd: i32, _o: i64, _l: i64| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_allocate", |mut c: C, fd: i32, at: i64, len: i64| -> i32 {
+        let p = c.data_mut();
+        let Some(Fd::File(open)) = p.fd(fd).cloned() else { return BADF };
+        let Some(end) = (at as u64).checked_add(len as u64) else { return INVAL };
+        let longer = p.sys.fs.size(open.node).and_then(|size| p.sys.fs.set_size(open.node, size.max(end)));
+        longer.map_or_else(errno, |_| SUCCESS)
+    })?;
     l.func_wrap(MODULE, "fd_prestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             Some(match p.fd(fd) {
@@ -468,28 +582,45 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(MODULE, "fd_filestat_get", |mut c: C, fd: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let Some(f) = p.fd(fd).cloned() else { return Some(BADF) };
-            let (ft, size, ino) = match &f {
-                Fd::File(open) => (4, p.sys.fs.size(open.node), open.node),
-                Fd::Dir { node, .. } => (3, 0, *node),
-                other => (filetype(other), 0, 0),
+            let node = match &f {
+                Fd::File(open) => open.node,
+                Fd::Dir { node, .. } => *node,
+                other => {
+                    let b = m.get_mut(out, 64)?;
+                    b.fill(0);
+                    b[16] = filetype(other);
+                    return Some(SUCCESS);
+                }
             };
-            put_filestat(&mut m, out, ft, size, ino)?;
-            Some(SUCCESS)
+            put_filestat(&mut m, out, node, p.sys.fs.attributes(node))
         }))
     })?;
     l.func_wrap(MODULE, "fd_filestat_set_size", |mut c: C, fd: i32, size: i64| -> i32 {
         let p = c.data_mut();
         match p.fd(fd).cloned() {
-            Some(Fd::File(open)) => p.sys.fs.set_len(open.node, size as u64).map_or_else(errno, |_| SUCCESS),
+            Some(Fd::File(open)) => p.sys.fs.set_size(open.node, size as u64).map_or_else(errno, |_| SUCCESS),
             Some(_) => INVAL,
             None => BADF,
         }
     })?;
-    l.func_wrap(MODULE, "fd_filestat_set_times", |_c: C, _fd: i32, _a: i64, _b: i64, _f: i32| -> i32 { SUCCESS })?;
+    l.func_wrap(MODULE, "fd_filestat_set_times", |mut c: C, fd: i32, _: i64, modified: i64, flags: i32| -> i32 {
+        let p = c.data_mut();
+        match p.fd(fd).cloned() {
+            Some(Fd::File(open)) => set_times(p, Ok(open.node), modified, flags),
+            Some(Fd::Dir { node, .. }) => set_times(p, Ok(node), modified, flags),
+            _ => BADF,
+        }
+    })?;
     l.func_wrap(
         MODULE,
         "path_filestat_set_times",
-        |_c: C, _fd: i32, _fl: i32, _p: i32, _l: i32, _a: i64, _b: i64, _f: i32| -> i32 { SUCCESS },
+        |mut c: C, fd: i32, follow: i32, path: i32, n: i32, _: i64, modified: i64, flags: i32| -> i32 {
+            ret(with(&mut c, |m, p| {
+                let path = m.str(path, n)?;
+                let node = p.path(fd, &path, follow & 1 != 0);
+                Some(set_times(p, node, modified, flags))
+            }))
+        },
     )?;
     l.func_wrap(MODULE, "fd_renumber", |mut c: C, from: i32, to: i32| -> i32 {
         let p = c.data_mut();
@@ -507,27 +638,38 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 Ok(n) => n,
                 Err(e) => return Some(e),
             };
-            let mut entries: Vec<(String, NodeId)> =
-                alloc::vec![(".".to_string(), node), ("..".to_string(), p.sys.fs.parent(node)),];
-            match p.sys.fs.list(node) {
-                Ok(l) => entries.extend(l),
-                Err(e) => return Some(errno(e)),
-            }
             let dst = m.get_mut(buf, len)?;
-            let mut used = 0usize;
-            for (i, (name, id)) in entries.iter().enumerate().skip(cookie as usize) {
-                let mut rec = Vec::with_capacity(24 + name.len());
-                rec.extend_from_slice(&((i + 1) as u64).to_le_bytes());
-                rec.extend_from_slice(&(*id as u64).to_le_bytes());
-                rec.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                let ft = if p.sys.fs.node_type(*id) == NodeType::Dir { 3u8 } else { 4 };
-                rec.extend_from_slice(&[ft, 0, 0, 0]);
-                rec.extend_from_slice(name.as_bytes());
-                let n = rec.len().min(dst.len() - used);
-                dst[used..used + n].copy_from_slice(&rec[..n]);
-                used += n;
-                if n < rec.len() {
+            let (mut used, mut from) = (0, cookie as u64);
+            while used < dst.len() {
+                // 0 and 1 are for the folder itself and the one above it.
+                let entries = match from {
+                    0 => Ok(alloc::vec![(".".to_string(), Kind::Folder, node, 1)]),
+                    1 => p.sys.fs.parent(node).map(|up| alloc::vec![("..".to_string(), Kind::Folder, up, 2)]),
+                    _ => {
+                        let from = if from == 2 { 0 } else { from };
+                        let all = p.sys.fs.list(node, from, 32);
+                        all.map(|all| all.into_iter().map(|(e, node)| (e.name, e.kind, node, e.next)).collect())
+                    }
+                };
+                let entries = match entries {
+                    Ok(entries) => entries,
+                    Err(e) => return Some(errno(e)),
+                };
+                if entries.is_empty() {
                     break;
+                }
+                for (name, kind, node, next) in entries {
+                    let mut rec = Vec::with_capacity(24 + name.len());
+                    rec.extend_from_slice(&next.to_le_bytes());
+                    rec.extend_from_slice(&node.id.to_le_bytes());
+                    rec.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    rec.extend_from_slice(&[type_of(node, kind), 0, 0, 0]);
+                    rec.extend_from_slice(name.as_bytes());
+                    // A part of the last one tells the program that there is more.
+                    let n = rec.len().min(dst.len() - used);
+                    dst[used..used + n].copy_from_slice(&rec[..n]);
+                    used += n;
+                    from = next;
                 }
             }
             m.put_u32(out, used as u32)?;
@@ -540,7 +682,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         "path_open",
         |mut c: C,
          dirfd: i32,
-         _df: i32,
+         follow: i32,
          pp: i32,
          pl: i32,
          oflags: i32,
@@ -551,7 +693,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
          -> i32 {
             ret(with(&mut c, |mut m, p| {
                 let path = m.str(pp, pl)?;
-                Some(match path_open(p, dirfd, &path, oflags, fdflags) {
+                Some(match path_open(p, dirfd, follow & 1 != 0, &path, oflags, fdflags) {
                     Ok(fd) => {
                         m.put_u32(out, fd as u32)?;
                         SUCCESS
@@ -561,27 +703,20 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             }))
         },
     )?;
-    l.func_wrap(MODULE, "path_filestat_get", |mut c: C, dirfd: i32, _fl: i32, pp: i32, pl: i32, out: i32| -> i32 {
+    l.func_wrap(MODULE, "path_filestat_get", |mut c: C, dirfd: i32, follow: i32, pp: i32, pl: i32, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let path = m.str(pp, pl)?;
-            let base = match p.dir_node(dirfd) {
-                Ok(b) => b,
+            let node = match p.path(dirfd, &path, follow & 1 != 0) {
+                Ok(node) => node,
                 Err(e) => return Some(e),
             };
-            Some(match p.sys.fs.resolve(base, &path) {
-                Ok(id) => {
-                    let ft = if p.sys.fs.node_type(id) == NodeType::Dir { 3 } else { 4 };
-                    put_filestat(&mut m, out, ft, p.sys.fs.size(id), id)?;
-                    SUCCESS
-                }
-                Err(e) => errno(e),
-            })
+            put_filestat(&mut m, out, node, p.sys.fs.attributes(node))
         }))
     })?;
     l.func_wrap(MODULE, "path_create_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let path = m.str(pp, pl)?;
-            Some(path_op(p, dirfd, &path, |fs, d, n| fs.create_dir(d, n).map(|_| ())))
+            Some(path_op(p, dirfd, &path, |fs, d, n| fs.make(d, n, Kind::Folder).map(|_| ())))
         }))
     })?;
     l.func_wrap(MODULE, "path_remove_directory", |mut c: C, dirfd: i32, pp: i32, pl: i32| -> i32 {
@@ -611,13 +746,39 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Some(r.map_or_else(errno, |_| SUCCESS))
         }))
     })?;
-    l.func_wrap(MODULE, "path_readlink", |_c: C, _fd: i32, _p: i32, _l: i32, _b: i32, _bl: i32, _o: i32| -> i32 {
-        NOSYS
+    l.func_wrap(MODULE, "path_readlink", |mut c: C, fd: i32, path: i32, n: i32, to: i32, len: i32, out: i32| -> i32 {
+        ret(with(&mut c, |mut m, p| {
+            let path = m.str(path, n)?;
+            let link = match p.path(fd, &path, false).and_then(|node| p.sys.fs.read_link(node).map_err(errno)) {
+                Ok(link) => link,
+                Err(e) => return Some(e),
+            };
+            let n = link.len().min(len as u32 as usize);
+            m.get_mut(to, n as i32)?.copy_from_slice(&link.as_bytes()[..n]);
+            m.put_u32(out, n as u32)?;
+            Some(SUCCESS)
+        }))
     })?;
-    l.func_wrap(MODULE, "path_symlink", |_c: C, _a: i32, _b: i32, _fd: i32, _c2: i32, _d: i32| -> i32 { NOSYS })?;
-    l.func_wrap(MODULE, "path_link", |_c: C, _a: i32, _b: i32, _c2: i32, _d: i32, _e: i32, _f: i32, _g: i32| -> i32 {
-        NOSYS
+    l.func_wrap(MODULE, "path_symlink", |mut c: C, to: i32, tn: i32, fd: i32, path: i32, n: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let (to, path) = (m.str(to, tn)?, m.str(path, n)?);
+            Some(path_op(p, fd, &path, |fs, folder, name| fs.make_link(folder, name, &to)))
+        }))
     })?;
+    l.func_wrap(
+        MODULE,
+        "path_link",
+        |mut c: C, fd: i32, follow: i32, old: i32, on: i32, new_fd: i32, new: i32, nn: i32| -> i32 {
+            ret(with(&mut c, |m, p| {
+                let (old, new) = (m.str(old, on)?, m.str(new, nn)?);
+                let node = match p.path(fd, &old, follow & 1 != 0) {
+                    Ok(node) => node,
+                    Err(e) => return Some(e),
+                };
+                Some(path_op(p, new_fd, &new, |fs, folder, name| fs.add_name(node, folder, name)))
+            }))
+        },
+    )?;
 
     l.func_wrap(
         MODULE,
@@ -675,6 +836,22 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Err(e) => Ok(-e),
         }
     })?;
+    // A command for the storage, as texts with a 0 after each. Gives a descriptor to read the answer from.
+    l.func_wrap(MURUOS, "ask_storage", |mut c: C, args: i32, n: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let args = m.strings(args, n)?;
+            let mut random = [0; 8];
+            p.sys.host.random(&mut random);
+            // 0 means that there is no snapshot.
+            let random = u64::from_le_bytes(random).max(1);
+            Some(match p.sys.fs.command(&args, random) {
+                Ok(Answer::Text(text)) => p.alloc_fd(Fd::Text(text.into(), Rc::default())),
+                Ok(Answer::Send(s)) => p.alloc_fd(Fd::Send(Rc::new(RefCell::new(s)))),
+                Ok(Answer::Receive(r)) => p.alloc_fd(Fd::Receive(Rc::new(RefCell::new(Some(r))))),
+                Err(e) => -errno(e),
+            })
+        }))
+    })?;
     l.func_wrap(MURUOS, "raw", |mut c: C, on: i32| {
         let sys = &mut c.data_mut().sys;
         // The shell asks for the next command, so what an earlier Ctrl-C was for has ended.
@@ -683,7 +860,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     })?;
     l.func_wrap(MURUOS, "poweroff", |mut c: C| -> () {
         let sys = &mut c.data_mut().sys;
-        sys.save_home(true);
+        let result = sys.fs.commit();
+        sys.report(result);
         sys.host.console_write(b"Powering off.\n");
         sys.host.shutdown()
     })?;
@@ -746,10 +924,7 @@ pub fn answer_later(store: &mut Store<Proc>, memory: Memory, request: &Request) 
 }
 
 fn write(m: &mut Mem, p: &mut Proc, fd: i32, iovs: i32, n: i32) -> Result<usize, Stop> {
-    let mut data = Vec::new();
-    for i in 0..n {
-        data.extend_from_slice(m.vector(iovs, i).and_then(|(at, len)| m.get(at, len)).ok_or(FAULT)?);
-    }
+    let data = m.gather(iovs, n).ok_or(FAULT)?;
     p.write_fd(fd, &data)
 }
 
@@ -776,17 +951,55 @@ fn write_strings(m: &mut Mem, list: &[String], ptrs: i32, buf: i32) -> Option<i3
     Some(SUCCESS)
 }
 
-fn put_filestat(m: &mut Mem, out: i32, ft: u8, size: u64, ino: usize) -> Option<()> {
-    let b = m.get_mut(out, 64)?;
-    b.fill(0);
-    b[8..16].copy_from_slice(&(ino as u64).to_le_bytes());
-    b[16] = ft;
-    b[24..32].copy_from_slice(&1u64.to_le_bytes());
-    b[32..40].copy_from_slice(&size.to_le_bytes());
-    Some(())
+fn type_of(node: Node, kind: Kind) -> u8 {
+    match kind {
+        _ if device(node).is_some() => 2,
+        Kind::Folder => 3,
+        Kind::File => 4,
+        Kind::Link => 7,
+    }
 }
 
-fn path_op(p: &mut Proc, dirfd: i32, path: &str, f: impl FnOnce(&mut Vfs, NodeId, &str) -> Result<(), FsError>) -> i32 {
+fn put_filestat(m: &mut Mem, out: i32, node: Node, about: Result<Attributes, FsError>) -> Option<i32> {
+    let a = match about {
+        Ok(a) => a,
+        Err(e) => return Some(errno(e)),
+    };
+    let b = m.get_mut(out, 64)?;
+    // Nothing remembers when a file was read, so the first of the times is the one of the last change.
+    let links = if a.kind == Kind::Folder { 1 } else { a.links as u64 };
+    let words = [node.fs, node.id, type_of(node, a.kind) as u64, links, a.size, a.modified, a.modified, a.changed];
+    for (to, word) in b.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *to = word.to_le_bytes();
+    }
+    Some(SUCCESS)
+}
+
+fn set_times(p: &mut Proc, node: Result<Node, i32>, modified: i64, flags: i32) -> i32 {
+    let now = p.sys.host.realtime_ns();
+    let modified = match flags >> 2 & 3 {
+        0 => return node.map_or_else(|e| e, |_| SUCCESS),
+        1 => modified as u64,
+        _ => now,
+    };
+    let fs = &mut p.sys.fs;
+    let mut set = |node| fs.attributes(node).and_then(|a| fs.set_attributes(node, &Attributes { modified, ..a }));
+    node.and_then(|node| set(node).map_err(errno)).map_or_else(|e| e, |_| SUCCESS)
+}
+
+fn sync(p: &mut Proc, fd: i32) -> i32 {
+    match p.fd(fd).cloned() {
+        None => BADF,
+        // The end of a stream: now it is put in place.
+        Some(Fd::Receive(r)) => match r.borrow_mut().take() {
+            Some(r) => p.sys.fs.finish_stream(*r).map_or_else(errno, |_| SUCCESS),
+            None => BADF,
+        },
+        Some(_) => p.sys.fs.sync().map_or_else(errno, |_| SUCCESS),
+    }
+}
+
+fn path_op(p: &mut Proc, dirfd: i32, path: &str, f: impl FnOnce(&mut Files, Node, &str) -> Result<(), FsError>) -> i32 {
     let base = match p.dir_node(dirfd) {
         Ok(b) => b,
         Err(e) => return e,
@@ -795,36 +1008,47 @@ fn path_op(p: &mut Proc, dirfd: i32, path: &str, f: impl FnOnce(&mut Vfs, NodeId
     r.map_or_else(errno, |_| SUCCESS)
 }
 
-fn path_open(p: &mut Proc, dirfd: i32, path: &str, oflags: i32, fdflags: i32) -> Result<i32, i32> {
+fn path_open(p: &mut Proc, dirfd: i32, follow: bool, path: &str, oflags: i32, fdflags: i32) -> Result<i32, i32> {
     const CREAT: i32 = 1;
     const DIRECTORY: i32 = 2;
     const EXCL: i32 = 4;
     const TRUNC: i32 = 8;
     let base = p.dir_node(dirfd)?;
-    let node = match p.sys.fs.resolve(base, path) {
-        Ok(id) => {
-            if oflags & (CREAT | EXCL) == (CREAT | EXCL) {
-                return Err(EXIST);
+    let fs = &mut p.sys.fs;
+    let node = match fs.resolve(base, path, follow) {
+        Ok(_) if oflags & (CREAT | EXCL) == (CREAT | EXCL) => return Err(EXIST),
+        Ok(node) => node,
+        Err(NOT_FOUND) if oflags & CREAT != 0 => {
+            if follow && oflags & EXCL == 0 {
+                let (folder, name) = fs.resolve_new(base, path).map_err(errno)?;
+                fs.make(folder, &name, Kind::File).map_err(errno)?
+            } else {
+                let (folder, name) = fs.resolve_parent(base, path).map_err(errno)?;
+                fs.make(folder, name, Kind::File).map_err(errno)?
             }
-            id
-        }
-        Err(FsError::NotFound) if oflags & CREAT != 0 => {
-            let (d, n) = p.sys.fs.resolve_parent(base, path).map_err(errno)?;
-            p.sys.fs.create_file(d, n).map_err(errno)?
         }
         Err(e) => return Err(errno(e)),
     };
-    let is_dir = p.sys.fs.node_type(node) == NodeType::Dir;
-    if oflags & DIRECTORY != 0 && !is_dir {
-        return Err(NOTDIR);
-    }
-    if is_dir {
+    let kind = fs.attributes(node).map_err(errno)?.kind;
+    if kind == Kind::Folder {
         return Ok(p.alloc_fd(Fd::Dir { node, preopen: None }));
     }
-    if oflags & TRUNC != 0 {
-        p.sys.fs.set_len(node, 0).map_err(errno)?;
+    if oflags & DIRECTORY != 0 {
+        return Err(NOTDIR);
     }
-    let open = Open { node, offset: Cell::new(0), append: fdflags & 1 != 0, _held: p.sys.fs.hold(node) };
+    if kind == Kind::Link {
+        return Err(LOOP);
+    }
+    if oflags & TRUNC != 0 {
+        fs.set_size(node, 0).map_err(errno)?;
+    }
+    match device(node) {
+        Some(Device::Terminal) => return Ok(p.alloc_fd(Fd::Console)),
+        Some(other) => return Ok(p.alloc_fd(Fd::Device(other))),
+        None => {}
+    }
+    let held = fs.hold(node).map_err(errno)?;
+    let open = Open { node, offset: Cell::new(0), append: Cell::new(fdflags & 1 != 0), _held: held };
     Ok(p.alloc_fd(Fd::File(Rc::new(open))))
 }
 
@@ -875,22 +1099,31 @@ pub fn load(engine: &Engine, wasm: &[u8], proc: Proc) -> Result<Loaded, NoProgra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::Machine;
 
     #[test]
     fn folders_for_other_languages() {
-        let mut fs = Vfs::new();
-        fs.mkdir_p(ROOT, "/home/a").unwrap();
-        fs.mkdir_p(ROOT, "/tmp").unwrap();
-        let names = |folder: &str| {
+        let machine = Machine { disks: Vec::new(), memory: 64 << 20, now: 1, id: [1; 16] };
+        let mut fs = Files::start(machine, &[], &mut |text| panic!("{text}"));
+        for path in ["/home/a/f", "/tmp/f"] {
+            fs.write_all(path, b"").unwrap();
+        }
+        let root = fs.root();
+        let mut names = |folder: &str| {
             let mut proc = Proc::new(Vec::new(), alloc::vec![format!("PWD={folder}")], [None, None, None]);
-            proc.open_folders(&fs);
-            let folders = proc.fds.into_iter().flatten().filter_map(|fd| match fd {
-                Fd::Dir { node, preopen: Some(name) } => Some(format!("{name}={}", fs.path_of(node))),
-                _ => None,
-            });
-            folders.collect::<Vec<_>>().join(" ")
+            proc.open_folders(&mut fs);
+            let mut names = Vec::new();
+            for fd in proc.fds.into_iter().flatten() {
+                if let Fd::Dir { node, preopen: Some(name) } = fd {
+                    let path = if &*name == "." { folder } else { &name };
+                    assert_eq!(fs.resolve(root, path, true), Ok(node));
+                    names.push(name.to_string());
+                }
+            }
+            names.sort();
+            names.join(" ")
         };
-        assert_eq!(names("/home/a"), "/=/ /home=/home /tmp=/tmp .=/home/a");
-        assert_eq!((names("/"), names("/nope")), ("/=/".into(), "/=/".into()));
+        assert_eq!(names("/home/a"), ". / /dev /etc /home /tmp");
+        assert_eq!((names("/"), names("/nope")), ("/".into(), "/".into()));
     }
 }

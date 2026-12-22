@@ -186,6 +186,8 @@ impl Space {
         if !at_once {
             self.held.insert(at, (units, commit));
             self.held_units += units;
+        } else {
+            raw.discard(at, units);
         }
         Ok(())
     }
@@ -207,16 +209,17 @@ impl Space {
     }
 
     /// After the start of a commit is on the disk
-    pub fn saved(&mut self, commit: u64) {
+    pub fn saved(&mut self, raw: &mut Raw, commit: u64) {
         for group in self.groups.iter_mut().flatten().filter(|g| g.dirty) {
             (group.slot, group.dirty) = (1 - group.slot, false);
         }
         self.from = commit;
         let held = &mut self.held_units;
-        self.held.retain(|_, &mut (units, freed)| {
+        self.held.retain(|&at, &mut (units, freed)| {
             let keep = freed >= commit;
             if !keep {
                 *held -= units;
+                raw.discard(at, units);
             }
             keep
         });

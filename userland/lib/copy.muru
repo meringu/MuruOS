@@ -1,0 +1,76 @@
+# Copies of files and folders
+
+import "tool.muru"
+import std/file
+import std/io
+
+# `whole` allows folders. Symbolic links in them stay links. With `keep`, the copies also say that they were modified when
+# the originals were.
+export copy! : (bytes, bytes, bool, bool) -> Result(())
+copy!(from, to, whole, keep) =
+  match if whole then file.link_info!(from) else file.info!(from)
+    Error(why) -> Error(why)
+    Ok(about) ->
+      result =
+        match about.kind
+          file.Folder ->
+            if not whole then Error("Is a directory (use -r)")
+            else if slice(to ++ "/", 0, len(from) + 1) == from ++ "/" then Error("Can't copy a directory into itself")
+            else copy_folder!(from, to, keep)
+          file.Link ->
+            match file.read_link!(from)
+              Ok(target) -> file.make_link!(to, target)
+              Error(why) -> Error(why)
+          _ -> if is_same!(about, to) then Error("Is the same file") else copy_file!(from, to)
+      match result
+        Ok(_) if keep and about.kind != file.Link -> file.set_time!(to, about.modified)
+        _ -> result
+
+is_same! : (file.Info, bytes) -> bool
+is_same!(about, path) =
+  match file.info!(path)
+    Ok(other) -> other.id == about.id
+    Error(_) -> false
+
+copy_folder! : (bytes, bytes, bool) -> Result(())
+copy_folder!(from, to, keep) =
+  match file.list!(from)
+    Error(why) -> Error(why)
+    Ok(entries) ->
+      made = if file.is_folder!(to) then Ok(()) else file.make_folder!(to)
+      match made
+        Ok(_) -> copy_entries!(entries, from, to, keep)
+        problem -> problem
+
+copy_entries! : ([(bytes, file.Kind)], bytes, bytes, bool) -> Result(())
+copy_entries!([], _, _, _) = Ok(())
+copy_entries!([(name, _), ..rest], from, to, keep) =
+  match copy!(file.inside(from, name), file.inside(to, name), true, keep)
+    Ok(_) -> copy_entries!(rest, from, to, keep)
+    problem -> problem
+
+copy_file! : (bytes, bytes) -> Result(())
+copy_file!(from, to) =
+  match file.open!(from)
+    Error(why) -> Error(why)
+    Ok(source) ->
+      result =
+        match file.create!(to)
+          Error(why) -> Error(why)
+          Ok(target) ->
+            copied = pour!(source, target)
+            io.close!(target)
+            copied
+      io.close!(source)
+      result
+
+# Writes everything that is left in one stream to another
+export pour! : (io.Stream, io.Stream) -> Result(())
+pour!(source, target) =
+  match io.read!(source)
+    Error(why) -> Error(why)
+    Ok("") -> Ok(())
+    Ok(piece) ->
+      match io.write!(target, piece)
+        Ok(_) -> pour!(source, target)
+        problem -> problem

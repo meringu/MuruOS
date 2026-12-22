@@ -1,6 +1,7 @@
-# stat PATH...: what a path is, and its size
+# stat PATH...: what a path is, its size, and when it was modified
 
 import "lib/tool.muru"
+import "lib/dates.muru"
 import std/bytes
 import std/file
 import std/io
@@ -10,13 +11,18 @@ main!(paths) = each!(paths, 0)
 
 each!([], status) = status
 each!([path, ..rest], status) =
-  match file.stat!(path)
+  match file.link_info!(path)
     Error(why) -> each!(rest, tool.fail!("stat", path, why))
-    Ok((kind, size)) ->
+    Ok(about) ->
       name =
-        match kind
+        match about.kind
           file.Folder -> "directory"
           file.File -> "regular file"
+          file.Link ->
+            match file.read_link!(path)
+              Ok(target) -> "symbolic link to " ++ target
+              Error(_) -> "symbolic link"
           file.Other -> "other"
-      io.print!("  File: " ++ path ++ "\n  Size: " ++ bytes.from_int(size) ++ "\n  Type: " ++ name ++ "\n")
+      io.print!("  File: " ++ path ++ "\n  Size: " ++ bytes.from_int(about.size) ++ "\n  Type: " ++ name)
+      io.print!("\n Names: " ++ bytes.from_int(about.names) ++ "\nChange: " ++ dates.minutes(about.modified) ++ "\n")
       each!(rest, status)

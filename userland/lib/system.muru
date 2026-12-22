@@ -14,6 +14,9 @@ host raw! : bool -> () from "muruos"
 # Connects to a port of another computer. Gives the number of the stream, or below 0 that of a problem.
 host dial! : (bytes, i32) -> i32 from "muruos"
 host poweroff! : () from "muruos"
+# Asks something of the storage: a command and its arguments, with a `\0` after each. Gives the number of a stream with
+# the answer, or below 0 that of a problem.
+host ask_storage! : bytes -> i32 from "muruos"
 
 export start! : (bytes, [bytes], [bytes], (io.Stream, io.Stream, io.Stream)) -> Result(i32)
 start!(path, args, environment, (io.Stream(input), io.Stream(output), io.Stream(errors))) =
@@ -38,6 +41,33 @@ single_keys!(on) = raw!(on)
 
 export turn_off! : ()
 turn_off! = poweroff!
+
+# Gives a command to the storage. `userland/fs.muru` has all of them. The stream has the answer.
+export storage! : [bytes] -> Result(io.Stream)
+storage!(command) =
+  match ask_storage!(ended(command, ""))
+    -10 -> Error("Something still uses it")
+    -20 -> Error("Exists already")
+    -28 -> Error("Not a file system such as /home, or a snapshot such as /home@first")
+    -29 -> Error("Input/output error")
+    -44 -> Error("No such file system or snapshot")
+    -51 -> Error("No space left on device")
+    -52 -> Error("Not supported")
+    -55 -> Error("There are newer snapshots, which have to be removed first")
+    -69 -> Error("Read-only file system")
+    -72 -> Error(storage_problem("Stale file handle"))
+    id if id < 0 -> Error("Not possible")
+    id -> Ok(io.Stream(id))
+
+# What some problems mean for a stream with a snapshot
+export storage_problem : bytes -> bytes
+storage_problem(why) =
+  match why
+    "Stale file handle" -> "The stream continues from another snapshot than the last one here, or the files here have changed"
+    "File exists" -> "It has this snapshot already"
+    "Invalid argument" -> "This isn't a stream from `fs send`"
+    "No such file or directory" -> "The stream has only changes, and there is no copy here that they are for"
+    _ -> why
 
 # Connects to a port of another computer, by its name or its address. Reading and writing work as with files.
 export connect! : (bytes, i32) -> Result(io.Stream)
