@@ -6,7 +6,6 @@ extern crate alloc;
 mod input;
 mod io;
 mod serial;
-mod time;
 mod vga;
 
 use alloc::boxed::Box;
@@ -20,6 +19,7 @@ use muru_core::files::Disk;
 use muru_core::host::Host;
 use muru_core::ne2k;
 use muru_core::net::Card;
+use muru_core::pc::{self, Clock};
 use muru_core::process::Kernel;
 use spin::Mutex;
 
@@ -72,6 +72,7 @@ macro_rules! println {
 
 struct I686Host {
     input: input::Input,
+    clock: Clock,
 }
 
 impl Host for I686Host {
@@ -82,13 +83,16 @@ impl Host for I686Host {
         self.input.poll()
     }
     fn monotonic_ns(&mut self) -> u64 {
-        time::monotonic_ns()
+        self.clock.monotonic_ns()
     }
     fn realtime_ns(&mut self) -> u64 {
-        time::realtime_ns()
+        self.clock.realtime_ns()
     }
-    fn random(&mut self, buf: &mut [u8]) {
-        time::random(buf)
+    fn ticks(&mut self) -> u64 {
+        pc::ticks()
+    }
+    fn random(&mut self, out: &mut [u8]) -> bool {
+        pc::random(out)
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         ata::find()
@@ -149,10 +153,9 @@ extern "C" fn kmain(magic: u32, mbi: *const u32) -> ! {
     let size = end_of_ram.saturating_sub(heap_start).min(256 << 20);
     unsafe { ALLOCATOR.lock().init(heap_start as *mut u8, size) };
 
-    time::init();
     println!("MuruOS 0.3 on i686: {} MiB heap", size >> 20);
 
-    let host = Box::new(I686Host { input: input::Input::new() });
+    let host = Box::new(I686Host { input: input::Input::new(), clock: Clock::start() });
     Kernel::new(INITRAMFS, host).run_shell()
 }
 

@@ -48,6 +48,19 @@ The WASI library of C and Rust treats `/x` and `x` as the same path. MuruOS give
 `/`, so paths such as `x`, `../x` and `/home/x` work. Two kinds don't: `/` alone means the current folder, and `home/x`
 means `/home/x` even in a folder that has its own `home`.
 
+WASI has `sock_accept` but no function that opens a port, so a server in Rust declares the one of MuruOS. The rest is the
+standard library:
+
+```rust
+#[link(wasm_import_module = "muruos")]
+unsafe extern "C" {
+    fn listen(port: i32) -> i32;
+}
+
+let port = unsafe { TcpListener::from_raw_fd(listen(80)) };
+let (stream, _) = port.accept()?;
+```
+
 ## Scripts
 
 A script is a file with commands of the shell, `mush`, which starts with the line `#!/bin/mush`.
@@ -93,8 +106,13 @@ done
 - **Links, times and places in files** work as WASI has them. `std/file` and `std/io` have functions for them.
 - **The current folder** is `$PWD`. WASI has none, so a program adds it to relative paths itself, and Murulang's
   `std/file` does. The folder with the number 3 is `/`.
-- **Connections** come from `connect!(name, port)` in `lib/system.muru`, and are read and written like files. There is no
-  encryption.
+- **Connections** come from `connect!(name, port)` in `lib/system.muru`, and are read and written like files. `secure!(stream, name)`
+  encrypts one, if the other computer has a certificate for the name.
+- **Servers** call `open_port!(port)`, and `next!` for each connection. `secure_as!(stream, certificates, key)` encrypts it
+  with files in the PEM format. A program outside `userland/` imports `/usr/src/lib/system.muru`.
+  `crates/core/tests/network` has a web server in Murulang and one in Rust.
+- **Several connections at once:** `poll_oneoff` waits for any number of them, and with the flag `NONBLOCK` reading, writing
+  and `sock_accept` give the error `EAGAIN` instead of waiting.
 - **Pipes** hold 64 KB. The program that writes waits while the pipe is full. Writing to a pipe that nobody reads any more
   is an error, which is how `yes | head` ends.
 - **Memory** ends at 64 MB per program.
@@ -125,6 +143,11 @@ is the main program to use them.
 | `spawn(file, arguments, environment, in, out, errors) -> i32` | starts a program; the texts are an address and a length each, with a zero byte after every argument. Gives its number, or a WASI error number below zero |
 | `wait(program) -> i32` | waits for the end of a program, and gives its status |
 | `pipe() -> i32` | makes a pipe, and gives the end to read from; the next number is the end to write to |
+| `dial(name, port) -> i32` | connects to another computer, and gives a descriptor or a WASI error number below zero |
+| `encrypt(descriptor, name) -> i32` | encrypts a connection with TLS. 0 if both sides agreed, otherwise an error number below zero, or a descriptor to read the reason from |
+| `encrypt_as(descriptor, certificates, key) -> i32` | the same for a server. It doesn't wait for the other side: the first read or write does |
+| `listen(port) -> i32` | opens a port, and gives a descriptor for `sock_accept` or `accept` |
+| `accept(descriptor) -> i32` | waits for the next connection, and gives its descriptor |
 | `raw(on)` | keys come one at a time as they are pressed, without being shown |
 | `ask_storage(arguments) -> i32` | a command for the file system, as `/bin/fs` has them, with a zero byte after every argument. Gives a descriptor to read the answer from or, for `receive`, to write the stream to, which `fd_sync` ends |
 | `poweroff()` | turns the computer off |

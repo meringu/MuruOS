@@ -5,6 +5,7 @@ version.workspace = true
 description = "Architecture-independent parts of MuruOS: files, WASI, programs, the network and the console."
 
 [dependencies]
+muru-crypto = { path = "../crypto" }
 muru-fs = { path = "../fs" }
 # Without "portable-dispatch" the interpreter relies on the compiler to turn its jumps from instruction to instruction into
 # tail calls. That isn't certain, and a long loop then runs out of stack.

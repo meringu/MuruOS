@@ -23,7 +23,8 @@ two
   one small `.wasm` file each.
 - **Writing programs:** `edit` is a text editor, and `muru` the Murulang compiler, the one program in Rust. The sources of
   the others are in `/usr/src`.
-- **Network:** `fetch` gets files from web servers.
+- **Network:** `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`. Programs can also wait for
+  connections: a web server in Murulang or in Rust runs, and other computers can use it.
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 
@@ -32,8 +33,7 @@ two
   whenever all programs wait. [How it works](docs/files.md)
 
 Disks can be IDE or, on ARM, virtio. The network needs an NE2000 card or, on ARM, a virtio one: those that emulators have. There is no driver yet for
-SATA, NVMe, USB or SD cards, USB keyboards or other network cards, and no encryption, so no `https://`. It hasn't been tried
-on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
+SATA, NVMe, USB or SD cards, USB keyboards or other network cards. It hasn't been tried on real hardware yet. The Raspberry Pi 4 kernel compiles, but hasn't been started even in an emulator.
 
 ## Build and run
 
@@ -44,7 +44,7 @@ rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat
 ```
 
 ```sh
-cargo test -p muru-fs -p muru-core       # the file system, the kernel's core and the programs, on this computer
+cargo test                               # the file system, encryption, the kernel's core and the programs, on this computer
 cargo xtask run                          # a PC in a QEMU window
 cargo xtask test-boot                    # start a UEFI PC in QEMU and type commands; --bios for BIOS
 cargo xtask test-boot-i686               # the same for the 32-bit kernel

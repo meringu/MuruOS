@@ -25,8 +25,14 @@ pub trait Host {
     fn idle(&mut self) {
         core::hint::spin_loop();
     }
-    /// Fill with random bytes.
-    fn random(&mut self, buf: &mut [u8]);
+    /// A number that grows as fast as possible, a few times in each microsecond at least
+    fn ticks(&mut self) -> u64 {
+        self.monotonic_ns()
+    }
+    /// Fills `out` with random numbers that the hardware makes. False if it can't. They are mixed with others.
+    fn random(&mut self, _out: &mut [u8]) -> bool {
+        false
+    }
     /// All disks. Only those with the mark of MuruOS are used. Asked for once.
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         Vec::new()
@@ -54,7 +60,6 @@ impl Host for NoHost {
     fn monotonic_ns(&mut self) -> u64 {
         0
     }
-    fn random(&mut self, _: &mut [u8]) {}
     fn shutdown(&mut self) -> ! {
         unreachable!("only the running program can turn the machine off")
     }

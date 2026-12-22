@@ -7,7 +7,6 @@ extern crate alloc;
 mod cpu;
 mod input;
 mod serial;
-mod time;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -23,6 +22,7 @@ use muru_core::files::Disk;
 use muru_core::host::Host;
 use muru_core::ne2k;
 use muru_core::net::Card;
+use muru_core::pc::{self, Clock};
 use muru_core::process::Kernel;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
@@ -65,6 +65,7 @@ macro_rules! println {
 }
 struct X86Host {
     input: input::Input,
+    clock: Clock,
 }
 
 impl Host for X86Host {
@@ -78,13 +79,16 @@ impl Host for X86Host {
         FB.lock().as_ref().map_or((80, 25), |c| c.size())
     }
     fn monotonic_ns(&mut self) -> u64 {
-        time::monotonic_ns()
+        self.clock.monotonic_ns()
     }
     fn realtime_ns(&mut self) -> u64 {
-        time::realtime_ns()
+        self.clock.realtime_ns()
     }
-    fn random(&mut self, buf: &mut [u8]) {
-        time::random(buf)
+    fn ticks(&mut self) -> u64 {
+        pc::ticks()
+    }
+    fn random(&mut self, out: &mut [u8]) -> bool {
+        pc::random(out)
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         ata::find()
@@ -136,11 +140,9 @@ fn kmain(boot_info: &'static mut BootInfo) -> ! {
     let size = ((region.end - region.start) as usize).min(2 << 30);
     unsafe { ALLOCATOR.lock().init((offset + region.start) as *mut u8, size) };
 
-    time::init();
+    println!("MuruOS 0.3 on x86_64: {} MiB heap", size >> 20);
 
-    println!("MuruOS 0.3 on x86_64: {} MiB heap, tsc ok", size >> 20);
-
-    let host = Box::new(X86Host { input: input::Input::new() });
+    let host = Box::new(X86Host { input: input::Input::new(), clock: Clock::start() });
     Kernel::new(INITRAMFS, host).run_shell()
 }
 

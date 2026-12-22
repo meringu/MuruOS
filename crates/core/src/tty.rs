@@ -109,6 +109,11 @@ impl Tty {
     }
 
     /// Reads what is there: `Some(0)` is the end of the input, `None` means that nothing has been typed yet.
+    /// How much there is to read, or `None` if reading would have to wait
+    pub fn ready(&self) -> Option<usize> {
+        (!self.ready.is_empty()).then_some(self.ready.len())
+    }
+
     pub fn read(&mut self, buf: &mut [u8]) -> Option<usize> {
         if self.single_keys {
             // One at a time: what comes after a command is for that command, and not for the shell.

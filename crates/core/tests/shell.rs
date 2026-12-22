@@ -21,7 +21,6 @@ struct TestHost {
     t: u64,
     idle: u32,
     disks: Vec<TestDisk>,
-    random: u64,
 }
 
 /// The same disk can be put into the next machine.
@@ -77,13 +76,6 @@ impl Host for TestHost {
         self.t += 1_000_000;
         self.idle = if self.next.is_some() { 0 } else { self.idle + 1 };
         assert!(self.idle < 100_000, "every program waits: {}", String::from_utf8_lossy(&self.out.borrow()));
-    }
-    fn random(&mut self, buf: &mut [u8]) {
-        // Always other ones, but the same in each run
-        for b in buf {
-            self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *b = (self.random >> 33) as u8;
-        }
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         self.disks.drain(..).map(|d| Box::new(d) as _).collect()
@@ -142,17 +134,7 @@ fn machine(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)], disks
         pack(&mut image, &format!("home/{name}"), text.as_bytes());
     }
     let input = keys.bytes().collect();
-    let host = TestHost {
-        out: out.clone(),
-        input,
-        next: None,
-        early,
-        busy: 0,
-        t: 0,
-        idle: 0,
-        disks: disks.to_vec(),
-        random: 4,
-    };
+    let host = TestHost { out: out.clone(), input, next: None, early, busy: 0, t: 0, idle: 0, disks: disks.to_vec() };
     let mut kernel = Kernel::new(&image, Box::new(host));
     let id = kernel.start(args).unwrap();
     let status = kernel.finish(id);
@@ -620,7 +602,7 @@ fn programs_work() {
             "a:c\n:b:c\nusage: cut (-f LIST [-d CHAR] | -c LIST) [FILE...]\n",
         ),
         ("date; date +%s", "2026-12-11 14:40:00 UTC\n1797000000\n"),
-        ("fetch example.com; fetch https://a.b", "fetch: example.com: There is no network\nfetch: https://a.b: MuruOS has no encryption for https:// yet. Try it without https://\n"),
+        ("fetch example.com; fetch https://a.b", "fetch: example.com: There is no network\nfetch: a.b: There is no network\n"),
         ("mkdir -p a/b; seq 600 > a/b/n; du -h a; du a", "2.2K\ta\n2292\ta\n"),
         ("mkdir -p a/b; touch a/b/x.c a/y.c a/z; find a -name '*.c'; find a -type d", "a/b/x.c\na/y.c\na\na/b\n"),
         ("printenv USER; printenv NOPE || echo none; env | head -1", "muru\nnone\nCOLUMNS=80\n"),

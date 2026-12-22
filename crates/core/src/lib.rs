@@ -13,6 +13,8 @@ pub mod keys;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod ne2k;
 pub mod net;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod pc;
 pub mod pipe;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod port;

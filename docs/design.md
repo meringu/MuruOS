@@ -11,6 +11,7 @@ another one or of the kernel.
 |---|---|
 | `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), IDE disks (`ata`), the network (`net`) and a card for it (`ne2k`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/fs` | `muru-fs`, the file system; [files.md](files.md) |
+| `crates/crypto` | `muru-crypto`, random numbers and TLS |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
 | `crates/kernel-i686` | 32-bit PCs with VGA text, started by Multiboot. The website runs it, because v86 emulates only 32-bit PCs |
 | `crates/kernel-aarch64` | QEMU `virt`, Raspberry Pi 3 and 4 |
@@ -64,7 +65,9 @@ too. The image that the kernel starts with is unpacked onto the disk once for ea
 ## The network
 
 `net` uses [smoltcp](https://github.com/smoltcp-rs/smoltcp) for IPv4, TCP, DHCP and DNS. After the start it asks for an
-address with DHCP, and again until it gets one. A program calls `dial` in the module `muruos` with a name and a port, and
+address with DHCP, and again until it gets one. With `address 10.0.0.2/24` in `/etc/network` it uses that instead, and lines
+with `router` and `names` have the addresses of the router and of DNS servers. `/etc/hosts` has names for addresses, as on
+Unix. `localhost` is this computer, also without a card. A program calls `dial` in the module `muruos` with a name and a port, and
 gets a descriptor to read from and write to like a pipe. If the other computer can't be found or reached within 15 seconds,
 that is an error. `lib/system.muru` has this as `connect!`, and `/bin/fetch` speaks HTTP over it.
 
@@ -72,12 +75,28 @@ that is an error. `lib/system.muru` has this as `connect!`, and `/bin/fetch` spe
   whenever it has been through all programs, so there are no interrupts.
 - **The website.** A page can't open TCP connections. v86 answers on port 80 itself, and turns each HTTP request into a
   `fetch` of the browser, which works for servers that send `Access-Control-Allow-Origin`.
-- **Not there yet:** TLS, waiting for connections from others, IPv6.
+  `fetch` sends the whole address there for `https://`, so the browser makes the encrypted connection. The file
+  `/etc/web-proxy`, which only the website has, says where.
+- **Ports.** `listen` in the module `muruos` opens one, and `sock_accept` of WASI takes the connections. 16 can wait.
+- **Not there yet:** IPv6, UDP for programs.
+
+### Encryption
+
+`crates/crypto` has TLS 1.3 with [rustls](https://github.com/rustls/rustls) and the ciphers of
+[RustCrypto](https://github.com/RustCrypto). It is in the kernel because programs are interpreted, which would make the
+arithmetic slow there. A program calls `encrypt` for a connection that it has, and reads and writes as before.
+
+- **Keys** are agreed on with X25519MLKEM768, X25519 or P-256, and the data is encrypted with ChaCha20-Poly1305 or AES-GCM.
+  Servers that only have TLS 1.2 are refused.
+- **Certificates** are checked for the name, the time and the signatures, up to the authorities that Mozilla trusts. Files
+  `/etc/certificates/*.pem` add others. Revoked certificates aren't noticed.
+- **Random numbers** come from ChaCha20. Its key is mixed from the instruction of the processor for this (RDRAND, RNDR) if
+  there is one, the clocks, the times at which keys are pressed, and `/etc/seed`, which each start replaces.
 
 ## Missing
 
 1. **More disks.** SD cards on the Pi, NVMe and AHCI on PCs. FAT32, to exchange files with other systems.
-2. **More of the network.** TLS for `https://`, and drivers for the cards of real computers. The Pi 3 needs USB for it, the
+2. **More of the network.** IPv6, and drivers for the cards of real computers. The Pi 3 needs USB for it, the
    Pi 4 a driver of its own.
 3. **USB keyboards.** PCs read PS/2, which many BIOS machines also imitate for USB. A Pi has only the serial port.
 4. **Power off on real PCs** needs ACPI. Outside QEMU the screen says that it is safe to turn off.

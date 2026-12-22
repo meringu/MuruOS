@@ -3,7 +3,7 @@
 //! Every program has its own interpreter. One runs until it asks for something that isn't there yet (input, room in a
 //! pipe, the end of another program), or until it has had its share of time. Then it is the next one's turn.
 
-use crate::files::{Files, Machine};
+use crate::files::{Files, Machine, SEED};
 use crate::host::Host;
 use crate::wasi::{self, Fd, NoProgram, Proc, Request, System};
 use alloc::boxed::Box;
@@ -11,6 +11,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem;
+use muru_crypto::random;
 use wasmi::{
     CompilationMode, Config, Engine, Error, Memory, Store, TypedFunc, TypedResumableCall, TypedResumableCallHostTrap,
     TypedResumableCallOutOfFuel, Val,
@@ -50,10 +51,18 @@ pub struct Kernel {
 impl Kernel {
     /// `image` is an archive with the files that the system comes with.
     pub fn new(image: &[u8], mut host: Box<dyn Host>) -> Self {
-        let mut id = [0; 16];
-        host.random(&mut id);
-        let machine = Machine { disks: host.disks(), memory: host.memory(), now: host.realtime_ns(), id };
-        let fs = Files::start(machine, image, &mut |text| host.console_write(text.as_bytes()));
+        let mut numbers = [0; 64];
+        if host.random(&mut numbers) {
+            random::mix(&numbers);
+        }
+        random::mix(&host.realtime_ns().to_le_bytes());
+        random::mix_time(|| host.ticks());
+        let machine =
+            Machine { disks: host.disks(), memory: host.memory(), now: host.realtime_ns(), id: random::bytes() };
+        let mut fs = Files::start(machine, image, &mut |text| host.console_write(text.as_bytes()));
+        // Without good sources at the start, there is still what the last start left.
+        random::mix(&fs.read_all(SEED).unwrap_or_default());
+        let _ = fs.write_all(SEED, &random::bytes::<64>());
         let mut sys = System::new(fs, host);
         sys.open_net();
         Kernel { sys, programs: Vec::new(), next_id: 1 }
@@ -108,6 +117,7 @@ impl Kernel {
     pub fn finish(&mut self, id: Id) -> i32 {
         loop {
             while let Some(key) = self.sys.host.console_poll() {
+                random::mix(&self.sys.host.ticks().to_le_bytes());
                 self.sys.interrupting |= self.sys.tty.feed(key, &mut *self.sys.host);
             }
             if let Some(net) = &mut self.sys.net {

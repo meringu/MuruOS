@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/fs", "crates/muru", "crates/userland", "xtask"]
+members = ["crates/core", "crates/crypto", "crates/fs", "crates/muru", "crates/userland", "xtask"]
 # xtask builds the kernels for other targets, so they aren't members and have their own target dirs.
 exclude = ["crates/kernel-x86_64", "crates/kernel-aarch64", "crates/kernel-i686"]
 

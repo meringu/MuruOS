@@ -23,7 +23,7 @@ Rules for the documentation, the website, messages and comments. Reread every ch
 
 ## Checks
 
-`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p muru-fs -p muru-core`, then
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p muru-fs -p muru-crypto -p muru-core`, then
 `cargo xtask test-boot --bios` or the test of the board that changed. For the website: `cargo xtask web`, and open it.
 
 GitHub Actions checks all boards and publishes `main` to GitHub Pages at muruos.henare.dev.

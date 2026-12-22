@@ -4,16 +4,19 @@ use crate::files::{
     device, Answer, Attributes, Device, Error, Files, FsError, Held, Kind, Node, Receiver, Sending, NOT_FOUND,
 };
 use crate::host::{Host, NoHost};
-use crate::net::{Connection, Net};
+use crate::net::{Connection, Net, Settings};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
 use crate::tty::Tty;
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use muru_crypto::random;
+use muru_crypto::tls::{self, Identity, Session};
 use wasmi::{
     Caller, Engine, Extern, ExternType, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder,
     TypedFunc, Val,
@@ -26,6 +29,12 @@ const FAULT: i32 = 21;
 const INVAL: i32 = 28;
 const ISDIR: i32 = 31;
 const NETDOWN: i32 = 38;
+const NOTSOCK: i32 = 57;
+const NOTSUP: i32 = 58;
+const ADDRINUSE: i32 = 3;
+const AGAIN: i32 = 6;
+/// A flag of descriptors
+const NONBLOCK: i32 = 4;
 const NOENT: i32 = 44;
 const NOSYS: i32 = 52;
 const NOTDIR: i32 = 54;
@@ -47,6 +56,8 @@ const MEMORY: usize = 64 << 20;
 
 const MODULE: &str = "wasi_snapshot_preview1";
 const MURUOS: &str = "muruos";
+/// Files with certificates of authorities, for a company or a home that has its own
+const CERTIFICATES: &str = "/etc/certificates";
 
 /// The number of an error in WASI
 pub fn errno(e: FsError) -> i32 {
@@ -80,6 +91,8 @@ pub enum Fd {
     File(Rc<Open>),
     Device(Device),
     Socket(Arc<Connection>),
+    /// A port that waits for connections
+    Port(Arc<Connection>),
     /// A directory. `preopen` carries the name WASI libc sees for it.
     Dir {
         node: Node,
@@ -117,13 +130,32 @@ impl System {
         System { fs, host, tty: Tty::default(), interrupting: false, net: None, failed: false }
     }
 
-    /// Starts the network, if there is a card.
+    /// The certificates that this computer trusts besides the usual ones
+    fn certificates(&mut self) -> Vec<u8> {
+        let folder = self.fs.resolve(self.fs.root(), CERTIFICATES, true);
+        let all = folder.and_then(|f| self.fs.list(f, 0, usize::MAX)).unwrap_or_default();
+        let names = all.iter().map(|(e, _)| &e.name).filter(|n| n.ends_with(".pem"));
+        names.filter_map(|n| self.fs.read_all(&format!("{CERTIFICATES}/{n}")).ok()).collect::<Vec<_>>().join(&b'\n')
+    }
+
     pub fn open_net(&mut self) {
-        if let Some(card) = self.host.card() {
-            let mut seed = [0; 8];
-            self.host.random(&mut seed);
-            self.net = Some(Box::new(Net::new(card, u64::from_le_bytes(seed))));
+        let settings = self.fs.read_all("/etc/network").unwrap_or_default();
+        let settings = Settings::read(&String::from_utf8_lossy(&settings));
+        let card = self.host.card();
+        self.net = Some(Box::new(Net::new(card, settings, u64::from_le_bytes(random::bytes()))));
+    }
+
+    /// The address that `/etc/hosts` has for a name, or the name itself
+    fn address_of(&mut self, name: String) -> String {
+        let hosts = self.fs.read_all("/etc/hosts").unwrap_or_default();
+        let hosts = String::from_utf8_lossy(&hosts);
+        for line in hosts.lines() {
+            let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+            if let Some(address) = words.next().filter(|_| words.any(|w| w == name)) {
+                return address.into();
+            }
         }
+        name
     }
 
     /// Writes what changed to the disk, at once if nothing runs.
@@ -153,18 +185,68 @@ pub struct Proc {
     pub args: Vec<String>,
     pub env: Vec<String>,
     pub limits: StoreLimits,
+    /// Descriptors that give an error where others would wait
+    pub impatient: BTreeSet<i32>,
+}
+
+/// What a program waits for with `poll_oneoff`
+#[derive(Debug, Clone)]
+pub struct Event {
+    userdata: [u8; 8],
+    what: Awaited,
+}
+
+#[derive(Debug, Clone)]
+enum Awaited {
+    Time(u64),
+    Read(i32),
+    Write(i32),
 }
 
 /// What a program asked for that can take a while. The host function fails with this, and the program goes on with an
 /// answer once there is one.
 #[derive(Debug, Clone)]
 pub enum Request {
-    Read { fd: i32, iovs: i32, n: i32, out: i32 },
-    Write { fd: i32, iovs: i32, n: i32, out: i32 },
-    Sleep { until: u64, events: i32, out: i32 },
-    Wait { id: i32 },
-    Connect { to: Arc<Connection> },
-    Spawn { path: String, args: Vec<String>, env: Vec<String>, fds: [i32; 3] },
+    Read {
+        fd: i32,
+        iovs: i32,
+        n: i32,
+        out: i32,
+    },
+    Write {
+        fd: i32,
+        iovs: i32,
+        n: i32,
+        out: i32,
+    },
+    Poll {
+        events: Vec<Event>,
+        to: i32,
+        out: i32,
+    },
+    Wait {
+        id: i32,
+    },
+    Connect {
+        to: Arc<Connection>,
+    },
+    Encrypt {
+        to: Arc<Connection>,
+    },
+    /// `impatient` is for the new connection.
+    Accept {
+        fd: i32,
+        at: Arc<Connection>,
+        impatient: bool,
+        /// Where its descriptor goes. Otherwise it is the result.
+        out: Option<i32>,
+    },
+    Spawn {
+        path: String,
+        args: Vec<String>,
+        env: Vec<String>,
+        fds: [i32; 3],
+    },
 }
 
 impl core::fmt::Display for Request {
@@ -195,6 +277,7 @@ impl Proc {
             args,
             env,
             limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
+            impatient: BTreeSet::new(),
         }
     }
 
@@ -261,7 +344,7 @@ impl Proc {
                 }
                 result.map(|_| data.len()).map_err(|e| errno(e).into())
             }
-            Fd::PipeRead(_) | Fd::Text(..) | Fd::Send(_) => Err(BADF.into()),
+            Fd::PipeRead(_) | Fd::Text(..) | Fd::Send(_) | Fd::Port(_) => Err(BADF.into()),
             Fd::Dir { .. } => Err(ISDIR.into()),
         }
     }
@@ -284,7 +367,7 @@ impl Proc {
                 Ok(buf.len())
             }
             Fd::Device(Device::Random) => {
-                self.sys.host.random(buf);
+                random::fill(buf);
                 Ok(buf.len())
             }
             Fd::Device(_) => Ok(0),
@@ -296,7 +379,7 @@ impl Proc {
                 Ok(n)
             }
             Fd::Send(s) => self.sys.fs.read_stream(&mut s.borrow_mut(), buf).map_err(|e| errno(e).into()),
-            Fd::PipeWrite(_) | Fd::Receive(_) => Err(BADF.into()),
+            Fd::PipeWrite(_) | Fd::Receive(_) | Fd::Port(_) => Err(BADF.into()),
             Fd::Dir { .. } => Err(ISDIR.into()),
         }
     }
@@ -314,13 +397,55 @@ impl Proc {
     }
 }
 
+impl Proc {
+    /// The events that have happened, in the form in which a program gets them
+    fn happened(&mut self, events: &[Event]) -> Vec<[u8; 32]> {
+        let now = self.sys.host.monotonic_ns();
+        let mut all = Vec::new();
+        for event in events {
+            let (kind, ready) = match event.what {
+                Awaited::Time(until) => (0, (now >= until).then_some(Ok(0))),
+                Awaited::Read(fd) => (1, self.ready(fd, false)),
+                Awaited::Write(fd) => (2, self.ready(fd, true)),
+            };
+            if let Some(ready) = ready {
+                let mut out = [0; 32];
+                out[..8].copy_from_slice(&event.userdata);
+                out[10] = kind;
+                match ready {
+                    Ok(n) => out[16..24].copy_from_slice(&(n as u64).to_le_bytes()),
+                    Err(e) => out[8..10].copy_from_slice(&(e as u16).to_le_bytes()),
+                }
+                // Nothing to read, but ready: that is the end.
+                out[24] = (kind == 1 && ready == Ok(0)) as u8;
+                all.push(out);
+            }
+        }
+        all
+    }
+
+    /// How much can be read or written at once, or `None` if a program would have to wait
+    fn ready(&mut self, fd: i32, write: bool) -> Option<Result<usize, i32>> {
+        let Some(f) = self.fd(fd).cloned() else { return Some(Err(BADF)) };
+        let ready = match (f, write) {
+            (Fd::Console, false) => self.sys.tty.ready(),
+            (Fd::PipeRead(end), false) => end.ready(),
+            (Fd::PipeWrite(end), true) => end.ready(),
+            (Fd::Socket(c) | Fd::Port(c), false) => self.sys.net.as_mut().and_then(|net| net.ready_to_read(&c)),
+            (Fd::Socket(c), true) => self.sys.net.as_mut().and_then(|net| net.ready_to_write(&c)),
+            _ => Some(1),
+        };
+        ready.map(Ok)
+    }
+}
+
 /// What `fd_fdstat_get` calls each kind: programs ask it whether they write to a terminal.
 fn filetype(fd: &Fd) -> u8 {
     match fd {
         Fd::Console | Fd::Device(_) => 2,
         Fd::Dir { .. } => 3,
         Fd::File(_) => 4,
-        Fd::Socket(_) => 6,
+        Fd::Socket(_) | Fd::Port(_) => 6,
         _ => 0,
     }
 }
@@ -430,8 +555,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         }))
     })?;
     l.func_wrap(MODULE, "random_get", |mut c: C, buf: i32, len: i32| -> i32 {
-        ret(with(&mut c, |mut m, p| {
-            p.sys.host.random(m.get_mut(buf, len)?);
+        ret(with(&mut c, |mut m, _| {
+            random::fill(m.get_mut(buf, len)?);
             Some(SUCCESS)
         }))
     })?;
@@ -448,6 +573,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     })?;
     l.func_wrap(MODULE, "fd_close", |mut c: C, fd: i32| -> i32 {
         let p = c.data_mut();
+        p.impatient.remove(&fd);
         match usize::try_from(fd).ok().and_then(|i| p.fds.get_mut(i)) {
             Some(slot) if slot.is_some() => {
                 *slot = None;
@@ -502,9 +628,8 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             let b = m.get_mut(out, 24)?;
             b.fill(0);
             b[0] = ft;
-            if matches!(&f, Fd::File(open) if open.append.get()) {
-                b[2] = 1;
-            }
+            let append = matches!(&f, Fd::File(open) if open.append.get()) as i32;
+            b[2] = (append | if p.impatient.contains(&fd) { NONBLOCK } else { 0 }) as u8;
             // wasi-libc's isatty() wants a character device without seek/tell rights.
             let rights = if ft == 2 { !((1u64 << 2) | (1 << 5)) } else { u64::MAX };
             b[8..16].copy_from_slice(&rights.to_le_bytes());
@@ -512,9 +637,13 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Some(SUCCESS)
         }))
     })?;
-    l.func_wrap(MODULE, "fd_fdstat_set_flags", |c: C, fd: i32, flags: i32| -> i32 {
-        if let Some(Fd::File(open)) = c.data().fd(fd) {
-            open.append.set(flags & 1 != 0);
+    l.func_wrap(MODULE, "fd_fdstat_set_flags", |mut c: C, fd: i32, flags: i32| -> i32 {
+        let p = c.data_mut();
+        match p.fd(fd) {
+            None => return BADF,
+            Some(Fd::File(open)) => open.append.set(flags & 1 != 0),
+            Some(_) if flags & NONBLOCK != 0 => _ = p.impatient.insert(fd),
+            Some(_) => _ = p.impatient.remove(&fd),
         }
         SUCCESS
     })?;
@@ -629,6 +758,10 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             return BADF;
         }
         p.fds[to as usize] = Some(f);
+        p.impatient.remove(&to);
+        if p.impatient.remove(&from) {
+            p.impatient.insert(to);
+        }
         p.fds[from as usize] = None;
         SUCCESS
     })?;
@@ -784,28 +917,37 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         MODULE,
         "poll_oneoff",
         |mut c: C, input: i32, output: i32, nsubs: i32, out: i32| -> Result<i32, wasmi::Error> {
-            let asked = with(&mut c, |mut m, p| {
-                let now = p.sys.host.monotonic_ns();
-                let mut until: Option<u64> = None;
+            let asked = with(&mut c, |m, p| {
+                let mut events = Vec::new();
                 for i in 0..nsubs {
-                    let sub = m.get(input.wrapping_add(i * 48), 48)?.to_vec();
-                    let userdata = &sub[0..8];
-                    let tag = sub[8];
-                    if tag == 0 {
-                        let timeout = u64::from_le_bytes(sub[24..32].try_into().ok()?);
-                        let abs = u16::from_le_bytes(sub[40..42].try_into().ok()?) & 1 != 0;
-                        let end = if abs { timeout } else { now.saturating_add(timeout) };
-                        until = Some(until.map_or(end, |s| s.min(end)));
-                    }
-                    let ev = m.get_mut(output.wrapping_add(i * 32), 32)?;
-                    ev.fill(0);
-                    ev[0..8].copy_from_slice(userdata);
-                    ev[10] = tag;
+                    let sub = m.get(input.wrapping_add(i * 48), 48)?;
+                    let number = |at: usize| u64::from_le_bytes(sub[at..at + 8].try_into().expect("8 bytes"));
+                    let fd = number(16) as i32;
+                    let what = match sub[8] {
+                        0 => {
+                            // Either a time from now, or one on the clock for it
+                            let now = match (sub[40] & 1 != 0, sub[16]) {
+                                (false, _) => p.sys.host.monotonic_ns(),
+                                (true, 0) => p.sys.host.monotonic_ns().wrapping_sub(p.sys.host.realtime_ns()),
+                                (true, _) => 0,
+                            };
+                            let time = number(24);
+                            Awaited::Time(if sub[40] & 1 != 0 {
+                                now.wrapping_add(time)
+                            } else {
+                                now.saturating_add(time)
+                            })
+                        }
+                        1 => Awaited::Read(fd),
+                        _ => Awaited::Write(fd),
+                    };
+                    events.push(Event { userdata: sub[..8].try_into().expect("8 bytes"), what });
                 }
-                Some(until.unwrap_or(0))
+                Some(events)
             });
             match asked {
-                Ok(until) => ask(c, Request::Sleep { until, events: nsubs, out }),
+                Ok(events) if events.is_empty() => Ok(INVAL),
+                Ok(events) => ask(c, Request::Poll { events, to: output, out }),
                 Err(e) => Ok(e),
             }
         },
@@ -824,9 +966,41 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
         p.fds.push(Some(Fd::PipeWrite(to)));
         at
     })?;
+    l.func_wrap(MODULE, "sock_accept", |c: C, fd: i32, flags: i32, out: i32| {
+        let Some(Fd::Port(at)) = c.data().fd(fd).cloned() else { return Ok(NOTSOCK) };
+        ask(c, Request::Accept { fd, at, impatient: flags & NONBLOCK != 0, out: Some(out) })
+    })?;
+    l.func_wrap(MODULE, "sock_recv", |mut c: C, fd: i32, iovs: i32, n: i32, flags: i32, out: i32, about: i32| {
+        if !matches!(c.data().fd(fd), Some(Fd::Socket(_))) {
+            return Ok(NOTSOCK);
+        }
+        // Looking without taking isn't possible.
+        if flags & 1 != 0 {
+            return Ok(NOTSUP);
+        }
+        if with(&mut c, |mut m, _| m.get_mut(about, 2).map(|b| b.fill(0))).is_err() {
+            return Ok(FAULT);
+        }
+        ask(c, Request::Read { fd, iovs, n, out })
+    })?;
+    l.func_wrap(MODULE, "sock_send", |c: C, fd: i32, iovs: i32, n: i32, _flags: i32, out: i32| {
+        if !matches!(c.data().fd(fd), Some(Fd::Socket(_))) {
+            return Ok(NOTSOCK);
+        }
+        ask(c, Request::Write { fd, iovs, n, out })
+    })?;
+    l.func_wrap(MODULE, "sock_shutdown", |mut c: C, fd: i32, how: i32| -> i32 {
+        let p = c.data_mut();
+        let Some(Fd::Socket(connection)) = p.fd(fd).cloned() else { return NOTSOCK };
+        // 1 is for reading, and 2 for writing.
+        if let Some(net) = p.sys.net.as_mut().filter(|_| how & 2 != 0) {
+            net.finish(&connection);
+        }
+        SUCCESS
+    })?;
     l.func_wrap(MURUOS, "dial", |mut c: C, name: i32, n: i32, port: i32| {
         let asked = with(&mut c, |m, p| {
-            let name = m.str(name, n)?;
+            let name = p.sys.address_of(m.str(name, n)?);
             let now = p.sys.host.monotonic_ns();
             Some(p.sys.net.as_mut().map(|net| Request::Connect { to: net.connect(name, port as u16, now) }))
         });
@@ -836,14 +1010,69 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
             Err(e) => Ok(-e),
         }
     })?;
+    // Waits for connections to a port. `sock_accept` takes them.
+    l.func_wrap(MURUOS, "listen", |mut c: C, port: i32| -> i32 {
+        let p = c.data_mut();
+        let Some(net) = &mut p.sys.net else { return -NETDOWN };
+        match u16::try_from(port).ok().and_then(|port| net.listen(port)) {
+            Some(door) => p.alloc_fd(Fd::Port(door)),
+            None => -ADDRINUSE,
+        }
+    })?;
+    // The next connection to a port, or below 0 the number of a problem
+    l.func_wrap(MURUOS, "accept", |c: C, fd: i32| {
+        let Some(Fd::Port(at)) = c.data().fd(fd).cloned() else { return Ok(-NOTSOCK) };
+        ask(c, Request::Accept { fd, at, impatient: false, out: None })
+    })?;
+    // Encrypts a connection that another computer made, with the certificates and the key of this one. This doesn't wait:
+    // reading and writing do, until both sides have agreed on the keys. The result is like that of `encrypt`.
+    l.func_wrap(MURUOS, "encrypt_as", |mut c: C, fd: i32, certs: i32, n: i32, key: i32, key_n: i32| -> i32 {
+        let done = with(&mut c, |m, p| {
+            let identity = Identity::new(m.get(certs, n)?, m.get(key, key_n)?);
+            let Some(Fd::Socket(to)) = p.fd(fd).cloned() else { return Some(-NOTSOCK) };
+            tls::set_time(p.sys.host.realtime_ns() / 1_000_000_000);
+            let now = p.sys.host.monotonic_ns();
+            Some(match identity.and_then(|i| Session::server(&i)) {
+                Err(why) => p.alloc_fd(Fd::Text(why.into(), Rc::default())),
+                Ok(session) => {
+                    let Some(net) = &mut p.sys.net else { return Some(-NETDOWN) };
+                    net.encrypt(&to, session, now);
+                    0
+                }
+            })
+        });
+        done.unwrap_or_else(|e| -e)
+    })?;
+    // Encrypts a connection with TLS, if the other computer has a certificate for this name. Gives 0, below 0 the number of
+    // a problem, or a descriptor to read what is wrong.
+    l.func_wrap(MURUOS, "encrypt", |mut c: C, fd: i32, name: i32, n: i32| {
+        let asked = with(&mut c, |m, p| {
+            let name = m.str(name, n)?;
+            let Some(Fd::Socket(to)) = p.fd(fd).cloned() else { return Some(Err(-NOTSOCK)) };
+            let more = p.sys.certificates();
+            tls::set_time(p.sys.host.realtime_ns() / 1_000_000_000);
+            let now = p.sys.host.monotonic_ns();
+            Some(match (Session::client(&name, &more), &mut p.sys.net) {
+                (_, None) => Err(-NETDOWN),
+                (Ok(session), Some(net)) => {
+                    net.encrypt(&to, session, now);
+                    Ok(Request::Encrypt { to })
+                }
+                (Err(why), _) => Err(p.alloc_fd(Fd::Text(why.into(), Rc::default()))),
+            })
+        });
+        match asked {
+            Ok(Ok(request)) => ask(c, request),
+            Ok(Err(e)) => Ok(e),
+            Err(e) => Ok(-e),
+        }
+    })?;
     // A command for the storage, as texts with a 0 after each. Gives a descriptor to read the answer from.
     l.func_wrap(MURUOS, "ask_storage", |mut c: C, args: i32, n: i32| -> i32 {
         ret(with(&mut c, |m, p| {
             let args = m.strings(args, n)?;
-            let mut random = [0; 8];
-            p.sys.host.random(&mut random);
             // 0 means that there is no snapshot.
-            let random = u64::from_le_bytes(random).max(1);
+            let random = u64::from_le_bytes(random::bytes()).max(1);
             Some(match p.sys.fs.command(&args, random) {
                 Ok(Answer::Text(text)) => p.alloc_fd(Fd::Text(text.into(), Rc::default())),
                 Ok(Answer::Send(s)) => p.alloc_fd(Fd::Send(Rc::new(RefCell::new(s)))),
@@ -889,8 +1118,14 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
 
 /// Answers a request, or stops the program until there is an answer.
 fn ask(mut c: C, request: Request) -> Result<i32, wasmi::Error> {
+    // Some descriptors give an error where others would wait.
+    let fd = match request {
+        Request::Read { fd, .. } | Request::Write { fd, .. } | Request::Accept { fd, .. } => fd,
+        _ => -1,
+    };
     match with(&mut c, |mut m, p| Some(answer(&mut m, p, &request))) {
         Ok(Some(result)) | Err(result) => Ok(result),
+        Ok(None) if c.data().impatient.contains(&fd) => Ok(AGAIN),
         Ok(None) => Err(wasmi::Error::host(request)),
     }
 }
@@ -900,13 +1135,39 @@ fn answer(m: &mut Mem, p: &mut Proc, request: &Request) -> Option<i32> {
     let result = match *request {
         Request::Read { fd, iovs, n, out } => read(m, p, fd, iovs, n).map(|n| (out, n)),
         Request::Write { fd, iovs, n, out } => write(m, p, fd, iovs, n).map(|n| (out, n)),
-        Request::Sleep { until, events, out } if p.sys.host.monotonic_ns() >= until => Ok((out, events as usize)),
+        Request::Poll { ref events, to, out } => match p.happened(events) {
+            all if all.is_empty() => return None,
+            all => {
+                for (i, event) in all.iter().enumerate() {
+                    let Some(place) = m.get_mut(to.wrapping_add(i as i32 * 32), 32) else { return Some(FAULT) };
+                    place.copy_from_slice(event);
+                }
+                Ok((out, all.len()))
+            }
+        },
         Request::Connect { ref to } => {
             return match p.sys.net.as_mut().map_or(Some(Err(NETDOWN)), |net| net.connected(to)) {
                 Some(Ok(())) => Some(p.alloc_fd(Fd::Socket(to.clone()))),
                 Some(Err(e)) => Some(-e),
                 None => None,
             }
+        }
+        Request::Accept { ref at, impatient, out, .. } => match p.sys.net.as_mut()?.accept(at)? {
+            Ok(connection) => {
+                let fd = p.alloc_fd(Fd::Socket(connection));
+                if impatient {
+                    p.impatient.insert(fd);
+                }
+                let Some(out) = out else { return Some(fd) };
+                Ok((out, fd as usize))
+            }
+            Err(e) if out.is_none() => return Some(-e),
+            Err(e) => Err(e.into()),
+        },
+        Request::Encrypt { ref to } => {
+            let now = p.sys.host.monotonic_ns();
+            let result = p.sys.net.as_mut()?.encrypted(to, now)?;
+            return Some(result.map_or_else(|why| p.alloc_fd(Fd::Text(why.into(), Rc::default())), |()| 0));
         }
         _ => return None,
     };

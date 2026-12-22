@@ -90,7 +90,8 @@ fn pack(out: &mut Vec<u8>, folder: &Path, rel: &str) {
     }
 }
 
-fn initramfs() -> PathBuf {
+/// `website` is for the one in the emulator of the website, whose browser makes the encrypted connections.
+fn initramfs(website: bool) -> PathBuf {
     let programs = userland();
     let mut tar = Vec::new();
     pack(&mut tar, &root().join("rootfs"), "");
@@ -99,6 +100,9 @@ fn initramfs() -> PathBuf {
     // `muru` can compile them there.
     tar_entry(&mut tar, "usr/src", &[], true);
     pack(&mut tar, &root().join("userland"), "usr/src");
+    if website {
+        tar_entry(&mut tar, "etc/web-proxy", b"192.168.86.1\n", false);
+    }
     tar.extend_from_slice(&[0u8; 1024]);
     let out = root().join("target/initramfs.tar");
     fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -107,7 +111,7 @@ fn initramfs() -> PathBuf {
 }
 
 fn kernel() -> PathBuf {
-    initramfs();
+    initramfs(false);
     let dir = root().join("crates/kernel-x86_64");
     run(Command::new("cargo").current_dir(&dir).args(["build", "--release", "--target", "x86_64-unknown-none"]));
     dir.join("target/x86_64-unknown-none/release/muruos-x86_64")
@@ -304,8 +308,8 @@ fn qemu_aarch64(elf: &Path, homes: &[&Path], platform: &str, serial: &str) -> Co
     })
 }
 
-fn kernel_i686() -> PathBuf {
-    initramfs();
+fn kernel_i686(website: bool) -> PathBuf {
+    initramfs(website);
     let dir = root().join("crates/kernel-i686");
     run(Command::new("cargo").current_dir(&dir).args(["build", "--release"]));
     dir.join("target/i686-muruos/release/muruos-i686")
@@ -328,7 +332,7 @@ const V86_BIOS_REV: &str = "3d290f2fcdde31e41a70374fc87fc6ba19bc6849";
 
 /// Assemble the static site in target/web: the page, the i686 kernel and the v86 emulator.
 fn web() -> PathBuf {
-    let kernel = kernel_i686();
+    let kernel = kernel_i686(true);
     let out = root().join("target/web");
     let vendor = root().join("target/vendor/v86");
     let _ = fs::remove_dir_all(&out);
@@ -367,12 +371,12 @@ fn web() -> PathBuf {
 }
 
 fn test_boot_i686() {
-    let elf = kernel_i686();
+    let elf = kernel_i686(false);
     drive(&|disks| qemu_i386(&elf, disks, "stdio"), "i686 multiboot", true, true);
 }
 
 fn kernel_aarch64(platform: &str) -> PathBuf {
-    initramfs();
+    initramfs(false);
     let dir = root().join("crates/kernel-aarch64");
     run(Command::new("cargo").current_dir(&dir).args([
         "build",
@@ -556,7 +560,7 @@ fn main() {
         .unwrap_or_else(|| "virt".into());
     match args.first().map(|s| s.as_str()) {
         Some("userland") => println!("{}", userland().display()),
-        Some("initramfs") => println!("{}", initramfs().display()),
+        Some("initramfs") => println!("{}", initramfs(false).display()),
         Some("kernel") => println!("{}", kernel().display()),
         Some("image") => {
             let (u, b) = images();

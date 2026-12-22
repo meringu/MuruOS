@@ -27,6 +27,8 @@ const DEVICES_NAME: &str = "dev";
 const LINKS: usize = 40;
 /// What the image put on the disk, and what was in those files
 const INSTALLED: &str = "/etc/installed";
+/// Random numbers for the next start
+pub const SEED: &str = "/etc/seed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {

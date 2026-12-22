@@ -1,2 +1,16 @@
 [alias]
 xtask = "run -p xtask --"
+
+# The kernels don't save the registers of vector instructions, so nothing may use those.
+[target.'cfg(target_os = "none")']
+rustflags = [
+    '--cfg=aes_backend="soft"',
+    '--cfg=chacha20_backend="soft"',
+    '--cfg=curve25519_dalek_backend="serial"',
+    '--cfg=keccak_backend="soft"',
+    '--cfg=poly1305_backend="soft"',
+    '--cfg=polyval_backend="soft"',
+    '--cfg=sha2_backend="soft"',
+    '--cfg=sha2_256_backend="soft"',
+    '--cfg=sha2_512_backend="soft"',
+]

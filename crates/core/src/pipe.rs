@@ -22,6 +22,12 @@ pub fn pipe() -> (Rc<ReadEnd>, Rc<WriteEnd>) {
 }
 
 impl ReadEnd {
+    /// How much there is, or `None` if reading would have to wait
+    pub fn ready(&self) -> Option<usize> {
+        let p = self.0.borrow();
+        (!p.data.is_empty() || p.no_writer).then_some(p.data.len())
+    }
+
     /// `Some(0)` is the end, `None` means that there may be more later.
     pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
         let mut p = self.0.borrow_mut();
@@ -46,6 +52,13 @@ pub enum Written {
 }
 
 impl WriteEnd {
+    /// How much fits, or `None` if writing would have to wait
+    pub fn ready(&self) -> Option<usize> {
+        let p = self.0.borrow();
+        let room = CAPACITY - p.data.len();
+        (room > 0 || p.no_reader).then_some(room)
+    }
+
     pub fn write(&self, data: &[u8]) -> Written {
         let mut p = self.0.borrow_mut();
         let n = data.len().min(CAPACITY - p.data.len());

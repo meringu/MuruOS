@@ -97,7 +97,7 @@
     <li><button type="button" disabled>echo one two three | tr ' ' '\n' | sort</button></li>
     <li><button type="button" disabled>for i in $(seq 3); do echo Kia ora $i; done</button></li>
     <li><button type="button" disabled>less /usr/src/mush.muru</button></li>
-    <li><button type="button" disabled>fetch murulang.henare.dev/examples.json | wc</button></li>
+    <li><button type="button" disabled>fetch https://murulang.henare.dev/examples.json | wc</button></li>
     <li><button type="button" disabled>find / -name '*.txt'</button></li>
     <li><button type="button" disabled>fs snapshot /home@monday; ls /home/.snapshots</button></li>
     <li><button type="button" disabled>fs</button></li>
@@ -115,7 +115,7 @@
   <h2>Files from the web</h2>
   <p><code>fetch -o FILE ADDRESS</code> saves a file, and without <code>-o</code> it is printed. The emulator turns the request
     into one of your browser, which only loads from servers that allow other websites to read them (CORS), as GitHub Pages
-    does. Write the address without <code>https://</code>. The browser adds the encryption.</p>
+    does.</p>
   <h2>How it works</h2>
   <p>The kernel is Rust, with a WebAssembly interpreter inside. Each program is a <code>.wasm</code> file with memory
     of its own, and several run at the same time, with pipes between them. This is the 32-bit PC version, in the emulator

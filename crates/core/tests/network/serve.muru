@@ -1,0 +1,52 @@
+# A web server for the test of the network: serve PORT ANSWERS FILE [CERTIFICATES KEY]
+
+import "/usr/src/lib/copy.muru"
+import "/usr/src/lib/system.muru"
+import "/usr/src/lib/tool.muru"
+import std/bytes
+import std/file
+import std/io
+
+main!([port, answers, name, ..keys]) =
+  match system.open_port!(tool.whole(port, 80))
+    Error(why) -> tool.fail!("serve", port, why)
+    Ok(open) ->
+      io.print!("ready\n")
+      serve!(open, tool.whole(answers, 1), name, keys)
+main!(_) = tool.usage!("serve PORT ANSWERS FILE [CERTIFICATES KEY]")
+
+serve! : (system.Port, i32, bytes, [bytes]) -> i32
+serve!(_, 0, _, _) = 0
+serve!(port, n, name, keys) =
+  match system.next!(port)
+    Error(why) -> tool.fail!("serve", "port", why)
+    Ok(stream) ->
+      match answer!(stream, name, keys)
+        Ok(_) -> ()
+        Error(why) -> io.warn!("serve: " ++ why)
+      io.close!(stream)
+      serve!(port, n - 1, name, keys)
+
+answer! : (io.Stream, bytes, [bytes]) -> Result(())
+answer!(stream, name, keys) =
+  match secure!(stream, keys)
+    Error(why) -> Error(why)
+    Ok(_) ->
+      match (io.read!(stream), file.info!(name), file.open!(name))
+        (Ok(_), Ok(about), Ok(source)) ->
+          size = bytes.from_int(about.size)
+          _ = io.write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: " ++ size ++ "\r\n\r\n")
+          result = copy.pour!(source, stream)
+          io.close!(source)
+          result
+        (Error(why), _, _) -> Error(why)
+        (_, Error(why), _) -> Error(why)
+        (_, _, Error(why)) -> Error(why)
+
+secure! : (io.Stream, [bytes]) -> Result(())
+secure!(stream, [certificates, key]) =
+  match (file.read!(certificates), file.read!(key))
+    (Ok(proof), Ok(secret)) -> system.secure_as!(stream, proof, secret)
+    (Error(why), _) -> Error(why)
+    (_, Error(why)) -> Error(why)
+secure!(_, _) = Ok(())

@@ -53,7 +53,8 @@ macro_rules! println {
 }
 
 struct Aarch64Host {
-    rng: u64,
+    /// Nanoseconds since 1970 at the start
+    date: u64,
 }
 
 impl Host for Aarch64Host {
@@ -69,14 +70,14 @@ impl Host for Aarch64Host {
     fn monotonic_ns(&mut self) -> u64 {
         time::monotonic_ns()
     }
-    fn random(&mut self, buf: &mut [u8]) {
-        for b in buf {
-            self.rng ^= self.rng << 13;
-            self.rng ^= self.rng >> 7;
-            self.rng ^= self.rng << 17;
-            self.rng ^= time::count();
-            *b = (self.rng >> 24) as u8;
-        }
+    fn realtime_ns(&mut self) -> u64 {
+        self.date + time::monotonic_ns()
+    }
+    fn ticks(&mut self) -> u64 {
+        time::count()
+    }
+    fn random(&mut self, out: &mut [u8]) -> bool {
+        time::random(out)
     }
     fn disks(&mut self) -> Vec<Box<dyn Disk>> {
         #[cfg(feature = "virt")]
@@ -153,7 +154,7 @@ extern "C" fn kmain(_dtb: usize) -> ! {
 
     println!("MuruOS 0.3 on aarch64 ({}): {} MiB heap at {:#x}", p::NAME, HEAP_SIZE >> 20, heap_start);
 
-    let host = Box::new(Aarch64Host { rng: 0x9E37_79B9_7F4A_7C15 ^ time::count() });
+    let host = Box::new(Aarch64Host { date: time::date() });
     Kernel::new(INITRAMFS, host).run_shell()
 }
 
