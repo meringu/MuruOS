@@ -3,6 +3,7 @@
 import std/bytes
 import std/io
 import std/list
+import std/process
 
 # Starts a program: its file, its arguments and environment with a `\0` after each, and what it reads from, writes to and
 # writes errors to. The last one is whether it runs in the background, where it gets no keys. Gives its number, or below 0
@@ -36,6 +37,17 @@ host encrypt_as! : (i32, bytes, bytes) -> i32 from "muruos"
 host listen! : i32 -> i32 from "muruos"
 # The number of the stream for the next connection to a port, or below 0 that of a problem
 host accept! : i32 -> i32 from "muruos"
+# From now on this program is that of another user: a name and a password. Root needs none, unless the
+# last one is true.
+host become! : (bytes, bytes, bool) -> i32 from "muruos"
+# The name of a user, the password now and the new one
+host set_password! : (bytes, bytes, bytes) -> i32 from "muruos"
+# The number of the user whose program this is
+host user! : i32 from "muruos"
+# The number of the owner of a file, times 65536, and the mode, or below 0 that of a problem. The others change them.
+host owner! : (i32, i32, bytes) -> i64 from "muruos"
+host set_mode! : (i32, bytes, i32) -> i32 from "muruos"
+host set_owner! : (i32, bytes, i32) -> i32 from "muruos"
 host poweroff! : () from "muruos"
 # Asks something of the storage: a command and its arguments, with a `\0` after each. Gives the number of a stream with
 # the answer, or below 0 that of a problem.
@@ -84,6 +96,7 @@ send!(id, number) =
   match signal!(id, number)
     0 -> Ok(())
     -28 -> Error("There is no such signal")
+    -63 -> Error("It belongs to another user")
     _ -> Error("There is no such program")
 
 export to_front! : (i32, bool) -> ()
@@ -100,7 +113,7 @@ take_signals! = io.Stream(signals!)
 
 # The state is `R` for one that runs, `S` for one that waits, and `T` for a stopped one.
 type Program =
-  Program(id : i32, parent : i32, behind : bool, milliseconds : i64, kilobytes : i64, state : bytes, command : bytes)
+  Program(id : i32, parent : i32, user : i32, behind : bool, milliseconds : i64, kilobytes : i64, state : bytes, command : bytes)
 
 export all_programs! : [Program]
 all_programs! =
@@ -114,9 +127,9 @@ all_programs! =
 program : bytes -> Program
 program(line) =
   match bytes.split(line, '\t')
-    [id, parent, behind, time, size, state, command] ->
-      Program(i32(number(id)), i32(number(parent)), behind == "1", number(time), number(size), state, command)
-    _ -> Program(0, 0, false, 0, 0, "", line)
+    [id, parent, user, behind, time, size, state, command] ->
+      Program(i32(number(id)), i32(number(parent)), i32(number(user)), behind == "1", number(time), number(size), state, command)
+    _ -> Program(0, 0, 0, false, 0, 0, "", line)
 
 number : bytes -> i64
 number(text) =
@@ -152,6 +165,7 @@ storage!(command) =
     -44 -> Error("No such file system or snapshot")
     -51 -> Error("No space left on device")
     -52 -> Error("Not supported")
+    -76 -> Error("Only its owner or root can do this. `su` starts a shell of root")
     -63 -> Error(wrong_passphrase)
     -55 -> Error("There are newer snapshots, which have to be removed first")
     -69 -> Error("Read-only file system")
@@ -276,3 +290,66 @@ next!(Port(id)) =
   match accept!(id)
     stream if stream < 0 -> Error("The port was closed")
     stream -> Ok(io.Stream(stream))
+
+export user_number! : i32
+user_number! = user!
+
+type Entry = Welcome | Wrong | Nobody
+
+# Goes on as another user, if the password is right
+export enter! : (bytes, bytes) -> Entry
+enter!(name, password) = entry(become!(name, password, false))
+
+# The same where somebody logs in, who isn't root yet even if this program is one of root
+export log_in! : (bytes, bytes) -> Entry
+log_in!(name, password) = entry(become!(name, password, true))
+
+entry : i32 -> Entry
+entry(0) = Welcome
+entry(-44) = Nobody
+entry(_) = Wrong
+
+export change_password! : (bytes, bytes, bytes) -> Result(())
+change_password!(name, old, new) =
+  match set_password!(name, old, new)
+    0 -> Ok(())
+    -2 -> Error("The password is wrong")
+    -44 -> Error("There is no such user")
+    -63 -> Error("Only root can change the password of others")
+    _ -> Error("The passwords can't be read or written")
+
+# Who may do what with a file, and the number of its owner. `follow` is for what a symbolic link leads to.
+export owner_of! : (bytes, bool) -> Result((i32, i32))
+owner_of!(path, follow) =
+  match owner!(3, if follow then 1 else 0, whole_path!(path))
+    code if code < 0 -> Error(refusal(i32(0 - code)))
+    about -> Ok((i32(about & 0xffff), i32(about / 65536)))
+
+export change_mode! : (bytes, i32) -> Result(())
+change_mode!(path, mode) = changed(set_mode!(3, whole_path!(path), mode))
+
+export change_owner! : (bytes, i32) -> Result(())
+change_owner!(path, user) = changed(set_owner!(3, whole_path!(path), user))
+
+changed : i32 -> Result(())
+changed(0) = Ok(())
+changed(code) = Error(refusal(code))
+
+refusal : i32 -> bytes
+refusal(code) =
+  match code
+    2 -> "Permission denied"
+    44 -> "No such file or directory"
+    54 -> "Not a directory"
+    63 -> "Only its owner or root can do this"
+    69 -> "Read-only file system"
+    _ -> "Not possible"
+
+whole_path! : bytes -> bytes
+whole_path!(path) =
+  if bytes.starts_with(path, "/") then
+    path
+  else
+    match process.env!("PWD")
+      Some(folder) -> folder ++ "/" ++ path
+      None -> "/" ++ path

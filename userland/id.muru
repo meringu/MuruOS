@@ -1,11 +1,10 @@
-# id: who is using this machine
+# id: whose programs these are
 
+import "lib/system.muru"
+import "lib/users.muru"
+import std/bytes
 import std/io
-import std/process
 
 main! =
-  user =
-    match process.env!("USER")
-      Some(name) -> name
-      None -> "muru"
-  io.print!("uid=0(" ++ user ++ ") gid=0(" ++ user ++ ")\n")
+  text = bytes.from_int(i64(system.user_number!)) ++ "(" ++ users.own_name! ++ ")"
+  io.print!("uid=" ++ text ++ " gid=" ++ text ++ "\n")

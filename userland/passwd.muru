@@ -1,0 +1,45 @@
+# passwd [NAME]: changes a password. An empty one removes it, and then the user needs none.
+
+import "lib/system.muru"
+import "lib/users.muru"
+import std/io
+
+main!([]) = change!(users.own_name!)
+main!([name]) = change!(name)
+main!(_) =
+  io.warn!("usage: passwd [NAME]")
+  2
+
+change! : bytes -> i32
+change!(name) =
+  # Root isn't asked for the old one, and neither is somebody who has none.
+  if system.user_number! == 0 or system.enter!(name, "") == system.Welcome then
+    ask_new!(name, "")
+  else
+    match system.secrets!(["Password now"])
+      None -> 1
+      Some(answers) ->
+        if system.enter!(name, answers[0]) == system.Welcome then ask_new!(name, answers[0])
+        else fail!(name, "The password is wrong")
+
+ask_new! : (bytes, bytes) -> i32
+ask_new!(name, old) =
+  match system.secrets!(["New password of " ++ name])
+    None ->
+      match system.change_password!(name, old, "")
+        Ok(_) ->
+          io.warn!(name ++ " has no password now.")
+          0
+        Error(why) -> fail!(name, why)
+    Some(first) ->
+      match system.secrets!(["The same again"])
+        Some(again) if again == first ->
+          match system.change_password!(name, old, first[0])
+            Ok(_) -> 0
+            Error(why) -> fail!(name, why)
+        _ -> fail!(name, "They aren't the same, so nothing has changed")
+
+fail! : (bytes, bytes) -> i32
+fail!(name, why) =
+  io.warn!("passwd: " ++ name ++ ": " ++ why)
+  1

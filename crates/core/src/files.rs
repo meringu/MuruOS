@@ -4,6 +4,7 @@
 //! name is `/`, and one that is called `home` is at `/home`. Each has its snapshots in a folder `.snapshots`, which isn't
 //! listed.
 
+use crate::users::{FIRST, ROOT, WORK};
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -12,7 +13,6 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use muru_crypto::seal::Work;
 pub use muru_fs::{Attributes, Disk, DiskError, Entry, Error, Kind, Node, Receiver, MARK, SECTOR};
 use muru_fs::{Memory, Pool, Sender, ROOT_FOLDER};
 
@@ -26,6 +26,8 @@ const DEVICES: u64 = u64::MAX;
 const DEVICES_NAME: &str = "dev";
 /// How many symbolic links a path can go through
 const LINKS: usize = 40;
+/// In the mode of a folder: only its owner, that of a file, and root can remove the file.
+const OWN_ONLY: u16 = 0o1000;
 /// What the image put on the disk, and what was in those files
 const INSTALLED: &str = "/etc/installed";
 /// Random numbers for the next start
@@ -42,6 +44,10 @@ pub enum FsError {
     InUse,
     /// There are newer snapshots than the one to go back to.
     NotTheLast,
+    /// The user may not read, change or go through it.
+    Denied,
+    /// Only its owner may do this, or root.
+    NotOwner,
 }
 
 impl From<Error> for FsError {
@@ -86,6 +92,8 @@ pub struct Files(Option<Box<Inner>>);
 struct Inner {
     pool: Pool,
     root: u64,
+    /// Who asks. 0 is root, who may do everything.
+    user: u32,
     /// The other file systems, which are folders in `/`
     mounts: Vec<(String, u64)>,
     /// Snapshots that were opened, and the file systems that they are from
@@ -170,6 +178,7 @@ impl Files {
         let mut inner = Inner {
             pool,
             root: 0,
+            user: ROOT,
             mounts: Vec::new(),
             snapshots: BTreeMap::new(),
             closed: Rc::default(),
@@ -189,6 +198,23 @@ impl Files {
 
     pub fn root(&self) -> Node {
         self.0.as_ref().map_or(Node { fs: 0, id: ROOT_FOLDER }, |i| Node { fs: i.root, id: ROOT_FOLDER })
+    }
+
+    /// Who asks for everything from now on
+    pub fn set_user(&mut self, user: u32) {
+        self.inner().user = user;
+    }
+
+    pub fn as_root<T>(&mut self, f: impl FnOnce(&mut Files) -> T) -> T {
+        let user = core::mem::replace(&mut self.inner().user, ROOT);
+        let result = f(self);
+        self.inner().user = user;
+        result
+    }
+
+    /// Whether the user may do something with a file: 4 read, 2 write, 1 go through a folder, or a sum of these
+    pub fn may(&mut self, node: Node, what: u16) -> Result<()> {
+        self.inner().may(node, what)
     }
 
     pub fn set_time(&mut self, now: u64) {
@@ -237,11 +263,34 @@ impl Files {
         Ok(self.attributes(node)?.size)
     }
 
-    pub fn set_attributes(&mut self, node: Node, new: &Attributes) -> Result<()> {
+    fn change(&mut self, node: Node, f: impl FnOnce(&mut Attributes)) -> Result<()> {
         if node.fs == DEVICES {
             return Ok(());
         }
-        Ok(self.inner().pool.set_attributes(node, new)?)
+        let mut a = self.attributes(node)?;
+        f(&mut a);
+        Ok(self.inner().pool.set_attributes(node, &a)?)
+    }
+
+    pub fn set_modified(&mut self, node: Node, time: u64) -> Result<()> {
+        if self.inner().owns(node).is_err() {
+            self.may(node, 2)?;
+        }
+        self.change(node, |a| a.modified = time)
+    }
+
+    /// Who may do what with a file, as in Unix
+    pub fn set_mode(&mut self, node: Node, mode: u16) -> Result<()> {
+        self.inner().owns(node)?;
+        self.change(node, |a| a.mode = mode & 0o7777)
+    }
+
+    /// Gives a file to another user, which only root can do.
+    pub fn set_owner(&mut self, node: Node, user: u32) -> Result<()> {
+        if self.inner().user != ROOT {
+            return Err(FsError::NotOwner);
+        }
+        self.change(node, |a| (a.user, a.group) = (user, user))
     }
 
     /// Follows a path from a folder, or from `/`. `last` says whether to follow a symbolic link at its end.
@@ -261,6 +310,7 @@ impl Files {
         if !self.is_folder(folder) {
             return Err(Error::NotFolder.into());
         }
+        self.may(folder, 1)?;
         Ok((folder, name))
     }
 
@@ -283,20 +333,25 @@ impl Files {
 
     /// Up to `most` names in a folder, from a place on
     pub fn list(&mut self, folder: Node, from: u64, most: usize) -> Result<Vec<(Entry, Node)>> {
+        self.may(folder, 4)?;
         self.inner().list(folder, from, most)
     }
 
     pub fn make(&mut self, folder: Node, name: &str, kind: Kind) -> Result<Node> {
         let inner = self.inner();
         inner.free_name(folder, name)?;
-        Ok(inner.pool.make(folder, name, kind, if kind == Kind::Folder { 0o755 } else { 0o644 })?)
+        inner.may(folder, 3)?;
+        let node = inner.pool.make(folder, name, kind, if kind == Kind::Folder { 0o755 } else { 0o644 })?;
+        inner.give(node, inner.user)?;
+        Ok(node)
     }
 
     pub fn make_link(&mut self, folder: Node, name: &str, to: &str) -> Result<()> {
         let inner = self.inner();
         inner.free_name(folder, name)?;
-        inner.pool.make_link(folder, name, to)?;
-        Ok(())
+        inner.may(folder, 3)?;
+        let node = inner.pool.make_link(folder, name, to)?;
+        inner.give(node, inner.user)
     }
 
     pub fn read_link(&mut self, node: Node) -> Result<String> {
@@ -309,12 +364,16 @@ impl Files {
         if node.fs != folder.fs {
             return Err(FsError::OtherFileSystem);
         }
+        inner.may(folder, 3)?;
+        // Otherwise others could keep a file that its owner removes.
+        inner.owns(node)?;
         Ok(inner.pool.add_name(node, folder, name)?)
     }
 
     pub fn remove(&mut self, folder: Node, name: &str, is_folder: bool) -> Result<()> {
         let inner = self.inner();
         inner.not_a_mount(folder, name)?;
+        inner.may_remove(folder, name)?;
         Ok(inner.pool.remove(folder, name, is_folder)?)
     }
 
@@ -327,6 +386,8 @@ impl Files {
             inner.pool.lookup(from, name)?;
             return Err(FsError::OtherFileSystem);
         }
+        inner.may_remove(from, name)?;
+        inner.may_remove(to, new)?;
         Ok(inner.pool.rename(from, name, to, new)?)
     }
 
@@ -362,9 +423,81 @@ impl Files {
         let root = self.root();
         self.inner().write_all(root, path, data)
     }
+
+    /// Writes a file that only root can read.
+    pub fn write_secret(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        if self.read_all(path) == Err(NOT_FOUND) {
+            self.write_all(path, b"")?;
+        }
+        let node = self.resolve(self.root(), path, true)?;
+        self.set_mode(node, 0o600)?;
+        self.write_all(path, data)
+    }
 }
 
 impl Inner {
+    fn may(&mut self, node: Node, what: u16) -> Result<()> {
+        if self.user == ROOT {
+            return Ok(());
+        }
+        let a = self.attributes(node)?;
+        let mode = match self.user {
+            user if user == a.user => a.mode >> 6,
+            user if user == a.group => a.mode >> 3,
+            _ => a.mode,
+        };
+        if mode & what == what {
+            Ok(())
+        } else {
+            Err(FsError::Denied)
+        }
+    }
+
+    fn owns(&mut self, node: Node) -> Result<()> {
+        if self.user == ROOT || self.attributes(node)?.user == self.user {
+            Ok(())
+        } else {
+            Err(FsError::NotOwner)
+        }
+    }
+
+    /// Whether the user may remove a name from a folder. In one such as `/tmp` only the owner of a file can.
+    fn may_remove(&mut self, folder: Node, name: &str) -> Result<()> {
+        self.may(folder, 3)?;
+        if self.user != ROOT && self.attributes(folder)?.mode & OWN_ONLY != 0 && self.owns(folder).is_err() {
+            match self.pool.lookup(folder, name) {
+                Ok((node, _)) => self.owns(node)?,
+                Err(Error::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn give(&mut self, node: Node, user: u32) -> Result<()> {
+        if user != ROOT {
+            let a = self.pool.attributes(node)?;
+            self.pool.set_attributes(node, &Attributes { user, group: user, ..a })?;
+        }
+        Ok(())
+    }
+
+    /// Gives a folder to a user, with everything in it.
+    fn give_all(&mut self, folder: Node, user: u32) -> Result<()> {
+        self.give(folder, user)?;
+        let mut from = 0;
+        while let Some(e) = self.pool.list_folder(folder, from, 1)?.pop() {
+            from = e.next;
+            let node = Node { id: e.id, ..folder };
+            if e.kind == Kind::Folder {
+                self.give_all(node, user)?
+            } else {
+                self.give(node, user)?
+            }
+        }
+        Ok(())
+    }
+
     fn close(&mut self) -> Result<()> {
         let all = core::mem::take(&mut *self.closed.borrow_mut());
         for node in all {
@@ -478,6 +611,7 @@ impl Inner {
                 }
                 continue;
             }
+            self.may(at, 1)?;
             let (node, kind) = self.lookup(at, &name)?;
             if kind == Kind::Link && (last || !rest.is_empty()) {
                 links += 1;
@@ -549,11 +683,19 @@ impl Inner {
             at = match self.lookup(at, name) {
                 Ok((node, Kind::Folder)) => node,
                 Ok(_) => return Err(Error::NotFolder.into()),
-                Err(NOT_FOUND) => self.pool.make(at, name, Kind::Folder, 0o755)?,
+                Err(NOT_FOUND) => self.make_inside(at, name, Kind::Folder, 0o755)?,
                 Err(e) => return Err(e),
             };
         }
         Ok(at)
+    }
+
+    /// What the system makes belongs to whoever has the folder.
+    fn make_inside(&mut self, folder: Node, name: &str, kind: Kind, mode: u16) -> Result<Node> {
+        let node = self.pool.make(folder, name, kind, mode)?;
+        let user = self.pool.attributes(folder)?.user;
+        self.give(node, user)?;
+        Ok(node)
     }
 
     fn write_all(&mut self, root: Node, path: &str, data: &[u8]) -> Result<()> {
@@ -561,7 +703,7 @@ impl Inner {
         let folder = self.folder(root, folder)?;
         let node = match self.lookup(folder, name) {
             Ok((node, _)) => node,
-            Err(NOT_FOUND) => self.pool.make(folder, name, Kind::File, 0o644)?,
+            Err(NOT_FOUND) => self.make_inside(folder, name, Kind::File, 0o644)?,
             Err(e) => return Err(e),
         };
         self.pool.set_size(node, 0)?;
@@ -609,6 +751,13 @@ impl Inner {
                 Err(e) => return Err(e.into()),
             }
         }
+        let home = Node { fs: self.pool.number("home")?, id: ROOT_FOLDER };
+        match self.pool.attributes(home) {
+            // Disks from before there were users
+            Ok(a) if a.user == ROOT => self.give_all(home, FIRST)?,
+            Ok(_) | Err(Error::Locked) => {}
+            Err(e) => return Err(e.into()),
+        }
         // A file that was changed or removed since it was installed stays that way.
         let before: BTreeMap<&str, &str> =
             old.lines().skip(1).filter_map(|l| l.split_once(' ')).map(|(s, p)| (p, s)).collect();
@@ -634,6 +783,10 @@ impl Inner {
                 self.pool.remove(folder, name, false)?;
             }
         }
+        // Everybody can make files there, but can't remove those of others.
+        let tmp = self.folder(root, "tmp")?;
+        let a = self.pool.attributes(tmp)?;
+        self.pool.set_attributes(tmp, &Attributes { mode: OWN_ONLY | 0o777, ..a })?;
         self.write_all(root, INSTALLED, list.as_bytes())?;
         Ok(self.pool.commit()?)
     }
@@ -674,6 +827,7 @@ fn describe_all(e: FsError) -> &'static str {
         FsError::OtherFileSystem => "it is in another file system",
         FsError::InUse => "a file system is there",
         FsError::NotTheLast => "there are newer snapshots",
+        FsError::Denied | FsError::NotOwner => "the user may not do that",
     }
 }
 
@@ -720,6 +874,7 @@ impl Files {
         let inner = self.inner();
         inner.close()?;
         let args: Vec<&str> = args.iter().map(|a| &a[..]).collect();
+        inner.may_command(&args)?;
         let answer = inner.command(&args, random);
         inner.find_mounts()?;
         answer
@@ -747,9 +902,6 @@ impl Files {
     }
 }
 
-/// What it takes to try one passphrase: 19 MB of memory, and 0.1 seconds or less on a PC. OWASP recommends this for Argon2id.
-const WORK: Work = Work { kilobytes: 19456, passes: 2 };
-
 /// The name of a file system at a path
 fn name_of(path: &str) -> Result<&str> {
     path.strip_prefix('/').filter(|name| !name.contains('/') && *name != DEVICES_NAME).ok_or(Error::Invalid.into())
@@ -764,6 +916,21 @@ impl Inner {
         let (path, name) = path.split_once('@').ok_or(Error::Invalid)?;
         let id = self.file_system(path)?;
         Ok(self.pool.snapshots(id)?.into_iter().find(|s| s.name == name).ok_or(Error::NotFound)?)
+    }
+
+    /// Whoever owns the folder at the top of a file system can use its snapshots and its encryption. The rest is for root.
+    fn may_command(&mut self, args: &[&str]) -> Result<()> {
+        let path = match args {
+            _ if self.user == ROOT => return Ok(()),
+            ["list" | "status" | "snapshots", ..] => return Ok(()),
+            // These take the passphrase.
+            ["unlock" | "passphrase", ..] => return Ok(()),
+            ["snapshot" | "back" | "lock" | "encrypt" | "send", path, ..] => path,
+            ["remove", path] if path.contains('@') => path,
+            _ => return Err(FsError::NotOwner),
+        };
+        let id = self.file_system(path.split('@').next().unwrap_or(path))?;
+        self.owns(Node { fs: id, id: ROOT_FOLDER })
     }
 
     fn command(&mut self, args: &[&str], random: u64) -> Result<Answer> {

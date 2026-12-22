@@ -26,6 +26,8 @@ two
   the others are in `/usr/src`.
 - **Network:** `fetch` gets files from web servers, encrypted with TLS 1.3 for `https://`. Programs can also wait for
   connections: a web server in Murulang or in Rust runs, and other computers can use it.
+- **Users:** files have owners and modes that the kernel checks, passwords are kept as Argon2id hashes, and each user that
+  `user add` makes has a file system of their own.
 - **Kernel:** runs several programs at the same time, with pipes between them, and offers WASI preview 1, so commands
   compiled from other languages for `wasm32-wasip1` run too.
 

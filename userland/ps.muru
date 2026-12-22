@@ -2,18 +2,21 @@
 
 import "lib/system.muru"
 import "lib/tool.muru"
+import "lib/users.muru"
 import std/bytes
 import std/io
 import std/list
 
 main!(args) =
   _ = tool.options!(args, "", "ps")
-  io.print!("   ID PARENT     TIME  MEMORY STATE    COMMAND\n")
+  io.print!("   ID PARENT USER         TIME  MEMORY STATE    COMMAND\n")
+  everybody = users.all!
   list.each!(system.all_programs!, program =>
     columns =
       [
         bytes.pad_left(bytes.from_int(i64(program.id)), 5),
         bytes.pad_left(bytes.from_int(i64(program.parent)), 6),
+        bytes.pad_right(users.name_of(everybody, program.user), 8),
         bytes.pad_left(time(program.milliseconds), 8),
         bytes.pad_left(tool.human(program.kilobytes * 1024), 7),
         bytes.pad_right(state(program.state), 8),

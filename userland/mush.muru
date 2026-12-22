@@ -10,6 +10,7 @@ import "lib/editor.muru"
 import "lib/pattern.muru"
 import "lib/syntax.muru"
 import "lib/system.muru"
+import "lib/users.muru"
 import "lib/tree.muru"
 import std/bytes
 import std/file
@@ -47,6 +48,37 @@ type Job = Job(i32) | Done(i32)
 # A pipeline that runs in the background, or is stopped. `id` is its last program.
 type Work = Work(number : i32, id : i32, jobs : [Job], stopped : bool, text : bytes)
 
+# Asks who is there, unless there is only one user besides root, who has no password. Goes on as that user.
+log_in! : users.User
+log_in! =
+  all = users.all!
+  match list.filter(all, who => who.number != 0)
+    [] -> users.User("root", 0, "/")
+    [who] -> if system.log_in!(who.name, "") == system.Welcome then who else ask_password!(all, who)
+    _ -> ask_name!(all)
+
+ask_name! : [users.User] -> users.User
+ask_name!(all) =
+  _ = io.write!(io.stderr, "Name: ")
+  match line!(io.stdin, "")
+    None -> ask_name!(all)
+    Some(text) ->
+      name = bytes.trim(text)
+      match users.find(all, name)
+        _ if name == "" -> ask_name!(all)
+        Some(who) -> if system.log_in!(name, "") == system.Welcome then who else ask_password!(all, who)
+        # The same question as for others, so that it doesn't tell who there is.
+        None -> ask_password!(all, users.User(name, -1, "/"))
+
+ask_password! : ([users.User], users.User) -> users.User
+ask_password!(all, who) =
+  match system.secrets!(["Password of " ++ who.name])
+    Some(answers) if who.number >= 0 and system.log_in!(who.name, answers[0]) == system.Welcome -> who
+    Some(_) ->
+      io.warn!("That is wrong.")
+      if len(all) > 2 then ask_name!(all) else ask_password!(all, who)
+    None -> if len(all) > 2 then ask_name!(all) else ask_password!(all, who)
+
 new : ([(bytes, bytes)], [bytes], bool) -> Shell
 new(variables, args, asks) = Shell(variables, 0, args, [], [], [], On, [], asks, 0)
 
@@ -57,9 +89,11 @@ main!(args) =
       match file.read!("/etc/motd")
         Ok(text) -> io.print!(text)
         Error(_) -> ()
-      shell = new(variables, ["-mush"], true)
+      own = users.variables(log_in!)
+      kept = list.filter(variables, ((name, _)) => not list.any(own, ((n, _)) => n == name))
+      shell = new(list.sort(kept ++ own, ((a, _), (b, _)) => a < b), ["-mush"], true)
       match file.list!("/home")
-        Error("Permission denied") ->
+        Error("Permission denied") if get(shell, "HOME") == "/home" ->
           _ = text!(shell, "fs unlock /home")
           ()
         _ -> ()
@@ -513,11 +547,8 @@ own!(shell, [name, ..args], input) =
     "fg" | "bg" -> Some((resume!(looked!(well), args, name == "fg"), ""))
     "kill" -> Some(kill!(looked!(well), args))
     "exit" ->
-      if shell.args[0] == "-mush" then
-        Some((well, "Use `poweroff` to turn the machine off.\n"))
-      else
-        process.exit!(whole(args, shell.status))
-        None
+      process.exit!(whole(args, shell.status))
+      None
     "help" -> Some((well, help))
     _ ->
       # NAME=value

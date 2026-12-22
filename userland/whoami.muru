@@ -1,9 +1,6 @@
 # whoami: the name of the user
 
+import "lib/users.muru"
 import std/io
-import std/process
 
-main! =
-  match process.env!("USER")
-    Some(name) -> io.print!(name ++ "\n")
-    None -> io.print!("muru\n")
+main! = io.print!(users.own_name! ++ "\n")

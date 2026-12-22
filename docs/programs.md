@@ -102,6 +102,7 @@ done
 | `lib/pattern.muru` | `*` and `?`, and the patterns of `grep` |
 | `lib/copy.muru`, `lib/dates.muru` | copying files with their times, and writing dates |
 | `lib/system.muru` | starting programs, pipes, connections to other computers, single keys, power off |
+| `lib/users.muru` | who can use the computer, and modes as text |
 | `lib/keys.muru` | what a pressed key is |
 | `lib/colour.muru` | the colours of a Murulang program in the editor |
 | `lib/syntax.muru`, `lib/arithmetic.muru`, `lib/editor.muru` | the commands, the sums and the line editor of the shell |
@@ -156,8 +157,13 @@ is the main program to use them.
 | `signal(program, number) -> i32` | sends a signal to a program and all that it started. 0, or an error number below zero |
 | `signals() -> i32` | gives a descriptor with a byte for each signal that comes. From then on signals don't end this program, except 9 |
 | `front(program, on) -> i32` | brings a program and all that it started to the foreground, or puts them into the background |
-| `programs() -> i32` | gives a descriptor with a line for each program: number, parent, 1 if in the background, milliseconds, kilobytes, state, arguments, with tabs between them |
+| `programs() -> i32` | gives a descriptor with a line for each program: number, parent, number of the user, 1 if in the background, milliseconds, kilobytes, state, arguments, with tabs between them |
 | `id() -> i32` | the number of this program |
+| `user() -> i32` | the number of the user whose program this is; root is 0 |
+| `become(name, password, strict) -> i32` | goes on as another user. Root needs no password, unless `strict` is 1. 0, or an error number below zero |
+| `set_password(name, old, new) -> i32` | changes a password; an empty one removes it. Root doesn't need the old one |
+| `owner(folder, follow, path) -> i64` | the number of the owner of a file times 65536, and its mode. `folder` is a descriptor as for WASI, such as 3 for `/`. Below zero it is an error number |
+| `set_mode(folder, path, mode) -> i32`, `set_owner(folder, path, user) -> i32` | change them. 0, or an error number |
 | `pipe() -> i32` | makes a pipe, and gives the end to read from; the next number is the end to write to |
 | `dial(name, port) -> i32` | connects to another computer, and gives a descriptor or a WASI error number below zero |
 | `encrypt(descriptor, name) -> i32` | encrypts a connection with TLS. 0 if both sides agreed, otherwise an error number below zero, or a descriptor to read the reason from |

@@ -9,7 +9,7 @@ another one or of the kernel.
 
 | Folder | |
 |---|---|
-| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), the network (`net`), disks (`ata`, `ahci`, `nvme`), a network card (`ne2k`), virtio devices (`virtio`), what is on PCI (`pci`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
+| `crates/core` | `muru-core`, everything that is the same on every board, `no_std`: files (`files`), who may use them (`users`), the network (`net`), disks (`ata`, `ahci`, `nvme`), a network card (`ne2k`), virtio devices (`virtio`), what is on PCI (`pci`), programs and turns (`process`), pipes (`pipe`), system calls (`wasi`), the terminal (`tty`), the keyboard of a PC (`keys`), the screen and its escape sequences (`console`), letters on a framebuffer (`fbcon`). `cargo test` runs it on the host |
 | `crates/fs` | `muru-fs`, the file system; [files.md](files.md) |
 | `crates/crypto` | `muru-crypto`, random numbers and TLS |
 | `crates/kernel-x86_64` | PCs, started by BIOS or UEFI through the `bootloader` crate |
@@ -39,11 +39,31 @@ A kernel crate implements the trait `Host` (console, clock, random numbers, disk
   handlers that interrupt what it does.
 - A removed file stays readable for the programs that have it open.
 
+## Users
+
+`/etc/users` has a line `NAME:NUMBER:FOLDER` for each user. At the start there are `root`, who may do everything, and `muru`,
+who has `/home`. `user add NAME` makes another one with a file system of its own at `/NAME`, so each can have snapshots, a
+limit and a passphrase.
+
+- **Logging in.** The kernel starts `mush -l` as root. It asks for a name if there are several users, and for the password if
+  that user has one, and goes on as that user. `exit` leads back there.
+- **Changing the user.** There are no programs that run as root for others. `su` calls `become` with a password, the kernel
+  compares it with the hash in `/etc/passwords`, and from then on that program and those it starts are of the other user.
+- **Without a password** nobody is asked for one, and that is how root and `muru` start. So everybody at the keyboard can
+  become root until `su root passwd` gives root a password.
+- **Files** have an owner and a mode, as on Unix. The kernel checks them for each folder of a path, and when a file is opened.
+  Every user is a group of their own. In `/tmp` only the owner of a file can remove it.
+- **To run a program** it is enough to be able to read it. WASI has no way to mark a file as a program, so a compiler
+  couldn't.
+- **Snapshots and encryption** of a file system are for whoever owns the folder at its top. Other commands of `fs` that
+  change something are for root.
+- **Signals** reach only programs of the same user, unless root sends them.
+
 ## Decisions
 
 - **An interpreter.** wasmi is small and needs no operating system below it; Wasmtime does. Programs are slower for it.
 - **Software floating point** in the 64-bit kernels, so that the kernel never has to save those registers.
-- **One file per program.** Those in Murulang take 500 KB together at most, which a test checks, so they don't need to
+- **One file per program.** Those in Murulang take 600 KB together at most, which a test checks, so they don't need to
   share one binary.
 - **The compiler is the one in Rust.** It is the same library that murulang.henare.dev uses, built for `wasm32-wasip1`,
   and has 820 KB. On the 32-bit kernel in v86, `muru run hello.muru` takes 2 to 4 seconds, and compiling the editor about 15.

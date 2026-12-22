@@ -1,0 +1,47 @@
+# su [NAME [COMMAND...]]: a shell of another user, or one command. Without a name it is root.
+
+import "lib/system.muru"
+import "lib/users.muru"
+import std/bytes
+import std/io
+import std/list
+import std/process
+
+main!(args) =
+  (name, command) =
+    match args
+      [] -> ("root", [])
+      [name, ..command] -> (name, command)
+  match users.find(users.all!, name)
+    None -> fail!(name, "There is no such user")
+    Some(who) ->
+      # Without a password, or for root, there is nothing to ask.
+      if system.enter!(name, "") == system.Welcome then
+        run!(who, command)
+      else
+        match system.secrets!(["Password of " ++ name])
+          None -> 1
+          Some(answers) ->
+            match system.enter!(name, answers[0])
+              system.Welcome -> run!(who, command)
+              _ -> fail!(name, "The password is wrong")
+
+fail! : (bytes, bytes) -> i32
+fail!(name, why) =
+  io.warn!("su: " ++ name ++ ": " ++ why)
+  1
+
+run! : (users.User, [bytes]) -> i32
+run!(who, command) =
+  own = users.variables(who)
+  # A command stays in the folder that it was started in.
+  new = if command == [] then own else list.filter(own, ((name, _)) => name != "PWD")
+  others =
+    list.filter(process.environment!, line =>
+      not list.any(new, ((name, _)) => bytes.starts_with(line, name ++ "=")))
+  environment = others ++ list.map(new, ((name, value)) => name ++ "=" ++ value)
+  # The shell looks for the command, as it does for others.
+  args = if command == [] then ["mush"] else ["mush", "-c", "\"$@\"", "mush"] ++ command
+  match system.start!("/bin/mush", args, environment, (io.stdin, io.stdout, io.stderr))
+    Ok(id) -> system.finish!(id)
+    Error(why) -> fail!("/bin/mush", why)

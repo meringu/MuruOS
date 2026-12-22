@@ -1,0 +1,88 @@
+# chmod [-R] MODE PATH...: who may read, write and go through files
+#
+# A mode is a number such as 640, or changes such as u+w, go-rwx or a=r, with commas between them.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import "lib/tree.muru"
+import std/bytes
+import std/file
+import std/list
+
+main!(args) =
+  # `-w` is a mode, not an option.
+  (all, rest) =
+    match args
+      ["-R", ..rest] -> (true, rest)
+      _ -> (false, args)
+  match rest
+    [mode, first, ..more] ->
+      if changed(mode, 0) == None then tool.fail!("chmod", mode, "Not a mode")
+      else list.fold!([first] ++ more, 0, (status, path) => max(status, change!(mode, path, all)))
+    _ -> tool.usage!("chmod [-R] MODE PATH...")
+
+change! : (bytes, bytes, bool) -> i32
+change!(mode, path, all) =
+  # What is inside comes first, because the folder could be closed after that.
+  inner =
+    if all and file.is_folder!(path) then
+      tree.walk!(path, [], (found, inside, kind) => if kind == file.Link then found else [inside] ++ found)
+    else
+      []
+  list.fold!(inner ++ [path], 0, (status, one) => max(status, change_one!(mode, one)))
+
+change_one! : (bytes, bytes) -> i32
+change_one!(mode, path) =
+  match system.owner_of!(path, true)
+    Error(why) -> tool.fail!("chmod", path, why)
+    Ok((now, _)) ->
+      match changed(mode, now)
+        Some(new) -> tool.check!(system.change_mode!(path, new), "chmod", path)
+        None -> 1
+
+changed : (bytes, i32) -> Option(i32)
+changed(text, now) =
+  if text != "" and bytes.is_digit(text[0]) then
+    octal(text, 0)
+  else
+    list.fold(bytes.split(text, ','), Some(now), (mode, part) =>
+      match mode
+        Some(before) -> step(part, 0, before)
+        None -> None)
+
+octal : (bytes, i32) -> Option(i32)
+octal("", n) = if n < 4096 then Some(n) else None
+octal([digit, ..rest], n) = if digit >= '0' and digit <= '7' and n < 4096 then octal(rest, n * 8 + digit - '0') else None
+
+# One change. `who` has the bits of the users that it is for.
+step : (bytes, i32, i32) -> Option(i32)
+step("", _, _) = None
+step([letter, ..rest], who, before) =
+  match letter
+    'u' -> step(rest, who | 0x1c0, before)
+    'g' -> step(rest, who | 0x38, before)
+    'o' -> step(rest, who | 7, before)
+    'a' -> step(rest, 0x1ff, before)
+    '+' | '-' | '=' ->
+      users = if who == 0 then 0x1ff else who
+      match rights(rest, 0, before)
+        None -> None
+        Some(bits) ->
+          these = bits & users | bits & 0x200
+          Some(
+            if letter == '+' then before | these
+            else if letter == '-' then before - (before & these)
+            else before - (before & users) | these)
+    _ -> None
+
+rights : (bytes, i32, i32) -> Option(i32)
+rights("", bits, _) = Some(bits)
+rights([letter, ..rest], bits, before) =
+  match letter
+    'r' -> rights(rest, bits | 0x124, before)
+    'w' -> rights(rest, bits | 0x92, before)
+    'x' -> rights(rest, bits | 0x49, before)
+    # For folders and what can be run already. Nothing else has it.
+    'X' -> rights(rest, if before & 0x49 != 0 then bits | 0x49 else bits, before)
+    't' -> rights(rest, bits | 0x200, before)
+    _ -> None

@@ -4,6 +4,7 @@ use muru_core::files::Files;
 use muru_core::host::Host;
 use muru_core::net::Card;
 use muru_core::process::Kernel;
+use muru_core::users::ROOT;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -145,7 +146,7 @@ fn computer(cable: Option<Cable>, out: Output, end: Arc<AtomicBool>, script: &st
     }
     let host = TestHost { out: out.clone(), start: Instant::now(), card: cable, end };
     let mut kernel = Kernel::new(&image, Box::new(host));
-    let id = kernel.start(&["/bin/mush", "-c", script]).unwrap();
+    let id = kernel.start(&["/bin/mush", "-c", script], ROOT).unwrap();
     kernel.finish(id);
     let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
     (text, kernel.into_files())

@@ -2,6 +2,8 @@
 
 import "lib/tool.muru"
 import "lib/dates.muru"
+import "lib/system.muru"
+import "lib/users.muru"
 import std/bytes
 import std/file
 import std/io
@@ -24,5 +26,8 @@ each!([path, ..rest], status) =
               Error(_) -> "symbolic link"
           file.Other -> "other"
       io.print!("  File: " ++ path ++ "\n  Size: " ++ bytes.from_int(about.size) ++ "\n  Type: " ++ name)
+      match system.owner_of!(path, false)
+        Ok((mode, owner)) -> io.print!("\n  Mode: " ++ users.mode_text(mode) ++ "\n Owner: " ++ users.name_of(users.all!, owner))
+        Error(_) -> ()
       io.print!("\n Names: " ++ bytes.from_int(about.names) ++ "\nChange: " ++ dates.minutes(about.modified) ++ "\n")
       each!(rest, status)

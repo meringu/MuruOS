@@ -1,10 +1,12 @@
 # ls [-1ahl] [PATH...]: what is in a folder
 #
-# -a names that start with a dot too   -l with sizes and times   -h sizes such as 1.5K   -1 one name on each line
+# -a names that start with a dot too   -l with modes, owners, sizes and times   -h sizes such as 1.5K   -1 one name on each line
 
 import "lib/tool.muru"
 import "lib/tree.muru"
 import "lib/dates.muru"
+import "lib/system.muru"
+import "lib/users.muru"
 import std/bytes
 import std/file
 import std/io
@@ -33,7 +35,9 @@ each!([path, ..rest], letters, width, many, first, status) =
       names = list.map(entries, ((name, kind)) => if kind == file.Folder then name ++ "/" else name)
       text =
         if tool.has(letters, 'l') then
-          list.fold!(entries, "", (out, (name, kind)) => out ++ long!(if folder then path else "", name, kind, letters))
+          everybody = users.all!
+          list.fold!(entries, "", (out, (name, kind)) =>
+            out ++ long!(if folder then path else "", name, kind, letters, everybody))
         else if width == 0 then
           list.fold(names, "", (out, name) => out ++ name ++ "\n")
         else
@@ -52,31 +56,38 @@ entries!(path, hidden) =
         Ok(all) -> Ok((true, if hidden then all else list.filter(all, ((name, _)) => name[0] != '.')))
     Ok((kind, _)) -> Ok((false, [(path, kind)]))
 
-long! : (bytes, bytes, file.Kind, bytes) -> bytes
-long!(folder, name, kind, letters) =
+long! : (bytes, bytes, file.Kind, bytes, [users.User]) -> bytes
+long!(folder, name, kind, letters, everybody) =
   path = file.inside(folder, name)
   (size, modified) =
     match file.link_info!(path)
       Ok(about) -> (about.size, about.modified)
       Error(_) -> (0, 0)
+  (mode, owner) =
+    match system.owner_of!(path, false)
+      Ok(found) -> found
+      Error(_) -> (0, 0)
   shown = if tool.has(letters, 'h') then tool.human(size) else bytes.from_int(size)
   (sign, end) =
     match kind
-      file.Folder -> ("d ", "/\n")
+      file.Folder -> ("d", "/\n")
       file.Link ->
         match file.read_link!(path)
-          Ok(target) -> ("l ", " -> " ++ target ++ "\n")
-          Error(_) -> ("l ", "\n")
-      _ -> ("- ", "\n")
-  sign ++ bytes.pad_left(shown, 8) ++ " " ++ dates.minutes(modified) ++ " " ++ name ++ end
+          Ok(target) -> ("l", " -> " ++ target ++ "\n")
+          Error(_) -> ("l", "\n")
+      _ -> ("-", "\n")
+  sign ++ users.mode_text(mode) ++ " " ++ bytes.pad_right(users.name_of(everybody, owner), 8) ++ " "
+    ++ bytes.pad_left(shown, 8) ++ " " ++ dates.minutes(modified) ++ " " ++ name ++ end
 
 # In as many columns as fit, read from top to bottom
 columns : ([bytes], i32) -> bytes
 columns([], _) = ""
 columns(names, width) =
   n = len(names)
-  rows = rows_for(names, 1, width)
-  widths = list.map(list.range(0, (n + rows - 1) / rows), c => widest(slice(names, c * rows, (c + 1) * rows)))
+  # Counted once, because several layouts are tried
+  sizes = list.map(names, name => letters_in(name, 0))
+  rows = rows_for(sizes, 1, width)
+  widths = list.map(list.range(0, (n + rows - 1) / rows), c => widest(sizes, c * rows, min(n, (c + 1) * rows), 0))
   list.fold(list.range(0, rows), "", (out, row) => out ++ line(names, row, rows, widths, "") ++ "\n")
 
 line : ([bytes], i32, i32, [i32], bytes) -> bytes
@@ -85,21 +96,22 @@ line(names, at, rows, [width, ..rest], out) if at < len(names) =
   line(names, at + rows, rows, rest, out ++ (if last then names[at] else pad(names[at], width + 2)))
 line(_, _, _, _, out) = out
 
-rows_for : ([bytes], i32, i32) -> i32
-rows_for(names, rows, width) =
-  if rows >= len(names) or total_width(names, rows, 0) <= width then rows else rows_for(names, rows + 1, width)
+rows_for : ([i32], i32, i32) -> i32
+rows_for(sizes, rows, width) =
+  if rows >= len(sizes) or total_width(sizes, 0, rows, 0) <= width then rows else rows_for(sizes, rows + 1, width)
 
-total_width : ([bytes], i32, i32) -> i32
-total_width([], _, sum) = sum - 2
-total_width(names, rows, sum) = total_width(slice(names, rows, len(names)), rows, sum + 2 + widest(slice(names, 0, rows)))
+total_width : ([i32], i32, i32, i32) -> i32
+total_width(sizes, at, rows, sum) =
+  if at >= len(sizes) then sum - 2
+  else total_width(sizes, at + rows, rows, sum + 2 + widest(sizes, at, min(len(sizes), at + rows), 0))
 
-widest : [bytes] -> i32
-widest(names) = list.fold(names, 0, (most, name) => max(most, letters_in(name, 0)))
+widest : ([i32], i32, i32, i32) -> i32
+widest(sizes, at, end, most) = if at >= end then most else widest(sizes, at + 1, end, max(most, sizes[at]))
 
 pad : (bytes, i32) -> bytes
 pad(name, width) = name ++ bytes.repeat(" ", width - letters_in(name, 0))
 
 # Bytes that go on with a letter take no place.
 letters_in : (bytes, i32) -> i32
-letters_in("", n) = n
-letters_in([b, ..rest], n) = letters_in(rest, if b & 0xc0 == 0x80 then n else n + 1)
+letters_in(name, at) =
+  if at >= len(name) then 0 else (if name[at] & 0xc0 == 0x80 then 0 else 1) + letters_in(name, at + 1)

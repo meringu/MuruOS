@@ -1,0 +1,71 @@
+# user: who can use this computer
+# user add NAME: makes a user, with a file system at /NAME for the files
+# user remove NAME: removes the user. The files stay until `fs remove /NAME`.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import "lib/users.muru"
+import std/bytes
+import std/file
+import std/io
+import std/list
+
+main!([]) =
+  list.each!(users.all!, who =>
+    io.print!(bytes.pad_right(who.name, 16) ++ bytes.pad_left(bytes.from_int(i64(who.number)), 6) ++ "  " ++ who.folder ++ "\n"))
+  0
+main!(["add", name]) = add!(users.all!, name)
+main!(["remove", name]) =
+  all = users.all!
+  match users.find(all, name)
+    None -> tool.fail!("user", name, "There is no such user")
+    Some(who) if who.number == 0 -> tool.fail!("user", name, "The system needs it")
+    Some(_) ->
+      match save!(list.filter(all, who => who.name != name))
+        Error(why) -> tool.fail!("user", name, why)
+        Ok(_) ->
+          io.warn!("The files stay in " ++ (list.fold(all, "", (path, who) => if who.name == name then who.folder else path)))
+          0
+main!(_) = tool.usage!("user [add NAME | remove NAME]")
+
+add! : ([users.User], bytes) -> i32
+add!(all, name) =
+  folder = "/" ++ name
+  if not is_name(name) then tool.fail!("user", name, "A name has up to 32 of a to z, 0 to 9, - and _, and starts with a letter")
+  else if users.find(all, name) != None then tool.fail!("user", name, "There is such a user already")
+  else if system.user_number! != 0 then tool.fail!("user", name, "Only root can do this. `su` starts a shell of root")
+  else if file.exists!(folder) then tool.fail!("user", name, folder ++ " exists already")
+  else
+    number = list.fold(all, 1000, (n, who) => max(n, who.number)) + 1
+    match system.storage!(["create", folder])
+      Error(why) -> tool.fail!("user", folder, why)
+      Ok(answer) ->
+        io.close!(answer)
+        # Nobody else can look into it, until its owner says so with `chmod`.
+        results =
+          [
+            system.change_mode!(folder, 0x1c0),
+            system.change_owner!(folder, number),
+            save!(all ++ [users.User(name, number, folder)])
+          ]
+        match list.find(results, result => result != Ok(()))
+          Some(Error(why)) -> tool.fail!("user", name, why)
+          _ ->
+            # The password of an earlier user with this name
+            _ = system.change_password!(name, "", "")
+            io.warn!("`passwd " ++ name ++ "` gives " ++ name ++ " a password. Without one anybody can log in as " ++ name ++ ".")
+            0
+
+is_name : bytes -> bool
+is_name(name) =
+  name != "" and len(name) <= 32 and is_letter(name[0]) and rest_fits(name, 1)
+
+is_letter : i32 -> bool
+is_letter(b) = b >= 'a' and b <= 'z'
+
+rest_fits : (bytes, i32) -> bool
+rest_fits(name, at) =
+  at >= len(name) or (is_letter(name[at]) or bytes.is_digit(name[at]) or name[at] == '-' or name[at] == '_') and rest_fits(name, at + 1)
+
+save! : [users.User] -> Result(())
+save!(all) = file.write!(users.list_file, list.fold(all, "", (out, who) => out ++ users.line_of(who)))

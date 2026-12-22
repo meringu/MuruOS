@@ -503,6 +503,7 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
         ("\x03", "^C"),
         ("sleep 1000 & jobs; kill %1; wait %1; echo status $?\r", "status 143"),
         ("ls /bin | wc -l; echo $?\r", &count),
+        ("id; echo x > /etc/x; su root id\r", "uid=0(root)"),
     ];
     if net {
         steps.push(("fetch 10.0.2.100/page | tr a-z A-Z\r", "FROM A WEB PAGE"));
@@ -525,7 +526,7 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
             ("", ":~$ "),
             ("ls; cat .snapshots/first/a/b/c | tr a-z A-Z\r", "FROM THE DISK"),
             ("fs back /home@first; cat a/b/c | rev\r", "ksid eht morf"),
-            ("fs scrub\r", " 0 repaired, 0 damaged"),
+            ("su root fs scrub\r", " 0 repaired, 0 damaged"),
             ("fs remove /home@first; fs encrypt /home\r", "Passphrase: "),
             ("kia ora\r", "Passphrase again: "),
             ("kia ora\r", ":~$ "),
@@ -539,7 +540,7 @@ fn drive(machine: &dyn Fn(&[&Path]) -> Command, what: &str, disk: bool, net: boo
             ("", "Passphrase for /home: "),
             ("kia ora\r", ":~$ "),
             ("cat a/b/c | tr a-z A-Z; ls\r", "FROM THE DISK"),
-            ("fs scrub\r", " 0 repaired, 0 damaged"),
+            ("su root fs scrub\r", " 0 repaired, 0 damaged"),
             ("poweroff\r", "Powering off."),
         ];
         ok = talk(&mut machine(&[second]), &steps);

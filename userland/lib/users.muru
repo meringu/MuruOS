@@ -1,0 +1,54 @@
+# Who can use this computer: the file `/etc/users`, with a line `NAME:NUMBER:FOLDER` for each
+
+import "system.muru"
+import std/bytes
+import std/file
+import std/list
+
+type User = User(name : bytes, number : i32, folder : bytes)
+
+export list_file : bytes
+list_file = "/etc/users"
+
+export all! : [User]
+all! =
+  match file.read!(list_file)
+    Ok(text) -> list.fold(bytes.lines(text), [], (out, line) => out ++ user(line))
+    Error(_) -> []
+
+user : bytes -> [User]
+user(line) =
+  match bytes.split(line, ':')
+    [name, number, folder] ->
+      match bytes.to_int(number)
+        Some(n) -> [User(name, i32(n), folder)]
+        None -> []
+    _ -> []
+
+export line_of : User -> bytes
+line_of(who) = who.name ++ ":" ++ bytes.from_int(i64(who.number)) ++ ":" ++ who.folder ++ "\n"
+
+# The user with a name
+export find : ([User], bytes) -> Option(User)
+find(users, name) = list.find(users, who => who.name == name)
+
+# The name for a number, or the number if there is no such user
+export name_of : ([User], i32) -> bytes
+name_of(users, number) =
+  match list.find(users, who => who.number == number)
+    Some(who) -> who.name
+    None -> bytes.from_int(i64(number))
+
+# Whose program this is
+export own_name! : bytes
+own_name! = name_of(all!, system.user_number!)
+
+# What the environment says about a user
+export variables : User -> [(bytes, bytes)]
+variables(who) = [("HOME", who.folder), ("PWD", who.folder), ("USER", who.name)]
+
+# A mode as `ls -l` shows it: may read, write, and run or go through, for the owner, the group and all others
+export mode_text : i32 -> bytes
+mode_text(mode) =
+  letters = list.fold(list.range(0, 9), "", (out, i) => out ++ (if mode & (256 >> i) != 0 then slice("rwxrwxrwx", i, i + 1) else "-"))
+  if mode & 512 != 0 then slice(letters, 0, 8) ++ "t" else letters

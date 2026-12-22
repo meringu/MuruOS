@@ -1,0 +1,40 @@
+# chown [-R] USER PATH...: gives files to another user. Only root can.
+
+import "lib/system.muru"
+import "lib/tool.muru"
+import "lib/tree.muru"
+import "lib/users.muru"
+import std/bytes
+import std/file
+import std/list
+
+usage : bytes
+usage = "chown [-R] USER PATH..."
+
+main!(args) =
+  (letters, rest) = tool.options!(args, "R", usage)
+  match rest
+    [name, first, ..more] ->
+      match number!(name)
+        None -> tool.fail!("chown", name, "There is no such user")
+        Some(user) ->
+          list.fold!([first] ++ more, 0, (status, path) =>
+            inner = if tool.has(letters, 'R') and is_folder!(path) then tree.walk!(path, [], (found, inside, _) => found ++ [inside]) else []
+            list.fold!([path] ++ inner, status, (worst, one) =>
+              max(worst, tool.check!(system.change_owner!(one, user), "chown", one))))
+    _ -> tool.usage!(usage)
+
+is_folder! : bytes -> bool
+is_folder!(path) =
+  match file.link_info!(path)
+    Ok(about) -> about.kind == file.Folder
+    Error(_) -> false
+
+number! : bytes -> Option(i32)
+number!(name) =
+  match users.find(users.all!, name)
+    Some(who) -> Some(who.number)
+    None ->
+      match bytes.to_int(name)
+        Some(n) if n >= 0 and n < 0x7fffffff -> Some(i32(n))
+        _ -> None

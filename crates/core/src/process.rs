@@ -6,6 +6,7 @@
 use crate::files::{Files, Machine, SEED};
 use crate::host::Host;
 use crate::tty::Press;
+use crate::users::ROOT;
 use crate::wasi::{self, Fd, NoProgram, Proc, Request, System, Until};
 use alloc::boxed::Box;
 use alloc::format;
@@ -43,6 +44,7 @@ const INTERRUPTED: i32 = -4;
 
 const INVALID: i32 = 28;
 const NO_SUCH: i32 = 71;
+const NOT_YOURS: i32 = 63;
 
 enum State {
     New(TypedFunc<(), ()>),
@@ -95,7 +97,7 @@ impl Kernel {
         let mut fs = Files::start(machine, image, &mut |text| host.console_write(text.as_bytes()));
         // Without good sources at the start, there is still what the last start left.
         random::mix(&fs.read_all(SEED).unwrap_or_default());
-        let _ = fs.write_all(SEED, &random::bytes::<64>());
+        let _ = fs.write_secret(SEED, &random::bytes::<64>());
         let mut sys = System::new(fs, host);
         sys.open_net();
         Kernel { sys, programs: Vec::new(), next_id: 1, answer: None }
@@ -109,10 +111,13 @@ impl Kernel {
     /// Runs the shell for as long as the machine is on.
     pub fn run_shell(&mut self) -> ! {
         loop {
-            match self.start(&["/bin/mush", "-l"]) {
+            // It asks who is there, and goes on as that user.
+            match self.start(&["/bin/mush", "-l"], ROOT) {
                 Ok(id) => {
                     let status = self.finish(id);
-                    self.say(&format!("mush ended with status {status}. Starting it again.\n"));
+                    if status >= 128 {
+                        self.say(&format!("mush ended with status {status}. Starting it again.\n"));
+                    }
                 }
                 Err(why) => {
                     self.say(&format!("/bin/mush can't be started: {why}\n"));
@@ -129,7 +134,7 @@ impl Kernel {
     }
 
     /// Starts a program on the console.
-    pub fn start(&mut self, args: &[&str]) -> Result<Id, String> {
+    pub fn start(&mut self, args: &[&str], user: u32) -> Result<Id, String> {
         let (columns, rows) = self.sys.host.size();
         let env = [
             format!("COLUMNS={columns}"),
@@ -142,7 +147,7 @@ impl Kernel {
         ];
         let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let path = args[0].clone();
-        self.spawn(0, &path, args, env.into(), [Some(Fd::Console), Some(Fd::Console), Some(Fd::Console)], false)
+        self.spawn(0, &path, args, env.into(), [Some(Fd::Console), Some(Fd::Console), Some(Fd::Console)], (false, user))
             .map_err(|e| e.1)
     }
 
@@ -272,6 +277,14 @@ impl Kernel {
         }
     }
 
+    /// A program can control those of the same user, and those it started. Root can control all.
+    fn may_control(&self, own: Id, id: Id) -> bool {
+        let find = |id| self.programs.iter().find(|p| p.id == id);
+        let user = |p: &Program| p.run.as_ref().map(|r| r.0.data().user);
+        let (Some(asks), Some(other)) = (find(own), find(id)) else { return false };
+        user(asks) == Some(ROOT) || user(asks) == user(other) || other.parent == own
+    }
+
     /// What a program asks about others. Its own `run` is in its place meanwhile.
     fn control(&mut self, own: Id, request: &Request) -> i32 {
         match *request {
@@ -281,6 +294,7 @@ impl Kernel {
             {
                 -NO_SUCH
             }
+            Request::Signal { id, .. } | Request::Front { id, .. } if !self.may_control(own, id) => -NOT_YOURS,
             Request::Signal { id, number } => {
                 for id in self.family(id) {
                     if let Some(i) = self.programs.iter().position(|p| p.id == id) {
@@ -310,7 +324,8 @@ impl Kernel {
                     let kilobytes = memory.data_size(store) / 1024;
                     let (time, behind) = (p.time / 1_000_000, store.data().behind as u8);
                     let args = store.data().args.join(" ").replace(['\t', '\n'], " ");
-                    let line = [p.id as u64, p.parent as u64, behind as u64, time, kilobytes as u64];
+                    let user = store.data().user as u64;
+                    let line = [p.id as u64, p.parent as u64, user, behind as u64, time, kilobytes as u64];
                     line.iter().for_each(|n| text += &format!("{n}\t"));
                     text += &format!("{state}\t{args}\n");
                 }
@@ -335,7 +350,7 @@ impl Kernel {
         mut args: Vec<String>,
         env: Vec<String>,
         fds: [Option<Fd>; 3],
-        behind: bool,
+        (behind, user): (bool, u32),
     ) -> Result<Id, NoProgram> {
         let read = |fs: &mut Files, path: &str| {
             fs.read_all(path).map_err(|e| NoProgram(wasi::errno(e), format!("{path} can't be read")))
@@ -358,6 +373,7 @@ impl Kernel {
         let mut proc = Proc::new(args, env, fds);
         proc.open_folders(&mut self.sys.fs);
         proc.behind = behind;
+        proc.user = user;
         proc.id = self.next_id;
         let (store, start, memory) = wasi::load(&engine, &image, proc)?;
         let id = self.next_id;
@@ -394,6 +410,7 @@ impl Kernel {
         let state = mem::replace(&mut self.programs[i].state, State::Ended(0));
         let now = self.sys.host.realtime_ns();
         self.sys.fs.set_time(now);
+        self.sys.fs.set_user(store.data().user);
         mem::swap(&mut store.data_mut().sys, &mut self.sys);
         let result = match state {
             State::New(start) => {
@@ -427,10 +444,10 @@ impl Kernel {
                     }
                     Request::Spawn { path, args, env, fds, behind } => {
                         let fds = fds.map(|fd| store.data().fd(fd).cloned());
-                        let behind = *behind || store.data().behind;
+                        let whose = (*behind || store.data().behind, store.data().user);
                         // The files are with the running program.
                         mem::swap(&mut store.data_mut().sys, &mut self.sys);
-                        let result = self.spawn(self.programs[i].id, path, args.clone(), env.clone(), fds, behind);
+                        let result = self.spawn(self.programs[i].id, path, args.clone(), env.clone(), fds, whose);
                         mem::swap(&mut store.data_mut().sys, &mut self.sys);
                         Some(result.unwrap_or_else(|e| -e.0))
                     }
@@ -452,6 +469,7 @@ impl Kernel {
             State::Ended(_) => unreachable!("it has nothing left to run"),
         };
         mem::swap(&mut store.data_mut().sys, &mut self.sys);
+        self.sys.fs.set_user(ROOT);
         self.programs[i].time += self.sys.host.monotonic_ns().saturating_sub(began);
         let next = match result {
             Ok(TypedResumableCall::Finished(())) => Err(0),

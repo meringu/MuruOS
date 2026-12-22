@@ -44,6 +44,11 @@ pub struct Work {
 
 /// The key for a passphrase. `None` if there isn't enough memory, or the numbers make no sense.
 pub fn from_passphrase(passphrase: &[u8], salt: &[u8; 16], work: Work) -> Option<Key> {
+    hash(passphrase, salt, work).map(|key| Key::new(&key))
+}
+
+/// A number for a passphrase that doesn't tell what it is
+pub fn hash(passphrase: &[u8], salt: &[u8; 16], work: Work) -> Option<[u8; 32]> {
     use argon2::{Algorithm, Argon2, Block, Params, Version};
     let params = Params::new(work.kilobytes, work.passes, 1, Some(32)).ok()?;
     let mut memory: Vec<Block> = Vec::new();
@@ -52,7 +57,7 @@ pub fn from_passphrase(passphrase: &[u8], salt: &[u8; 16], work: Work) -> Option
     let mut key = [0; 32];
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     argon.hash_password_into_with_memory(passphrase, salt, &mut key, &mut memory).ok()?;
-    Some(Key::new(&key))
+    Some(key)
 }
 
 #[cfg(test)]

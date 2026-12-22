@@ -1,5 +1,6 @@
-# Copies of files and folders
+# Copies of files and folders, with their modes
 
+import "system.muru"
 import "tool.muru"
 import std/file
 import std/io
@@ -23,8 +24,17 @@ copy!(from, to, whole, keep) =
               Error(why) -> Error(why)
           _ -> if is_same!(about, to) then Error("Is the same file") else copy_file!(from, to)
       match result
-        Ok(_) if keep and about.kind != file.Link -> file.set_time!(to, about.modified)
+        Ok(_) if about.kind != file.Link -> kept!(from, to, about, keep)
         _ -> result
+
+kept! : (bytes, bytes, file.Info, bool) -> Result(())
+kept!(from, to, about, keep) =
+  # The mode can stay as it is, if `to` was there and belongs to somebody else.
+  _ =
+    match system.owner_of!(from, true)
+      Ok((mode, _)) -> system.change_mode!(to, mode)
+      Error(why) -> Error(why)
+  if keep then file.set_time!(to, about.modified) else Ok(())
 
 is_same! : (file.Info, bytes) -> bool
 is_same!(about, path) =

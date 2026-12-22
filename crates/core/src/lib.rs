@@ -29,5 +29,6 @@ pub mod pipe;
 pub mod port;
 pub mod process;
 pub mod tty;
+pub mod users;
 pub mod virtio;
 pub mod wasi;

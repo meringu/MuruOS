@@ -4,6 +4,7 @@ use muru_core::console::{Console, Screen, Style};
 use muru_core::files::{Disk, DiskError, Files, MARK, SECTOR};
 use muru_core::host::Host;
 use muru_core::process::Kernel;
+use muru_core::users::{FIRST, ROOT};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -130,13 +131,19 @@ fn machine(args: &[&str], keys: &str, early: bool, files: &[(&str, &str)], disks
         pack(&mut image, &format!("bin/{name}"), wasm);
     }
     pack(&mut image, "etc/hostname", b"muruos\n");
+    pack(&mut image, "etc/users", b"root:0:/\nmuru:1000:/home\n");
     for (name, text) in files {
         pack(&mut image, &format!("home/{name}"), text.as_bytes());
     }
     let input = keys.bytes().collect();
     let host = TestHost { out: out.clone(), input, next: None, early, busy: 0, t: 0, idle: 0, disks: disks.to_vec() };
     let mut kernel = Kernel::new(&image, Box::new(host));
-    let id = kernel.start(args).unwrap();
+    // `root` in front is for programs of root.
+    let id = match args {
+        ["root", args @ ..] => kernel.start(args, ROOT),
+        _ => kernel.start(args, if args.contains(&"-l") { ROOT } else { FIRST }),
+    };
+    let id = id.unwrap();
     let status = kernel.finish(id);
     let text = String::from_utf8(out.borrow().clone()).unwrap();
     (text, status, kernel.into_files())
@@ -150,7 +157,7 @@ fn run(lines: &[&str]) -> String {
 fn files_are_kept_on_the_disk() {
     let disks = [new_disk(8), new_disk(8)];
     let on = |line: &str, files: &[(&str, &str)], disks: &[TestDisk]| {
-        machine(&["/bin/mush", "-c", line], "", false, files, disks).0
+        machine(&["root", "/bin/mush", "-c", line], "", false, files, disks).0
     };
     let run = |line: &str| on(line, &[("hello", "from the image")], &disks);
     assert_eq!(
@@ -334,6 +341,114 @@ fn a_program_can_take_signals() {
     let files = [("lib/system.muru", system.as_str()), ("s.muru", program)];
     let o = start_with(&["/bin/mush", "-c", line], "", false, &files).0;
     assert_eq!(o, "ready\n1\n2\n5\nready\n137\n");
+}
+
+#[test]
+fn files_belong_to_users() {
+    let o = run(&[
+        "id; su root id; su root whoami",
+        "echo x > /etc/x; echo x >> /etc/users; mkdir /bin/x; rm /bin/ls; mv /etc/hostname /tmp; touch /etc/hostname",
+        "cat /etc/seed; su root touch /home/r; ln r h; rm r; chown muru /etc/hostname; chmod 666 /etc/hostname",
+        "echo mine > a; ls -l a | cut -c1-21; chmod 600 a; ls -l a | cut -c1-21",
+    ]);
+    let expected = "\
+uid=1000(muru) gid=1000(muru)
+uid=0(root) gid=0(root)
+root
+mush: /etc/x: Permission denied
+mush: /etc/users: Permission denied
+mkdir: /bin/x: Permission denied
+rm: /bin/ls: Permission denied
+mv: /etc/hostname: Permission denied
+touch: /etc/hostname: Permission denied
+cat: /etc/seed: Permission denied
+ln: h: Operation not permitted
+chown: /etc/hostname: Only its owner or root can do this
+chmod: /etc/hostname: Only its owner or root can do this
+-rw-r--r-- muru      \n-rw------- muru      \n";
+    assert_eq!(o, expected);
+}
+
+#[test]
+fn users_are_kept_apart() {
+    let o = run(&[
+        "su root user add anna; su root user add anna; su root user add 'a:b'; user add ben; user | cut -c1-30",
+        "ls /anna; su anna whoami; su anna 'pwd'",
+        "echo muru > /tmp/m; chmod 644 /tmp/m",
+        "su anna mush -c 'cd /anna; echo secret > s; ls; cat /tmp/m; rm /tmp/m; mv /tmp/m /tmp/n; echo a >> /tmp/m; echo a > /home/a'",
+        "cat /anna/s; ls /anna; su anna chmod 711 /anna; su anna chmod 604 /anna/s; cat /anna/s; ls /anna",
+        "sleep 100 & su anna kill $!; su root kill $!; wait $!; echo $?",
+        "su anna mush -c 'sleep 100 & kill $!; wait $!; echo $?'",
+        "su nobody; su root user remove anna; su anna",
+    ]);
+    let expected = "\
+`passwd anna` gives anna a password. Without one anybody can log in as anna.
+user: anna: There is such a user already
+user: a:b: A name has up to 32 of a to z, 0 to 9, - and _, and starts with a letter
+user: ben: Only root can do this. `su` starts a shell of root
+root                 0  /
+muru              1000  /home
+anna              1001  /anna
+ls: /anna: Permission denied
+anna
+/home
+s
+muru
+rm: /tmp/m: Operation not permitted
+mv: /tmp/m: Operation not permitted
+mush: /tmp/m: Permission denied
+mush: /home/a: Permission denied
+cat: /anna/s: Permission denied
+ls: /anna: Permission denied
+secret
+ls: /anna: Permission denied
+mush: kill: PID: It belongs to another user
+143
+143
+su: nobody: There is no such user
+The files stay in /anna
+su: anna: There is no such user
+";
+    let o: Vec<_> = o
+        .lines()
+        .map(|l| if l.contains("belongs") { "mush: kill: PID: It belongs to another user" } else { l })
+        .collect();
+    assert_eq!(o.join("\n") + "\n", expected);
+}
+
+#[test]
+fn passwords() {
+    let disk = [new_disk(8)];
+    let on = |script: &str, keys: &str| machine(&["/bin/mush", "-c", script], keys, false, &[], &disk).0;
+    // The passwords aren't shown.
+    let o = on("passwd root; su root whoami", "one\ntwo\none\n");
+    assert_eq!(
+        o,
+        "New password of root: \nThe same again: \npasswd: root: They aren't the same, so nothing has changed\nroot\n"
+    );
+    let o = on("passwd root; su root whoami; su root whoami", "one\none\none\ntwo\n");
+    let expected = "New password of root: \nThe same again: \nPassword of root: \nroot\nPassword of root: \nsu: root: The password is wrong\n";
+    assert_eq!(o, expected);
+    // After a restart it is still there, and not to be read.
+    let o = on("cat /etc/passwords; su root cat /etc/passwords; fs scrub", "one\n");
+    assert!(
+        o.starts_with("cat: /etc/passwords: Permission denied\nPassword of root: \nroot:") && !o.contains("one"),
+        "{o}"
+    );
+    assert!(o.ends_with("fs: scrub: Only its owner or root can do this. `su` starts a shell of root\n"), "{o}");
+    let o = on("passwd root; passwd; su root whoami", "two\nmine\nmine\none\n");
+    assert!(o.contains("passwd: root: The password is wrong"), "{o}");
+
+    // Now the login asks.
+    let (o, _, _) = machine(&["/bin/mush", "-l"], "no\nmine\nid\nexit\n", false, &[], &disk);
+    assert!(
+        o.contains("Password of muru: \nThat is wrong.\nPassword of muru: \n") && o.contains("uid=1000(muru)"),
+        "{o}"
+    );
+    on("su root user add anna", "one\n");
+    let (o, _, _) = machine(&["/bin/mush", "-l"], "ben\nno\nanna\npwd; whoami\nexit\n", false, &[], &disk);
+    assert!(o.contains("Name: ben\nPassword of ben: \nThat is wrong.\nName: anna\n"), "{o}");
+    assert!(o.contains("/anna\nanna\n"), "{o}");
 }
 
 #[test]
@@ -736,8 +851,8 @@ fn programs_work() {
         ),
         ("mkdir d; echo hi > d/f; grep -r h .", "./d/f:hi\n"),
         ("seq 5 | head -n 2; seq 5 | tail -n2; seq 5 | head -0", "1\n2\n4\n5\n"),
-        ("hostname; whoami; id; uname; uname -a", "muruos\nmuru\nuid=0(muru) gid=0(muru)\nMuruOS\nMuruOS muruos 0.3 wasm32\n"),
-        ("mkdir d; echo 12345 > d/n; ls -l . d; ls nope", ".:\nd        0 2026-12-11 14:40 d/\n\nd:\n-        6 2026-12-11 14:40 n\nls: nope: No such file or directory\n"),
+        ("hostname; whoami; id; uname; uname -a", "muruos\nmuru\nuid=1000(muru) gid=1000(muru)\nMuruOS\nMuruOS muruos 0.3 wasm32\n"),
+        ("mkdir d; echo 12345 > d/n; ls -l . d; ls nope", ".:\ndrwxr-xr-x muru            0 2026-12-11 14:40 d/\n\nd:\n-rw-r--r-- muru            6 2026-12-11 14:40 n\nls: nope: No such file or directory\n"),
         ("mkdir d; rmdir d; rmdir d; mkdir x/y", "rmdir: d: No such file or directory\nmkdir: x/y: No such file or directory\n"),
         ("touch a; mkdir d; mv a d; ls d; mv d/a b; mv d e; ls", "a\nb  e/\n"),
         (
@@ -763,14 +878,14 @@ fn programs_work() {
         ("seq 10 | sort | head -2; seq 10 | sort -nr | head -2; echo a > f; sort -u f f", "1\n10\n10\n9\na\n"),
         (
             "echo a > f; stat f /; echo b | tee -a f; cat f",
-            "  File: f\n  Size: 2\n  Type: regular file\n Names: 1\nChange: 2026-12-11 14:40\n  File: /\n  Size: 0\n  Type: directory\n Names: 1\nChange: 2026-12-11 14:40\nb\na\nb\n",
+            "  File: f\n  Size: 2\n  Type: regular file\n  Mode: rw-r--r--\n Owner: muru\n Names: 1\nChange: 2026-12-11 14:40\n  File: /\n  Size: 0\n  Type: directory\n  Mode: rwxr-xr-x\n Owner: root\n Names: 1\nChange: 2026-12-11 14:40\nb\na\nb\n",
         ),
         ("[ a = a ] && echo 1; [ 2 -gt 10 ] || echo 2; test -d /bin && echo 3; [ ! -e /x ] && echo 4; [ 1", "1\n2\n3\n4\n[: missing ]\n"),
         ("echo b > f; cat f f | uniq -c; seq 2 | uniq -d", "      2 b\n"),
         ("echo a b c | wc; echo > e; wc -c e e", "      1       3       6\n      1 e\n      1 e\n      2 total\n"),
         ("echo Kia ora, world! | xxd", "00000000: 4b69 6120 6f72 612c 2077 6f72 6c64 210a  Kia ora, world!.\n"),
         ("which ls cd nope; sleep 0.01; true; echo $?", "/bin/ls\ncd: a command of the shell\n0\n"),
-        ("ps | cut -c1-12,31- | head -1", "   ID PARENTSTATE    COMMAND\n"),
+        ("ps | cut -c1-12,40- | head -1", "   ID PARENTSTATE    COMMAND\n"),
         ("clear", "\x1b[2J\x1b[H"),
     ];
     for (line, want) in cases {
@@ -783,7 +898,7 @@ fn programs_are_small() {
     let size = |name: &str| programs().iter().find(|p| p.0 == name).unwrap().1.len();
     let all = programs().iter().map(|p| p.1.len()).sum::<usize>() - size("muru");
     let (cat, muru) = (size("cat"), size("muru"));
-    assert!(cat < 7_000 && all < 500_000, "cat has {cat} bytes, all programs in Murulang together {all}");
+    assert!(cat < 7_000 && all < 600_000, "cat has {cat} bytes, all programs in Murulang together {all}");
     assert!(muru < 900_000, "muru has {muru} bytes");
 }
 
@@ -854,7 +969,7 @@ fn links_and_times() {
         "touch /tmp/new; mkdir /tmp/t; cp -rp /tmp/d /tmp/t; ls /tmp/t/d/",
     ]);
     let want = "one\ntwo\none\ntwo
--        8 b\nl        3 c -> d/a\nd        0 d/\nd/a\n Names: 2
+-rw-r--r-- muru            8 b\nlrwxrwxrwx muru            3 c -> d/a\ndrwxr-xr-x muru            0 d/\nd/a\n Names: 2
 link\nfile\ncat: n: No such file or directory\nmade
 cat: loop: Too many levels of symbolic links\n./c\n./loop\n./n\ncopied
 a\nln: /tmp/a: Cross-device link\nln: x: Is a directory\none\ntwo\nb\nc\ncopied\nloop\nn\nnothing\n      2\na\n";
@@ -864,7 +979,7 @@ a\nln: /tmp/a: Cross-device link\nln: x: Is a directory\none\ntwo\nb\nc\ncopied\
 #[test]
 fn snapshots_and_copies() {
     let disk = [new_disk(32)];
-    let on = |lines: &[&str]| machine(&["/bin/mush", "-c", &lines.join("\n")], "", false, &[], &disk).0;
+    let on = |lines: &[&str]| machine(&["root", "/bin/mush", "-c", &lines.join("\n")], "", false, &[], &disk).0;
     let o = on(&[
         "echo one > a; fs snapshot /home@first; echo two > a; echo b > b; cat .snapshots/first/a; ls /home/.snapshots/first",
         "fs snapshot /home@second; rm a; cat .snapshots/second/a; fs back /home@first; fs back /home@second; cat a",
@@ -896,7 +1011,7 @@ The output can't be written: Disk quota exceeded
 #[test]
 fn encrypted_file_systems() {
     let disk = [new_disk(32)];
-    let on = |script: &str, keys: &str| machine(&["/bin/mush", "-c", script], keys, false, &[], &disk).0;
+    let on = |script: &str, keys: &str| machine(&["root", "/bin/mush", "-c", script], keys, false, &[], &disk).0;
     let o = on(
         &[
             "echo pass > /tmp/p; cp /tmp/p p; echo pass >> /tmp/p; fs create -e /safe < /tmp/p; echo hidden > /safe/a; fs | sed '1,2d; s/  .*  / /'",

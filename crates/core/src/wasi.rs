@@ -7,6 +7,7 @@ use crate::host::{Host, NoHost};
 use crate::net::{Connection, Net, Settings};
 use crate::pipe::{pipe, ReadEnd, WriteEnd, Written};
 use crate::tty::Tty;
+use crate::users::{self, Problem, ROOT};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::format;
@@ -33,6 +34,7 @@ const NOTSOCK: i32 = 57;
 const NOTSUP: i32 = 58;
 const ACCES: i32 = 2;
 const PERM: i32 = 63;
+const NOTCAPABLE: i32 = 76;
 const ADDRINUSE: i32 = 3;
 const AGAIN: i32 = 6;
 /// A flag of descriptors
@@ -84,6 +86,8 @@ pub fn errno(e: FsError) -> i32 {
         FsError::OtherFileSystem => XDEV,
         FsError::InUse => BUSY,
         FsError::NotTheLast => NOTEMPTY,
+        FsError::Denied => ACCES,
+        FsError::NotOwner => PERM,
     }
 }
 
@@ -116,6 +120,9 @@ pub type Signals = Rc<RefCell<VecDeque<u8>>>;
 /// An open file. Programs that got it from another one share the position in it.
 pub struct Open {
     node: Node,
+    /// What it was opened for
+    reads: bool,
+    writes: bool,
     offset: Cell<u64>,
     append: Cell<bool>,
     _held: Held,
@@ -200,6 +207,8 @@ pub struct Proc {
     /// Where signals go, if it has asked for them. Without this they end it.
     pub signals: Option<Signals>,
     pub id: i32,
+    /// Whose it is, which decides what files it can use
+    pub user: u32,
 }
 
 /// What a program waits for with `poll_oneoff`
@@ -318,6 +327,7 @@ impl Proc {
             behind: false,
             signals: None,
             id: 0,
+            user: ROOT,
         }
     }
 
@@ -373,6 +383,7 @@ impl Proc {
                 Some(net) => net.write(&c, data).map_or(Err(Stop::Later), |r| r.map_err(Stop::Error)),
                 None => Err(NETDOWN.into()),
             },
+            Fd::File(open) if !open.writes => Err(BADF.into()),
             Fd::File(open) => {
                 let end = if open.append.get() { Some(self.sys.fs.size(open.node).map_err(errno)?) } else { None };
                 let at = end.unwrap_or(open.offset.get());
@@ -403,6 +414,7 @@ impl Proc {
                 Some(net) => net.read(&c, buf).map_or(Err(Stop::Later), |r| r.map_err(Stop::Error)),
                 None => Err(NETDOWN.into()),
             },
+            Fd::File(open) if !open.reads => Err(BADF.into()),
             Fd::File(open) => {
                 let n = self.sys.fs.read(open.node, open.offset.get(), buf).map_err(errno)?;
                 open.offset.set(open.offset.get() + n as u64);
@@ -710,6 +722,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(MODULE, "fd_pread", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let Some(Fd::File(open)) = p.fd(fd).cloned() else { return Some(SPIPE) };
+            if !open.reads {
+                return Some(BADF);
+            }
             let mut done = 0;
             for i in 0..n {
                 let (to, len) = m.vector(iovs, i)?;
@@ -725,6 +740,9 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(MODULE, "fd_pwrite", |mut c: C, fd: i32, iovs: i32, n: i32, at: i64, out: i32| -> i32 {
         ret(with(&mut c, |mut m, p| {
             let Some(Fd::File(open)) = p.fd(fd).cloned() else { return Some(SPIPE) };
+            if !open.writes {
+                return Some(BADF);
+            }
             let data = m.gather(iovs, n)?;
             m.put_u32(out, data.len() as u32)?;
             Some(p.sys.fs.write(open.node, at as u64, &data).map_or_else(errno, |_| SUCCESS))
@@ -733,7 +751,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(MODULE, "fd_advise", |_c: C, _fd: i32, _o: i64, _l: i64, _a: i32| -> i32 { SUCCESS })?;
     l.func_wrap(MODULE, "fd_allocate", |mut c: C, fd: i32, at: i64, len: i64| -> i32 {
         let p = c.data_mut();
-        let Some(Fd::File(open)) = p.fd(fd).cloned() else { return BADF };
+        let Some(Fd::File(open)) = p.fd(fd).cloned().filter(can_write) else { return BADF };
         let Some(end) = (at as u64).checked_add(len as u64) else { return INVAL };
         let longer = p.sys.fs.size(open.node).and_then(|size| p.sys.fs.set_size(open.node, size.max(end)));
         longer.map_or_else(errno, |_| SUCCESS)
@@ -784,6 +802,7 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(MODULE, "fd_filestat_set_size", |mut c: C, fd: i32, size: i64| -> i32 {
         let p = c.data_mut();
         match p.fd(fd).cloned() {
+            Some(Fd::File(open)) if !open.writes => INVAL,
             Some(Fd::File(open)) => p.sys.fs.set_size(open.node, size as u64).map_or_else(errno, |_| SUCCESS),
             Some(_) => INVAL,
             None => BADF,
@@ -876,14 +895,14 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
          pp: i32,
          pl: i32,
          oflags: i32,
-         _rb: i64,
+         rights: i64,
          _ri: i64,
          fdflags: i32,
          out: i32|
          -> i32 {
             ret(with(&mut c, |mut m, p| {
                 let path = m.str(pp, pl)?;
-                Some(match path_open(p, dirfd, follow & 1 != 0, &path, oflags, fdflags) {
+                Some(match path_open(p, dirfd, follow & 1 != 0, &path, oflags, rights, fdflags) {
                     Ok(fd) => {
                         m.put_u32(out, fd as u32)?;
                         SUCCESS
@@ -1134,8 +1153,63 @@ fn define(l: &mut Linker<Proc>) -> Result<(), wasmi::errors::LinkerError> {
                 Ok(Answer::Text(text)) => p.alloc_fd(Fd::Text(text.into(), Rc::default())),
                 Ok(Answer::Send(s)) => p.alloc_fd(Fd::Send(Rc::new(RefCell::new(s)))),
                 Ok(Answer::Receive(r)) => p.alloc_fd(Fd::Receive(Rc::new(RefCell::new(Some(r))))),
+                Err(FsError::NotOwner) => -NOTCAPABLE,
                 Err(e) => -errno(e),
             })
+        }))
+    })?;
+    // From now on this program is that of another user. Root needs no password for it, unless `strict` is 1.
+    l.func_wrap(MURUOS, "become", |mut c: C, name: i32, n: i32, password: i32, pn: i32, strict: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let (name, password) = (m.str(name, n)?, m.str(password, pn)?);
+            let Some(user) = users::find(&mut p.sys.fs, &name) else { return Some(-NOENT) };
+            let free = p.user == ROOT && strict == 0;
+            let known = if free { Ok(()) } else { users::check(&mut p.sys.fs, &name, &password) };
+            if let Err(e) = known {
+                return Some(-problem(e));
+            }
+            p.user = user;
+            p.sys.fs.set_user(user);
+            Some(SUCCESS)
+        }))
+    })?;
+    // Another password for a user, or none if it is empty. Root doesn't need the old one, and nobody can change others'.
+    l.func_wrap(MURUOS, "set_password", |mut c: C, name: i32, n: i32, old: i32, on: i32, new: i32, nn: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let (name, old, new) = (m.str(name, n)?, m.str(old, on)?, m.str(new, nn)?);
+            let fs = &mut p.sys.fs;
+            Some(match users::find(fs, &name) {
+                None => -NOENT,
+                Some(user) if p.user != ROOT && p.user != user => -PERM,
+                Some(_) => {
+                    let may = if p.user == ROOT { Ok(()) } else { users::check(fs, &name, &old) };
+                    may.and_then(|_| users::set(fs, &name, &new)).map_or_else(|e| -problem(e), |_| SUCCESS)
+                }
+            })
+        }))
+    })?;
+    l.func_wrap(MURUOS, "user", |c: C| -> i32 { c.data().user as i32 })?;
+    // The number of the owner of a file, above 16 bits for the mode
+    l.func_wrap(MURUOS, "owner", |mut c: C, fd: i32, follow: i32, path: i32, n: i32| -> i64 {
+        let about = with(&mut c, |m, p| {
+            let path = m.str(path, n)?;
+            Some(p.path(fd, &path, follow & 1 != 0).and_then(|node| p.sys.fs.attributes(node).map_err(errno)))
+        });
+        about.flatten().map_or_else(|e| -e as i64, |a| (a.user as i64) << 16 | a.mode as i64)
+    })?;
+    l.func_wrap(MURUOS, "set_mode", |mut c: C, fd: i32, path: i32, n: i32, mode: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let path = m.str(path, n)?;
+            let node = p.path(fd, &path, true);
+            Some(node.and_then(|n| p.sys.fs.set_mode(n, mode as u16).map_err(errno)).map_or_else(|e| e, |_| SUCCESS))
+        }))
+    })?;
+    l.func_wrap(MURUOS, "set_owner", |mut c: C, fd: i32, path: i32, n: i32, user: i32| -> i32 {
+        ret(with(&mut c, |m, p| {
+            let path = m.str(path, n)?;
+            // A symbolic link itself, not what it leads to
+            let node = p.path(fd, &path, false);
+            Some(node.and_then(|n| p.sys.fs.set_owner(n, user as u32).map_err(errno)).map_or_else(|e| e, |_| SUCCESS))
         }))
     })?;
     l.func_wrap(MURUOS, "raw", |mut c: C, on: i32| {
@@ -1322,8 +1396,19 @@ fn set_times(p: &mut Proc, node: Result<Node, i32>, modified: i64, flags: i32) -
         _ => now,
     };
     let fs = &mut p.sys.fs;
-    let mut set = |node| fs.attributes(node).and_then(|a| fs.set_attributes(node, &Attributes { modified, ..a }));
-    node.and_then(|node| set(node).map_err(errno)).map_or_else(|e| e, |_| SUCCESS)
+    node.and_then(|node| fs.set_modified(node, modified).map_err(errno)).map_or_else(|e| e, |_| SUCCESS)
+}
+
+fn problem(e: Problem) -> i32 {
+    match e {
+        Problem::NoUser => NOENT,
+        Problem::Wrong => ACCES,
+        Problem::Files => IO,
+    }
+}
+
+fn can_write(fd: &Fd) -> bool {
+    !matches!(fd, Fd::File(open) if !open.writes)
 }
 
 fn sync(p: &mut Proc, fd: i32) -> i32 {
@@ -1347,17 +1432,29 @@ fn path_op(p: &mut Proc, dirfd: i32, path: &str, f: impl FnOnce(&mut Files, Node
     r.map_or_else(errno, |_| SUCCESS)
 }
 
-fn path_open(p: &mut Proc, dirfd: i32, follow: bool, path: &str, oflags: i32, fdflags: i32) -> Result<i32, i32> {
+fn path_open(
+    p: &mut Proc,
+    dirfd: i32,
+    follow: bool,
+    path: &str,
+    oflags: i32,
+    rights: i64,
+    fdflags: i32,
+) -> Result<i32, i32> {
+    const READ: i64 = 1 << 1;
+    const WRITE: i64 = 1 << 6;
     const CREAT: i32 = 1;
     const DIRECTORY: i32 = 2;
     const EXCL: i32 = 4;
     const TRUNC: i32 = 8;
     let base = p.dir_node(dirfd)?;
     let fs = &mut p.sys.fs;
+    let mut is_new = false;
     let node = match fs.resolve(base, path, follow) {
         Ok(_) if oflags & (CREAT | EXCL) == (CREAT | EXCL) => return Err(EXIST),
         Ok(node) => node,
         Err(NOT_FOUND) if oflags & CREAT != 0 => {
+            is_new = true;
             if follow && oflags & EXCL == 0 {
                 let (folder, name) = fs.resolve_new(base, path).map_err(errno)?;
                 fs.make(folder, &name, Kind::File).map_err(errno)?
@@ -1378,6 +1475,11 @@ fn path_open(p: &mut Proc, dirfd: i32, follow: bool, path: &str, oflags: i32, fd
     if kind == Kind::Link {
         return Err(LOOP);
     }
+    let (reads, writes) = (rights & READ != 0, rights & WRITE != 0);
+    if !is_new {
+        let write = if writes || oflags & TRUNC != 0 { 2 } else { 0 };
+        fs.may(node, write | if reads { 4 } else { 0 }).map_err(errno)?;
+    }
     if oflags & TRUNC != 0 {
         fs.set_size(node, 0).map_err(errno)?;
     }
@@ -1387,7 +1489,7 @@ fn path_open(p: &mut Proc, dirfd: i32, follow: bool, path: &str, oflags: i32, fd
         None => {}
     }
     let held = fs.hold(node).map_err(errno)?;
-    let open = Open { node, offset: Cell::new(0), append: Cell::new(fdflags & 1 != 0), _held: held };
+    let open = Open { node, reads, writes, offset: Cell::new(0), append: Cell::new(fdflags & 1 != 0), _held: held };
     Ok(p.alloc_fd(Fd::File(Rc::new(open))))
 }
 
