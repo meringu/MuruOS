@@ -132,7 +132,7 @@ fn images() -> (PathBuf, PathBuf) {
 
 // --- QEMU: use a local one if there is one, otherwise a container ---
 
-const QEMU_IMAGE: &str = "muruos-qemu:3";
+const QEMU_IMAGE: &str = "muruos-qemu:4";
 
 fn have(cmd: &str) -> bool {
     Command::new(cmd).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
@@ -282,7 +282,7 @@ fn container_command(program: &str, args: &[String], files: &[(&Path, &str)]) ->
             .stdin(Stdio::piped())
             .spawn()
             .expect("docker build");
-        b.stdin.take().unwrap().write_all(b"FROM ubuntu:26.04\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-misc ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
+        b.stdin.take().unwrap().write_all(b"FROM ubuntu:26.04\nRUN apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-system-misc qemu-system-riscv ovmf && rm -rf /var/lib/apt/lists/*\n").unwrap();
         assert!(b.wait().unwrap().success(), "docker build failed");
     }
     let _ = Command::new("docker").args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -394,7 +394,7 @@ fn web() -> PathBuf {
         fs::copy(tmp.join("package/LICENSE"), vendor.join("LICENSE.v86")).unwrap();
         for f in ["seabios.bin", "vgabios.bin"] {
             run(Command::new("curl")
-                .args(["-fsSL", "-o"])
+                .args(["-fsSL", "--retry", "8", "--retry-all-errors", "-o"])
                 .arg(vendor.join(f))
                 .arg(format!("https://raw.githubusercontent.com/copy/v86/{V86_BIOS_REV}/bios/{f}")));
         }
