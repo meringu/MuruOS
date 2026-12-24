@@ -1,16 +1,16 @@
 //! The keyboard of a PC: turns what the keys send into the bytes that a terminal would send for them.
 
 use alloc::collections::VecDeque;
-use pc_keyboard::{layouts, DecodedKey, HandleControl, KeyCode, Keyboard, ScancodeSet1};
+use pc_keyboard::{layouts, DecodedKey, HandleControl, KeyCode, PS2Keyboard, ScancodeSet1};
 
 pub struct Keys {
-    keyboard: Keyboard<layouts::Us104Key, ScancodeSet1>,
+    keyboard: PS2Keyboard<layouts::Us104Key, ScancodeSet1>,
     ready: VecDeque<u8>,
 }
 
 impl Default for Keys {
     fn default() -> Self {
-        let keyboard = Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::MapLettersToUnicode);
+        let keyboard = PS2Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::MapLettersToUnicode);
         Keys { keyboard, ready: VecDeque::new() }
     }
 }

@@ -284,7 +284,7 @@ extern "sysv64" fn core_main(tables: u64) -> ! {
     cpu::init_other();
     if APIC.load(Ordering::Relaxed) == 0 {
         // The first core uses the registers of the processor, so this one has to as well.
-        let mut mode = unsafe { Msr::new(MODE) };
+        let mut mode = Msr::new(MODE);
         unsafe { mode.write(mode.read() | 1 << 10) };
     }
     use_apic();

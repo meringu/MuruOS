@@ -19,7 +19,7 @@ rpi4 = []   # Raspberry Pi 4 / 400 / CM4
 [dependencies]
 muru-core = { path = "../core", features = ["native"] }
 linked_list_allocator = "0.10"
-spin = "0.9"
+spin = "0.12"
 
 [profile.release]
 opt-level = 3

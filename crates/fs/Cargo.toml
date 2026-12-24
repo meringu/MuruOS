@@ -6,4 +6,4 @@ description = "The file system of MuruOS: copy-on-write, checksums, encryption, 
 
 [dependencies]
 muru-crypto = { path = "../crypto" }
-lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode"] }

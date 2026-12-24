@@ -18,13 +18,13 @@ muru-native = { path = "../native", optional = true }
 # Without "portable-dispatch" the interpreter relies on the compiler to turn its jumps from instruction to instruction into
 # tail calls. That isn't certain, and a long loop then runs out of stack.
 wasmi = { version = "2", default-features = false, optional = true, features = ["portable-dispatch", "validate"] }
-noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
 smoltcp = { version = "0.14", default-features = false, features = [
     "alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6-slaac", "socket-tcp", "socket-udp", "socket-icmp",
     "socket-dhcpv4", "socket-dns", "auto-icmp-echo-reply", "iface-max-addr-count-8", "iface-max-prefix-count-4",
     "iface-max-route-count-4", "iface-neighbor-cache-count-32", "dns-max-server-count-4", "dns-max-result-count-4",
 ] }
-pc-keyboard = "0.8"
+pc-keyboard = "0.9"
 
 [dev-dependencies]
 muru-native = { path = "../native" }

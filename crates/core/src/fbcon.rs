@@ -142,7 +142,7 @@ impl Screen for Framebuffer {
             return;
         }
         let glyph = get_raster(c, FontWeight::Regular, FONT).or_else(|| get_raster('?', FontWeight::Regular, FONT));
-        for (y, line) in glyph.iter().flat_map(|g| g.raster().iter().enumerate()) {
+        for (y, line) in glyph.iter().flat_map(|g| g.rows().enumerate()) {
             for (x, &v) in line.iter().enumerate() {
                 let v = v as u16;
                 for (i, to) in self.part((col, row), x, y, 1).iter_mut().enumerate() {
